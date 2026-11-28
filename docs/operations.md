@@ -678,7 +678,7 @@ CrowdSec publishes its blocklists for firewalls as a "Raw IP List" integration, 
        blocklists.crowdsec.credentials=secret:crowdsec-blocklist blocklists.crowdsec.refresh=2h
    ```
 
-In the web UI, step 3 is the Secrets page: add `crowdsec-blocklist` with **Several lines**, as `USERNAME=…` and `PASSWORD=…`. Then add the list under Configuration, Firewall, with the secret as its credentials.
+In the web UI, step 3 is the Secrets page: add `crowdsec-blocklist` with **Multi-line** on, as `USERNAME=…` and `PASSWORD=…`. Then add the list under Configuration, Firewall, with the secret as its credentials.
 
 The credentials are sent only over HTTPS, and only to the list's own host: a redirect elsewhere goes without them.
 

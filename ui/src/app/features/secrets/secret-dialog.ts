@@ -84,7 +84,7 @@ export interface SecretResult {
           </p>
         } @else {
           <mat-checkbox [formField]="secretForm.lines"
-            >Several lines, shown as you type (or Shift+Enter)</mat-checkbox
+            >Multi-line, shown as you type (or Shift+Enter)</mat-checkbox
           >
           @if (model().lines) {
             <mat-form-field>
