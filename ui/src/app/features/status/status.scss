@@ -47,30 +47,32 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   gap: 16px;
+  margin-bottom: 16px;
   // A card is as tall as what it holds, not as its row's tallest.
   align-items: start;
 
-  mat-card {
-    background: var(--mat-sys-surface-container-lowest);
-    border-radius: 16px;
+  // A card drawn by a component is the grid's item, not the component:
+  // one that draws nothing (the pair card on a single node) takes no
+  // cell, and leaves no hole in the grid.
+  > app-backup-card,
+  > app-pair-card {
+    display: contents;
   }
 
   .wide {
     grid-column: span 2;
   }
-
-  [matCardAvatar] {
-    display: grid;
-    place-items: center;
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    background: var(--mat-sys-secondary-container);
-    color: var(--mat-sys-on-secondary-container);
-  }
 }
 
-@media (max-width: 720px) {
+// The page's own width, not the window's: the side nav takes some of it.
+:host {
+  display: block;
+  container-type: inline-size;
+}
+
+// A wide card spans two columns only when two fit (2 × 320px and the
+// gap); otherwise its span would add a column of its own.
+@container (max-width: 655px) {
   .cards .wide {
     grid-column: auto;
   }
