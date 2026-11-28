@@ -271,7 +271,7 @@ The UI has these pages:
   - Selecting a pair edits its policy. Edits to several pairs are
     reviewed and applied together.
 - **VPN:** each instance's peers. An admin can read a peer's WireGuard configuration, as `sparewall vpn client-config` prints it, on any of the instance's ports: shown only when asked (each read is logged with who asked), offered as a `.conf` file and, for a remote-access peer, a QR code drawn in the browser.
-- **Users, API tokens and Secrets:** for admins. Secrets lists each secret's name, version and the settings that reference it, never its value. It adds, replaces and deletes secrets (a delete names the settings still using one), and sets and checks the backup password, as `sparewall backup --check-password` does.
+- **Users, API tokens and Secrets:** for admins. Secrets lists each secret's name, version and the settings that reference it, never its value. It adds, replaces and deletes secrets (a delete names the settings still using one), and sets and checks the backup password, as `sparewall backup --check-password` does. A value is typed twice, hidden. Credentials of several `KEY=value` lines go in a textarea, shown as you type, or are read from a file, unseen. The dialog says which lines a setting expects.
   - A new password is hashed in the browser, as `sparewall user passwd`
     hashes it on your machine, so only the hash reaches the node.
   - A new token is shown only once.
@@ -677,6 +677,8 @@ CrowdSec publishes its blocklists for firewalls as a "Raw IP List" integration, 
    sparewall set 'blocklists.crowdsec.url=https://admin.api.crowdsec.net/v1/integrations/<id>/content' \
        blocklists.crowdsec.credentials=secret:crowdsec-blocklist blocklists.crowdsec.refresh=2h
    ```
+
+In the web UI, step 3 is the Secrets page: add `crowdsec-blocklist` with **Several lines**, as `USERNAME=…` and `PASSWORD=…`. Then add the list under Configuration, Firewall, with the secret as its credentials.
 
 The credentials are sent only over HTTPS, and only to the list's own host: a redirect elsewhere goes without them.
 
