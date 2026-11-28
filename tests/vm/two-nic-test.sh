@@ -525,8 +525,11 @@ grep -q 'connection refused' <<<"$out" \
     || fail "IPv6 DNS on the filtered LAN was not refused: $out"
 seen=$(ns tclient dig +short +time=3 +tries=2 @192.168.1.2 git.corp.example A)
 [ "$seen" = 192.168.1.60 ] || fail "the allowed git.corp.example resolved to '$seen' over IPv4"
-seen=$(ns tclient dig +time=3 +tries=2 @192.168.1.2 db.corp.example A | grep -o 'status: [A-Z]*')
-[ "$seen" = "status: NXDOMAIN" ] || fail "the blocked db.corp.example got '$seen' over IPv4"
+# The view's blocked names reach the resolver a moment after the apply:
+# the coordinator's filter loop writes them on the applied event, then
+# reloads it.
+blocked() { [ "$(ns tclient dig +time=3 +tries=2 @192.168.1.2 db.corp.example A | grep -o 'status: [A-Z]*')" = "status: NXDOMAIN" ]; }
+wait_for 30 "the filter to block db.corp.example over IPv4" blocked
 seen=$(ns tclient dig +short +time=3 +tries=2 @192.168.1.2 nas.home.arpa A)
 [ "$seen" = 192.168.1.50 ] || fail "a local record outside the blocked zone got '$seen' on the filtered LAN"
 jq -n '{dns: {records: {"git.corp.example": null, "db.corp.example": null}, filters: null}}' \
