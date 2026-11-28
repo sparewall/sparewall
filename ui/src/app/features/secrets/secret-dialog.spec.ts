@@ -157,6 +157,21 @@ describe('SecretDialog', () => {
     });
   });
 
+  it('leaves Shift+Enter to an input method while it composes', async () => {
+    const { fixture, el } = await open({ name: 'creds', pair: false });
+    const value = el.querySelectorAll('input[type=password]')[0] as HTMLInputElement;
+    const key = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      shiftKey: true,
+      isComposing: true,
+      cancelable: true,
+    });
+    value.dispatchEvent(key);
+    await fixture.whenStable();
+    expect(key.defaultPrevented).toBe(false);
+    expect(el.querySelector('textarea')).toBeNull();
+  });
+
   it('knows which settings take credentials', () => {
     expect(expectedFormat(['blocklists.crowdsec.credentials'])).toContain('USERNAME=');
     expect(expectedFormat(['backup.credentials'])).toContain('KEY=value');

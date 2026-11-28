@@ -227,6 +227,9 @@ export class SecretDialog {
    * with what's typed so far and a newline, the cursor at its end.
    */
   protected toLines(event: Event): void {
+    // Not while an input method composes: Enter is the IME's there.
+    const k = event as KeyboardEvent;
+    if (k.isComposing || k.keyCode === 229) return;
     event.preventDefault();
     this.model.update((m) => ({ ...m, lines: true, value: m.value + '\n', again: '' }));
     afterNextRender(
