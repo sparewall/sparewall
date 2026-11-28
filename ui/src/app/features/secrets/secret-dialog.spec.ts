@@ -1,3 +1,4 @@
+import { ApplicationRef } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { MAT_DIALOG_DATA, MatDialogRef } from '@angular/material/dialog';
 
@@ -102,6 +103,11 @@ describe('SecretDialog', () => {
     const { el } = await open({ name: 'cs', pair: false, usedBy });
     expect(el.querySelector('[data-testid=format]')?.textContent).toContain('USERNAME=');
     expect(el.querySelector('textarea')).not.toBeNull();
+    // Unchecked, it stays unchecked.
+    (el.querySelector('mat-checkbox input') as HTMLInputElement).click();
+    await TestBed.inject(ApplicationRef).whenStable();
+    expect(el.querySelector('textarea')).toBeNull();
+    expect(el.textContent).toContain('Value again');
     const plain = await open({ name: 'other', pair: false, usedBy });
     expect(plain.el.querySelector('[data-testid=format]')).toBeNull();
     expect(plain.el.querySelector('textarea')).toBeNull();

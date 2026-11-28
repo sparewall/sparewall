@@ -189,14 +189,17 @@ export class SecretDialog {
   });
 
   constructor() {
-    // Credentials take several lines: switch there once a setting says so,
-    // while nothing is typed yet.
+    // Credentials take several lines: switch there once, when a setting
+    // first says so and nothing is typed yet. After that the choice is
+    // the user's.
+    let switched = false;
     effect(() => {
-      if (!this.format()) return;
+      if (switched || !this.format()) return;
       untracked(() => {
         const m = this.model();
-        if (!m.lines && !m.value && !this.file()) {
-          this.model.update((m) => ({ ...m, lines: true }));
+        if (!m.value && !this.file()) {
+          switched = true;
+          if (!m.lines) this.model.update((x) => ({ ...x, lines: true }));
         }
       });
     });
