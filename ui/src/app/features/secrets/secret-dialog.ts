@@ -194,7 +194,8 @@ export class SecretDialog {
     effect(() => {
       if (!this.format()) return;
       untracked(() => {
-        if (!this.model().value && !this.file()) {
+        const m = this.model();
+        if (!m.lines && !m.value && !this.file()) {
           this.model.update((m) => ({ ...m, lines: true }));
         }
       });
