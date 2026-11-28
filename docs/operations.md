@@ -651,7 +651,7 @@ blocklists:
 - **Direction:** each direction is about who starts a connection.
   - `inbound` (the default) drops connections a listed address starts from the WAN, whether to the firewall or through a port forward.
   - `outbound` drops connections that inside networks start to a listed address, and counts them, which shows a host calling out to one.
-  - `[inbound, outbound]` stops all traffic with a listed address, either way.
+  - `[inbound, outbound]` stops every connection with a listed address, whichever side starts it. ICMP errors a listed address sends about other connections, such as a listed router's "time exceeded" on a traceroute, still pass, as replies to those connections.
 
   With `inbound` alone, inside clients and the node can still reach a listed address and get its replies. With `outbound` alone, a listed address can still reach a port forward and get the server's replies. The drop comes after connection tracking and before port forwarding, and matches every packet from the side that started the connection, so a connection begun before its address was listed stops too.
 - **Never dropped:** a list can't cut the site off. Exempt are:
