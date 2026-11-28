@@ -648,13 +648,20 @@ blocklists:
 ```
 
 - **Lists:** one IPv4 or IPv6 address or prefix per line. The first word of a line counts, so Spamhaus' `prefix ; SBL...` lines read, and `#` and `;` comments are skipped. Each node fetches its lists every `refresh` (default `24h`, at least `15m`), and keeps the last good copy under `/var/lib/sparewall`. A failed fetch keeps that copy and tries again 15 minutes later, and a reboot loads the kept copy at once. Applying a change never waits for a list.
-- **Direction:** `inbound` (the default) drops traffic arriving from the WAN whose source is listed, whether it's for the firewall or a port forward. `outbound` drops traffic from inside networks to a listed address, which shows a host calling out to one. The drop comes at the start of prerouting, before connection tracking, so a flow begun before an address was listed stops too.
+- **Direction:** each direction is about who starts a connection.
+  - `inbound` (the default) drops connections a listed address starts from the WAN, whether to the firewall or through a port forward.
+  - `outbound` drops connections that inside networks start to a listed address, and counts them, which shows a host calling out to one.
+  - `[inbound, outbound]` stops every connection with a listed address, whichever side starts it. ICMP errors a listed address sends about other connections, such as a listed router's "time exceeded" on a traceroute, still pass, as replies to those connections.
+
+  With `inbound` alone, inside clients and the node can still reach a listed address and get its replies. With `outbound` alone, a listed address can still reach a port forward and get the server's replies. The drop comes after connection tracking and before port forwarding, and matches every packet from the side that started the connection, so a connection begun before its address was listed stops too.
 - **Never dropped:** a list can't cut the site off. Exempt are:
   - `management.sources` (its addresses);
   - the WAN's static gateways, every node's WAN addresses, and the gateway addresses;
   - what a WAN learns its addresses and routes with, whoever sends it: DHCP and DHCPv6 replies, VRRP, and link-local IPv6 (router advertisements, neighbour discovery), so a list can't take a DHCP-learned gateway away;
   - the endpoints of VPN peers and VPN providers given as addresses;
   - each list's own `allow` entries.
+
+  A remote-access VPN client that roams (a laptop or phone, with no fixed `endpoint`) isn't exempt. On a listed network, such as a hotel's or a shared mobile address, its tunnel won't come up with an `inbound` list (#393). Until that's fixed, if you rely on the VPN while travelling, either use `direction: [outbound]` only, or add the network's address to the list's `allow` once you know it.
 
   `outbound` applies to traffic from the inside networks only: not to the node's own, or a pair's sync link.
 

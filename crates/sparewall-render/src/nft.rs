@@ -734,21 +734,22 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
     } else {
         ""
     };
-    let blocklists = blocklist_chain(doc, v6, out, &mut sc.sets);
-    let jump = if blocklists.is_empty() {
-        ""
-    } else {
-        "jump blocklists\n"
-    };
     sc.chain(
         "prerouting_raw",
         format!(
-            "type filter hook prerouting priority raw; policy accept;\n{vrrp_notrack}{jump}{}",
+            "type filter hook prerouting priority raw; policy accept;\n{vrrp_notrack}{}",
             raw_at_hook(doc, RawHook::PreroutingRaw)
         ),
     );
+    // Blocklists (#379) come after conntrack, so a drop can tell who
+    // started the connection (#392), and before DNAT, so one rule covers
+    // the firewall and its forwards alike.
+    let blocklists = blocklist_chain(doc, v6, out, &mut sc.sets);
     if !blocklists.is_empty() {
-        sc.chain("blocklists", blocklists);
+        sc.chain(
+            "blocklists",
+            format!("type filter hook prerouting priority mangle; policy accept;\n{blocklists}"),
+        );
     }
     if pair {
         sc.chain(
@@ -1677,9 +1678,16 @@ fn blocklist_chain(doc: &Document, v6: bool, out: &mut Rendered, sets: &mut Stri
                 } else {
                     format!(" {fam} {field}{except}")
                 };
+                // Only the side that started the connection: each of its
+                // packets is in the original direction, even of a flow begun
+                // before the address was listed, and the other side's
+                // replies are left to the other direction (#392). A packet
+                // conntrack has no entry for (invalid, untracked) matches
+                // neither: the filter's state rule drops the invalid, and
+                // the untracked (VRRP) are exempt above.
                 writeln!(
                     chain,
-                    "{iif} {fam} {field} @{set}{except} counter drop comment {}",
+                    "{iif} ct direction original {fam} {field} @{set}{except} counter drop comment {}",
                     q(&format!("blocklist:{name}:{dir}"))
                 )
                 .unwrap();

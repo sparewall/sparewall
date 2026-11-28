@@ -2603,9 +2603,10 @@ fn filtered_pair_networks_resolve_over_ipv4_only() {
     assert_nft_ok(&r);
 }
 
-/// #379: each list's sets, kept across a reload, and drops at prerouting
-/// raw priority for the directions it takes, sparing the addresses the
-/// site depends on and the list's own allow.
+/// #379: each list's sets, kept across a reload, and drops in prerouting
+/// for the directions it takes, sparing the addresses the site depends on
+/// and the list's own allow. #392: after conntrack and before DNAT, and
+/// only of the side that started the connection.
 #[test]
 fn blocklists() {
     let mut v = sparewall_config::to_value(&example("standalone.yaml"));
@@ -2644,7 +2645,7 @@ fn blocklists() {
     }
     let raw = script.split("chain prerouting_raw {").nth(1).unwrap();
     let raw = raw.split("\t}").next().unwrap();
-    assert!(raw.contains("jump blocklists"), "{raw}");
+    assert!(!raw.contains("blocklist"), "{raw}");
     let chain = script
         .split("chain blocklists {")
         .nth(1)
@@ -2652,6 +2653,13 @@ fn blocklists() {
         .split("\t}")
         .next()
         .unwrap();
+    // Its own hook: conntrack is -200 and DNAT -100.
+    assert!(
+        chain
+            .trim_start()
+            .starts_with("type filter hook prerouting priority mangle; policy accept;"),
+        "{chain}"
+    );
     // DHCP replies and VRRP pass first, whoever sends them.
     assert!(
         chain.contains("udp sport 67 udp dport 68 return"),
@@ -2666,7 +2674,9 @@ fn blocklists() {
     // The standalone example routes no IPv6: IPv4 rules only.
     assert_eq!(lines.len(), 3, "{chain}");
     assert!(
-        lines[0].starts_with("iifname \"wan\" ip saddr @bl_crowdsec_4 ip saddr != {"),
+        lines[0].starts_with(
+            "iifname \"wan\" ct direction original ip saddr @bl_crowdsec_4 ip saddr != {"
+        ),
         "{}",
         lines[0]
     );
@@ -2682,7 +2692,7 @@ fn blocklists() {
     );
     assert!(
         lines[1]
-            .starts_with("iifname != { \"lo\", \"wan\" } ip daddr @bl_crowdsec_4 ip daddr != {"),
+            .starts_with("iifname != { \"lo\", \"wan\" } ct direction original ip daddr @bl_crowdsec_4 ip daddr != {"),
         "{}",
         lines[1]
     );
@@ -2694,7 +2704,7 @@ fn blocklists() {
     // Spamhaus: inbound only, and the site's own exemptions without
     // crowdsec's allow.
     assert!(
-        lines[2].starts_with("iifname \"wan\" ip saddr @bl_spamhaus_drop_4"),
+        lines[2].starts_with("iifname \"wan\" ct direction original ip saddr @bl_spamhaus_drop_4"),
         "{}",
         lines[2]
     );
@@ -2717,7 +2727,7 @@ fn blocklists_over_ipv6() {
     let r = render(&doc, "fw1").unwrap();
     let script = &r.files[&format!("nftables/{}", nft::SCRIPT)];
     assert!(
-        script.contains("iifname \"wan0\" ip6 saddr @bl_x_6 ip6 saddr != { 2001:db8:beef::/48 } counter drop comment \"blocklist:x:inbound\""),
+        script.contains("iifname \"wan0\" ct direction original ip6 saddr @bl_x_6 ip6 saddr != { 2001:db8:beef::/48 } counter drop comment \"blocklist:x:inbound\""),
         "{script}"
     );
     assert_nft_ok(&r);
