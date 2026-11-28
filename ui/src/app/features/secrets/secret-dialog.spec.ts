@@ -1,10 +1,26 @@
+import { ApplicationRef } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { MAT_DIALOG_DATA, MatDialogRef } from '@angular/material/dialog';
 
-import { SecretData, SecretDialog } from './secret-dialog';
+import { SecretData, SecretDialog, expectedFormat } from './secret-dialog';
 
 describe('SecretDialog', () => {
   const close = vi.fn();
+
+  async function open(data: SecretData) {
+    close.mockReset();
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [SecretDialog],
+      providers: [
+        { provide: MAT_DIALOG_DATA, useValue: data },
+        { provide: MatDialogRef, useValue: { close } },
+      ],
+    });
+    const fixture = TestBed.createComponent(SecretDialog);
+    await fixture.whenStable();
+    return { fixture, el: fixture.nativeElement as HTMLElement };
+  }
 
   async function fill(data: SecretData, values: string[]) {
     close.mockReset();
@@ -57,5 +73,109 @@ describe('SecretDialog', () => {
       if ((i as HTMLInputElement).value === 'hunter2')
         expect((i as HTMLInputElement).type).toBe('password');
     }
+  });
+
+  // #391: credentials are KEY=value lines.
+  it('takes a value of several lines, typed once and sent as typed', async () => {
+    const { fixture, el } = await open({ pair: false });
+    const name = el.querySelector('input') as HTMLInputElement;
+    name.value = 'crowdsec-blocklist';
+    name.dispatchEvent(new Event('input'));
+    (el.querySelector('mat-checkbox input') as HTMLInputElement).click();
+    await fixture.whenStable();
+    expect(el.textContent).toContain('shown as you type');
+    expect(el.textContent).not.toContain('Value again');
+    const area = el.querySelector('textarea') as HTMLTextAreaElement;
+    area.value = 'USERNAME=u\nPASSWORD=p\n';
+    area.dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    el.querySelector('form')!.dispatchEvent(new Event('submit'));
+    await fixture.whenStable();
+    expect(close).toHaveBeenCalledWith({
+      name: 'crowdsec-blocklist',
+      value: 'USERNAME=u\nPASSWORD=p\n',
+      cluster: true,
+    });
+  });
+
+  it('says what a setting expects, and starts with several lines for it', async () => {
+    const usedBy = (n: string) => (n === 'cs' ? ['blocklists.crowdsec.credentials'] : []);
+    const { el } = await open({ name: 'cs', pair: false, usedBy });
+    expect(el.querySelector('[data-testid=format]')?.textContent).toContain('USERNAME=');
+    expect(el.querySelector('textarea')).not.toBeNull();
+    // Unchecked, it stays unchecked.
+    (el.querySelector('mat-checkbox input') as HTMLInputElement).click();
+    await TestBed.inject(ApplicationRef).whenStable();
+    expect(el.querySelector('textarea')).toBeNull();
+    expect(el.textContent).toContain('Value again');
+    const plain = await open({ name: 'other', pair: false, usedBy });
+    expect(plain.el.querySelector('[data-testid=format]')).toBeNull();
+    expect(plain.el.querySelector('textarea')).toBeNull();
+  });
+
+  it('reads a value from a file, never showing it', async () => {
+    const { fixture, el } = await open({ name: 'backup-creds', pair: false });
+    const picker = el.querySelector('[data-testid=picker]') as HTMLInputElement;
+    const file = new File(['AWS_ACCESS_KEY_ID=k\nAWS_SECRET_ACCESS_KEY=s3cret\n'], 'creds.env');
+    Object.defineProperty(picker, 'files', { value: [file] });
+    picker.dispatchEvent(new Event('change'));
+    await new Promise((r) => setTimeout(r, 0));
+    await fixture.whenStable();
+    expect(el.querySelector('[data-testid=file]')?.textContent).toContain('creds.env');
+    expect(el.textContent).not.toContain('s3cret');
+    el.querySelector('form')!.dispatchEvent(new Event('submit'));
+    await fixture.whenStable();
+    expect(close).toHaveBeenCalledWith({
+      name: 'backup-creds',
+      value: 'AWS_ACCESS_KEY_ID=k\nAWS_SECRET_ACCESS_KEY=s3cret\n',
+      cluster: true,
+    });
+  });
+
+  it('starts the next line on Shift+Enter in the hidden value', async () => {
+    const { fixture, el } = await open({ name: 'creds', pair: false });
+    const value = el.querySelectorAll('input[type=password]')[0] as HTMLInputElement;
+    value.value = 'USERNAME=u';
+    value.dispatchEvent(new Event('input'));
+    const key = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, cancelable: true });
+    value.dispatchEvent(key);
+    await fixture.whenStable();
+    expect(key.defaultPrevented).toBe(true);
+    const area = el.querySelector('textarea') as HTMLTextAreaElement;
+    expect(area.value).toBe('USERNAME=u\n');
+    expect(document.activeElement).toBe(area);
+    expect(area.selectionStart).toBe(area.value.length);
+    area.value = 'USERNAME=u\nPASSWORD=p';
+    area.dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    el.querySelector('form')!.dispatchEvent(new Event('submit'));
+    await fixture.whenStable();
+    expect(close).toHaveBeenCalledWith({
+      name: 'creds',
+      value: 'USERNAME=u\nPASSWORD=p',
+      cluster: true,
+    });
+  });
+
+  it('leaves Shift+Enter to an input method while it composes', async () => {
+    const { fixture, el } = await open({ name: 'creds', pair: false });
+    const value = el.querySelectorAll('input[type=password]')[0] as HTMLInputElement;
+    const key = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      shiftKey: true,
+      isComposing: true,
+      cancelable: true,
+    });
+    value.dispatchEvent(key);
+    await fixture.whenStable();
+    expect(key.defaultPrevented).toBe(false);
+    expect(el.querySelector('textarea')).toBeNull();
+  });
+
+  it('knows which settings take credentials', () => {
+    expect(expectedFormat(['blocklists.crowdsec.credentials'])).toContain('USERNAME=');
+    expect(expectedFormat(['backup.credentials'])).toContain('KEY=value');
+    expect(expectedFormat(['vpn.roadwarrior.private_key'])).toBeUndefined();
+    expect(expectedFormat([])).toBeUndefined();
   });
 });

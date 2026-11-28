@@ -78,7 +78,12 @@ export class Secrets {
     const r = await firstValueFrom(
       this.dialog
         .open<SecretDialog, SecretData, SecretResult>(SecretDialog, {
-          data: { name, pair: this.pair() },
+          data: {
+            name,
+            pair: this.pair(),
+            usedBy: (n: string) =>
+              this.config.hasValue() ? references(this.config.value().config, n) : [],
+          },
           width: '480px',
         })
         .afterClosed(),

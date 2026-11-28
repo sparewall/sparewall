@@ -1,4 +1,15 @@
-import { Component, inject, signal } from '@angular/core';
+import {
+  Component,
+  ElementRef,
+  Injector,
+  afterNextRender,
+  computed,
+  effect,
+  inject,
+  signal,
+  untracked,
+  viewChild,
+} from '@angular/core';
 import { FormField, form, required, validate } from '@angular/forms/signals';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCheckboxModule } from '@angular/material/checkbox';
@@ -13,6 +24,22 @@ export interface SecretData {
   name?: string;
   /** The node is one of a pair: a secret is the cluster's unless asked. */
   pair: boolean;
+  /** The settings that reference a secret of this name (`backup.credentials`). */
+  usedBy?: (name: string) => string[];
+}
+
+/**
+ * What a setting expects of its secret, where that's more than one line:
+ * credentials are `KEY=value` lines (sparewalld's `credentials_env`).
+ */
+export function expectedFormat(paths: string[]): string | undefined {
+  if (paths.some((p) => /^blocklists\..+\.credentials$/.test(p))) {
+    return 'Two lines: USERNAME=… and PASSWORD=…';
+  }
+  if (paths.some((p) => /(^|\.)credentials$/.test(p))) {
+    return 'One KEY=value per line, with the names the provider takes.';
+  }
+  return undefined;
 }
 
 export interface SecretResult {
@@ -21,7 +48,11 @@ export interface SecretResult {
   cluster: boolean;
 }
 
-/** A secret's name and value: entered twice, never shown again. */
+/**
+ * A secret's name and value: entered twice, never shown again. A value of
+ * several lines (credentials, #391) is typed in a textarea, shown as it's
+ * typed and entered once, or read from a file, unseen.
+ */
 @Component({
   selector: 'app-secret-dialog',
   imports: [
@@ -43,24 +74,58 @@ export interface SecretResult {
             <mat-hint>Settings reference it as secret:name.</mat-hint>
           </mat-form-field>
         }
-        <mat-form-field>
-          <mat-label>Value</mat-label>
-          <input
-            matInput
-            type="password"
-            autocomplete="new-password"
-            [formField]="secretForm.value"
-          />
-        </mat-form-field>
-        <mat-form-field>
-          <mat-label>Value again</mat-label>
-          <input
-            matInput
-            type="password"
-            autocomplete="new-password"
-            [formField]="secretForm.again"
-          />
-        </mat-form-field>
+        @if (format(); as f) {
+          <p class="hint" data-testid="format">{{ f }}</p>
+        }
+        @if (file(); as f) {
+          <p class="file" data-testid="file">
+            Read {{ f.name }}, {{ f.size }} bytes.
+            <button matButton type="button" (click)="clearFile()">Clear</button>
+          </p>
+        } @else {
+          <mat-checkbox [formField]="secretForm.lines"
+            >Multi-line, shown as you type (or Shift+Enter)</mat-checkbox
+          >
+          @if (model().lines) {
+            <mat-form-field>
+              <mat-label>Value</mat-label>
+              <textarea
+                #area
+                matInput
+                rows="4"
+                spellcheck="false"
+                autocomplete="off"
+                autocapitalize="off"
+                [formField]="secretForm.value"
+              ></textarea>
+            </mat-form-field>
+          } @else {
+            <mat-form-field>
+              <mat-label>Value</mat-label>
+              <input
+                matInput
+                type="password"
+                autocomplete="new-password"
+                [formField]="secretForm.value"
+                (keydown.shift.enter)="toLines($event)"
+              />
+            </mat-form-field>
+            <mat-form-field>
+              <mat-label>Value again</mat-label>
+              <input
+                matInput
+                type="password"
+                autocomplete="new-password"
+                [formField]="secretForm.again"
+                (keydown.shift.enter)="toLines($event)"
+              />
+            </mat-form-field>
+          }
+        }
+        <p>
+          <button matButton type="button" (click)="picker.click()">Read from a file…</button>
+          <input #picker type="file" hidden (change)="readFile(picker)" data-testid="picker" />
+        </p>
         @if (data.pair) {
           <mat-checkbox [formField]="secretForm.cluster">The pair's, on both nodes</mat-checkbox>
         }
@@ -92,6 +157,11 @@ export interface SecretResult {
       color: var(--mat-sys-on-surface-variant);
       font: var(--mat-sys-body-small);
     }
+    .file {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
     .error {
       color: var(--mat-sys-error);
       font: var(--mat-sys-body-small);
@@ -106,7 +176,13 @@ export class SecretDialog {
     value: '',
     again: '',
     cluster: true,
+    lines: false,
   });
+  /** A value read from a file: its name and size, never its text. */
+  protected readonly file = signal<{ name: string; size: number } | undefined>(undefined);
+  protected readonly format = computed(() =>
+    expectedFormat(this.data.usedBy?.(this.model().name.trim()) ?? []),
+  );
   protected readonly secretForm = form(this.model, (p) => {
     required(p.name, { message: 'Give the secret a name.' });
     validate(p.name, ({ value }) =>
@@ -118,10 +194,68 @@ export class SecretDialog {
           },
     );
     required(p.value, { message: 'Enter the value.' });
+    // Typed twice only when it's hidden as it's typed.
     validate(p.again, ({ value, valueOf }) =>
-      value() === valueOf(p.value) ? undefined : { kind: 'differ', message: 'The values differ.' },
+      valueOf(p.lines) || this.file() || value() === valueOf(p.value)
+        ? undefined
+        : { kind: 'differ', message: 'The values differ.' },
     );
   });
+
+  constructor() {
+    // Credentials take several lines: switch there once, when a setting
+    // first says so and nothing is typed yet. After that the choice is
+    // the user's.
+    let switched = false;
+    effect(() => {
+      if (switched || !this.format()) return;
+      untracked(() => {
+        const m = this.model();
+        if (!m.value && !this.file()) {
+          switched = true;
+          if (!m.lines) this.model.update((x) => ({ ...x, lines: true }));
+        }
+      });
+    });
+  }
+
+  private readonly injector = inject(Injector);
+  private readonly area = viewChild<ElementRef<HTMLTextAreaElement>>('area');
+
+  /**
+   * Shift+Enter in the hidden value starts the next line: several lines,
+   * with what's typed so far and a newline, the cursor at its end.
+   */
+  protected toLines(event: Event): void {
+    // Not while an input method composes: Enter is the IME's there.
+    const k = event as KeyboardEvent;
+    if (k.isComposing || k.keyCode === 229) return;
+    event.preventDefault();
+    this.model.update((m) => ({ ...m, lines: true, value: m.value + '\n', again: '' }));
+    afterNextRender(
+      () => {
+        const a = this.area()?.nativeElement;
+        if (!a) return;
+        a.focus();
+        a.setSelectionRange(a.value.length, a.value.length);
+      },
+      { injector: this.injector },
+    );
+  }
+
+  protected async readFile(input: HTMLInputElement): Promise<void> {
+    const f = input.files?.[0];
+    input.value = '';
+    if (!f) return;
+    const text = await f.text();
+    this.file.set({ name: f.name, size: f.size });
+    this.model.update((m) => ({ ...m, value: text, again: text }));
+  }
+
+  protected clearFile(): void {
+    this.file.set(undefined);
+    this.model.update((m) => ({ ...m, value: '', again: '' }));
+  }
 
   protected done(): void {
     if (this.secretForm().invalid()) return;
