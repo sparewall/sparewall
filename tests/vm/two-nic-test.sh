@@ -537,7 +537,7 @@ wait_for 30 "the LAN's advertisements to name the node again" rdnss
 seen=$(ns tclient dig +short +time=3 +tries=2 "@$ll%eth0" nas.home.arpa A)
 [ "$seen" = 192.168.1.50 ] || fail "without the filter, the node's resolver over IPv6 answered '$seen'"
 
-log "IP blocklists: outbound to a listed address, inbound from one, the kept copy (#379)"
+log "IP blocklists: outbound to a listed address, inbound from one, who started it, the kept copy (#379, #392)"
 # The ISP serves the list from its outside address. fw1 fetches it from
 # there, as its own traffic doesn't pass prerouting, while the LAN client
 # can no longer reach 198.18.0.1; pings from a listed ISP address are
@@ -573,6 +573,47 @@ ns tisp ping -c 3 -W 1 -I 203.0.113.6 203.0.113.2 >/dev/null 2>&1 || true
 [ "$(bl_count inbound)" = "$in1" ] || fail "pings from the gateway, which is exempt, were dropped by the blocklist"
 jq -e '.health.checks[] | select(.name == "blocklists") | .level == "ok" and (.message | contains("test: 4 entries"))' \
     <<<"$(status fw1)" >/dev/null || fail "the blocklists check: $(status fw1 | jq -c '.health.checks[] | select(.name == "blocklists")')"
+# Each direction is about who starts a connection (#392). With inbound
+# only, the LAN client still reaches the listed 198.18.0.1, and gets its
+# replies; nothing is counted.
+bl_dir() { # directions, as JSON
+    jq -n --argjson d "$1" '{blocklists: {test: {direction: $d}}}' | at fw1 'cat > /tmp/bl.json'
+    at fw1 'sudo sparewall merge -f /tmp/bl.json --confirm 0' >/dev/null
+    wait_for 90 "fw1 to keep the blocklist" bl_holds
+}
+bl_dir '["inbound"]'
+in2=$(bl_count inbound)
+seen=$(ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002) \
+    || fail "with an inbound list only, the client can't reach the listed 198.18.0.1: its replies were dropped"
+[ "$(bl_count inbound)" = "$in2" ] || fail "the replies from the listed 198.18.0.1 were counted as inbound"
+# With outbound only, the listed 203.0.113.3 still reaches a port forward,
+# and gets the server's replies; the client still can't call out to
+# 198.18.0.1.
+client=$(ns tclient ip -4 -o addr show dev eth0 | awk '{ split($4, a, "/"); print a[1]; exit }')
+[ -n "$client" ] || fail "the client has no IPv4 address"
+ns tclient python3 "$HERE/echo.py" whoami > /dev/null 2>&1 &
+whoami=$!
+jq -n --arg to "$client" '{forwards: {"bl-fwd": {proto: "tcp", dport: 7002, to: $to}}, blocklists: {test: {direction: ["outbound"]}}}' \
+    | at fw1 'cat > /tmp/bl.json'
+at fw1 'sudo sparewall merge -f /tmp/bl.json --confirm 0' >/dev/null
+wait_for 90 "fw1 to keep the blocklist" bl_holds
+out2=$(bl_count outbound)
+from_listed() { # address port: a connection from the listed 203.0.113.3
+    ns tisp python3 -c 'import socket, sys
+c = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5, source_address=("203.0.113.3", 0))
+print(c.makefile().readline().strip(), flush=True)' "$1" "$2"
+}
+seen=$(from_listed 203.0.113.2 7002) \
+    || fail "with an outbound list only, the listed 203.0.113.3 can't use a port forward: the server's replies were dropped"
+[ "$seen" = 203.0.113.3 ] || fail "the forward's server saw '$seen', not 203.0.113.3"
+[ "$(bl_count outbound)" = "$out2" ] || fail "the server's replies to the listed 203.0.113.3 were counted as outbound"
+if ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null 2>&1; then
+    fail "with an outbound list, the client reached the listed 198.18.0.1"
+fi
+[ "$(bl_count outbound)" -gt "$out2" ] || fail "the client's connection to 198.18.0.1 wasn't counted as outbound"
+kill "$whoami" 2>/dev/null || true
+jq -n '{forwards: {"bl-fwd": null}}' | at fw1 'cat > /tmp/bl.json'
+at fw1 'sudo sparewall merge -f /tmp/bl.json --confirm 0' >/dev/null
 # The kept copy: with the server gone and the set emptied, a restarted
 # coordinator loads the list it kept.
 kill "$(cat "$bl/http.pid")" 2>/dev/null || true
