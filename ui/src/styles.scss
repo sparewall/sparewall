@@ -143,3 +143,22 @@ h1 {
     display: none;
   }
 }
+
+// The status page's cards, its own and those its components draw (the
+// Backups, Pair and History cards), alike.
+app-status {
+  mat-card {
+    background: var(--mat-sys-surface-container-lowest);
+    border-radius: 16px;
+  }
+
+  [matCardAvatar] {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    background: var(--mat-sys-secondary-container);
+    color: var(--mat-sys-on-secondary-container);
+  }
+}
