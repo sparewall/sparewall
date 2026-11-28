@@ -1,4 +1,15 @@
-import { Component, computed, effect, inject, signal, untracked } from '@angular/core';
+import {
+  Component,
+  ElementRef,
+  Injector,
+  afterNextRender,
+  computed,
+  effect,
+  inject,
+  signal,
+  untracked,
+  viewChild,
+} from '@angular/core';
 import { FormField, form, required, validate } from '@angular/forms/signals';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCheckboxModule } from '@angular/material/checkbox';
@@ -73,12 +84,13 @@ export interface SecretResult {
           </p>
         } @else {
           <mat-checkbox [formField]="secretForm.lines"
-            >Several lines, shown as you type</mat-checkbox
+            >Several lines, shown as you type (or Shift+Enter)</mat-checkbox
           >
           @if (model().lines) {
             <mat-form-field>
               <mat-label>Value</mat-label>
               <textarea
+                #area
                 matInput
                 rows="4"
                 spellcheck="false"
@@ -95,6 +107,7 @@ export interface SecretResult {
                 type="password"
                 autocomplete="new-password"
                 [formField]="secretForm.value"
+                (keydown.shift.enter)="toLines($event)"
               />
             </mat-form-field>
             <mat-form-field>
@@ -104,6 +117,7 @@ export interface SecretResult {
                 type="password"
                 autocomplete="new-password"
                 [formField]="secretForm.again"
+                (keydown.shift.enter)="toLines($event)"
               />
             </mat-form-field>
           }
@@ -203,6 +217,27 @@ export class SecretDialog {
         }
       });
     });
+  }
+
+  private readonly injector = inject(Injector);
+  private readonly area = viewChild<ElementRef<HTMLTextAreaElement>>('area');
+
+  /**
+   * Shift+Enter in the hidden value starts the next line: several lines,
+   * with what's typed so far and a newline, the cursor at its end.
+   */
+  protected toLines(event: Event): void {
+    event.preventDefault();
+    this.model.update((m) => ({ ...m, lines: true, value: m.value + '\n', again: '' }));
+    afterNextRender(
+      () => {
+        const a = this.area()?.nativeElement;
+        if (!a) return;
+        a.focus();
+        a.setSelectionRange(a.value.length, a.value.length);
+      },
+      { injector: this.injector },
+    );
   }
 
   protected async readFile(input: HTMLInputElement): Promise<void> {

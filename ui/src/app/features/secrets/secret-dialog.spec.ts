@@ -132,6 +132,31 @@ describe('SecretDialog', () => {
     });
   });
 
+  it('starts the next line on Shift+Enter in the hidden value', async () => {
+    const { fixture, el } = await open({ name: 'creds', pair: false });
+    const value = el.querySelectorAll('input[type=password]')[0] as HTMLInputElement;
+    value.value = 'USERNAME=u';
+    value.dispatchEvent(new Event('input'));
+    const key = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, cancelable: true });
+    value.dispatchEvent(key);
+    await fixture.whenStable();
+    expect(key.defaultPrevented).toBe(true);
+    const area = el.querySelector('textarea') as HTMLTextAreaElement;
+    expect(area.value).toBe('USERNAME=u\n');
+    expect(document.activeElement).toBe(area);
+    expect(area.selectionStart).toBe(area.value.length);
+    area.value = 'USERNAME=u\nPASSWORD=p';
+    area.dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    el.querySelector('form')!.dispatchEvent(new Event('submit'));
+    await fixture.whenStable();
+    expect(close).toHaveBeenCalledWith({
+      name: 'creds',
+      value: 'USERNAME=u\nPASSWORD=p',
+      cluster: true,
+    });
+  });
+
   it('knows which settings take credentials', () => {
     expect(expectedFormat(['blocklists.crowdsec.credentials'])).toContain('USERNAME=');
     expect(expectedFormat(['backup.credentials'])).toContain('KEY=value');
