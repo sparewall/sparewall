@@ -4202,3 +4202,39 @@ fn legacy_tokens_are_renamed_to_free_names() {
     }
     assert_eq!(b.c.secret_get("token.api").unwrap().unwrap(), b"plain");
 }
+
+/// #398, review: a token's record from the peer never replaces an
+/// ordinary secret by the same name here, nor the other way round,
+/// whatever the versions.
+#[test]
+fn token_records_and_ordinary_secrets_never_replace_each_other() {
+    use sparewall_core::secrets::SecretClass;
+    use sparewall_core::tokens::Role;
+    let mut a = setup();
+    let mut b = setup();
+    // b has an ordinary node secret token.api; a makes a token "api",
+    // then revokes and remakes it, so its record is at a higher version.
+    b.c.secret_set("token.api", b"plain", SecretClass::Node)
+        .unwrap();
+    a.c.token_create("api", Role::Viewer, None).unwrap();
+    a.c.token_revoke("api").unwrap();
+    let (tok, _) = a.c.token_create("api", Role::Viewer, None).unwrap();
+    let changed = b.c.receive_secrets(a.c.cluster_secrets().unwrap()).unwrap();
+    assert!(!changed.iter().any(|n| n == "token.api"), "{changed:?}");
+    b.c.tokens_from_secrets(Some(&changed)).unwrap();
+    assert_eq!(b.c.secret_get("token.api").unwrap().unwrap(), b"plain");
+    assert_eq!(b.c.token_check(&tok).unwrap(), None);
+    // And the other way: an ordinary cluster secret from the peer doesn't
+    // replace a token's record here.
+    let mut c = setup();
+    let (ctok, _) = c.c.token_create("ci", Role::Viewer, None).unwrap();
+    let mut d = setup();
+    for _ in 0..3 {
+        d.c.secret_set("token.ci", b"plain", SecretClass::Cluster)
+            .unwrap();
+    }
+    let changed = c.c.receive_secrets(d.c.cluster_secrets().unwrap()).unwrap();
+    assert!(changed.is_empty(), "{changed:?}");
+    c.c.tokens_from_secrets(Some(&changed)).unwrap();
+    assert_eq!(c.c.token_check(&ctok).unwrap(), Some(Role::Viewer));
+}
