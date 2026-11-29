@@ -329,6 +329,9 @@ pub trait UpgradePeer {
     async fn upgrade(&self, image: &str) -> Result<(), String>;
 }
 
+/// How long the peer may take to download and stage an upgrade.
+const STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45 * 60);
+
 /// How long a hello may take.
 const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -354,12 +357,12 @@ impl UpgradePeer for LinkPeer {
     }
 
     async fn upgrade(&self, image: &str) -> Result<(), String> {
-        connect(self.link)
-            .await?
-            .upgrade(image)
+        let mut conn = connect(self.link).await?;
+        // Bounded (#419), generously: the peer downloads and stages the
+        // image before it replies, which a slow link makes long, but a
+        // stuck stage mustn't hold the upgrade forever.
+        crate::peer::bounded("stage the upgrade", STAGE_TIMEOUT, conn.upgrade(image))
             .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
             .map(|_| ())
     }
 }
