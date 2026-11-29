@@ -20,6 +20,7 @@ use sparewall_core::hostop::HostOp;
 use sparewall_core::pair::SyncState;
 use sparewall_core::secrets::{ADMIN_PASSWORD, SecretClass};
 use sparewall_core::tokens::Role;
+use sparewall_core::tokens::TOKEN_PREFIX;
 use sparewall_core::users::USER_PREFIX;
 use sparewall_core::{ApplyOptions, ApplyResult, Coordinator, Error, Generation, System};
 use tokio::sync::{Notify, broadcast};
@@ -923,6 +924,19 @@ where
                 message: "users are set with sparewall user".into(),
             });
         }
+        // An ordinary secret may have a name like a token's record (one
+        // made before tokens were shared): only a record is refused, or a
+        // value that would read as one.
+        if name.starts_with(TOKEN_PREFIX)
+            && (sparewall_core::tokens::is_token_record(value.as_bytes()) || {
+                let n = name.clone();
+                with_core(&fw.core, &fw.events, move |c| c.secret_is_token(&n)).await?
+            })
+        {
+            return Err(FirewallError::NotSupported {
+                message: "API tokens are made with sparewall token".into(),
+            });
+        }
         let info = with_core(&fw.core, &fw.events, move |c| {
             let admin_password = name == ADMIN_PASSWORD;
             if admin_password {
@@ -997,6 +1011,14 @@ where
         if name.starts_with(USER_PREFIX) {
             return Err(FirewallError::NotSupported {
                 message: "users are removed with sparewall user remove".into(),
+            });
+        }
+        if name.starts_with(TOKEN_PREFIX) && {
+            let n = name.clone();
+            with_core(&fw.core, &fw.events, move |c| c.secret_is_token(&n)).await?
+        } {
+            return Err(FirewallError::NotSupported {
+                message: "API tokens are revoked with sparewall token revoke".into(),
             });
         }
         // A deletion would neither reach the peer nor lock the account.

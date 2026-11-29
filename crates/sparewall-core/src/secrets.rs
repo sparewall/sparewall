@@ -249,6 +249,20 @@ impl<S: System> Coordinator<S> {
             if s.info.class != SecretClass::Cluster {
                 continue;
             }
+            // A token's record and an ordinary secret by the same
+            // `token.<name>` (#398) never replace each other, whatever
+            // their versions: each node keeps its own, and the token's
+            // reconciliation leaves the ordinary one alone.
+            if s.info.name.starts_with(crate::tokens::TOKEN_PREFIX)
+                && let Some(have) = self.secret_get(&s.info.name)?
+                && crate::tokens::is_token_record(&have) != crate::tokens::is_token_record(&s.value)
+            {
+                tracing::warn!(
+                    secret = s.info.name,
+                    "the peer's secret and this node's by that name differ in kind (an API token's record and an ordinary secret): kept this node's"
+                );
+                continue;
+            }
             let take = match self.secret_info(&s.info.name)? {
                 None => true,
                 Some(have) if have.version < s.info.version => true,

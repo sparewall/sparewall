@@ -184,6 +184,29 @@ already bound to it. From another machine, point a context's
 side: `sparewall bridge --socket /run/sparewall-api/org.sparewall.Api`
 runs without `sudo`.
 
+**In a pair,** a token follows the pair, like a user: one made on
+either node works on both, so a scraper or script that uses a gateway
+address keeps working after a fail over, and revoking it on either node
+revokes it on both. Only its hash, name, role and expiry are shared,
+never the token itself. Each node keeps its own last use, so `token
+list` on a node shows when that node last saw it. Browser sessions stay
+with the node that signed the user in.
+
+Tokens made by an earlier release were each node's own. After the
+upgrade, each node shares its tokens with the pair at start. If the
+pair already has another token by the same name, the node keeps its own
+under `<name>-<node>` (or `<name>-<node>-2`, and so on), and logs a
+warning, so both tokens keep working.
+
+- **During a rolling upgrade,** until both nodes run this release, a
+  token made or revoked on one node isn't applied on the other: the
+  older node keeps its own tokens as they were. Revoke a token on both
+  nodes if it can't wait, or make and revoke tokens once both nodes
+  are upgraded.
+- **Secrets named `token.<name>`:** a token's shared record is the
+  cluster secret `token.<name>`. An ordinary secret made with such a
+  name before is left alone, and a token can't take its name.
+
 ### Users
 
 People log in to the web UI as named users, each with one of the roles
