@@ -17,9 +17,10 @@ use futures_util::Stream;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sparewall_api::{
-    DelegatedPrefix, EventReply, FailoverReply, FetchReply, HelloReply, LineageEntry,
-    LinkDecisionReply, NetworkReach, PEER_PORT, PEER_PROTOCOL, PeerError, PeerGeneration,
-    PeerProxy, PeerSecret, PeerSecretsProxy, PushReply, PutSecretsReply, UpgradeReply,
+    BlocklistCopyReply, DelegatedPrefix, EventReply, FailoverReply, FetchReply, HelloReply,
+    LineageEntry, LinkDecisionReply, NetworkReach, PEER_PORT, PEER_PROTOCOL, PeerError,
+    PeerGeneration, PeerProxy, PeerSecret, PeerSecretsProxy, PushReply, PutSecretsReply,
+    UpgradeReply,
 };
 use sparewall_core::pair::{NodeView, SyncState, adopt_peer_base, push_plan, sync_state};
 use sparewall_core::secrets::{ADMIN_PASSWORD, SecretClass, SecretInfo, SharedSecret};
@@ -433,6 +434,33 @@ impl PeerInterface {
             Box::pin(tokio_stream::empty())
         };
         tokio_stream::once(head).chain(rest)
+    }
+
+    /// This node's kept copy of a blocklist its active document names
+    /// (#410), when newer than the caller's.
+    async fn blocklist(
+        &mut self,
+        url: String,
+        have: Option<i64>,
+    ) -> Result<BlocklistCopyReply, PeerError> {
+        with_core_raw(&self.core, &self.events, move |c| {
+            let named = c
+                .active_document()?
+                .is_some_and(|d| d.blocklists.values().any(|b| b.url == url));
+            if !named {
+                return Ok(BlocklistCopyReply {
+                    fetched: None,
+                    entries: None,
+                });
+            }
+            Ok(crate::blocklists::copy_for_peer(
+                c.store().root(),
+                &url,
+                have,
+            ))
+        })
+        .await
+        .map_err(peer_error)
     }
 
     async fn fetch(&mut self, id: Option<i64>) -> Result<FetchReply, PeerError> {

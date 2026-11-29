@@ -3,10 +3,16 @@
 //! sets ([`sparewall_config::blocklists::set_names`]), which the ruleset
 //! drops traffic from (or to) and a reload keeps.
 //!
-//! Every node fetches for itself, master or backup, so a failover changes
-//! nothing. A list that can't be fetched keeps its last copy, and a
-//! reboot loads the kept copy before fetching. Applying a configuration
-//! never waits for a list.
+//! A pair fetches each list once (#410): a publisher may limit requests
+//! per integration (CrowdSec's answers the second node's fetch with 429),
+//! and both nodes fetch through the same address. The master fetches;
+//! the backup takes the master's kept copy over the sync link while it
+//! reaches it, stored with the master's fetch time, so its sets are as
+//! current as the master's when a failover makes it master. A node that
+//! is master, standalone, or can't get a copy from its peer (unreachable,
+//! or an older release) fetches for itself. A list that can't be fetched
+//! keeps its last copy, and a reboot loads the kept copy before fetching.
+//! Applying a configuration never waits for a list.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -53,6 +59,63 @@ fn kept(p: &Parsed) -> String {
         s.push('\n');
     }
     s
+}
+
+/// The kept copy of the list at `url` under `state_dir`, for the peer
+/// (#410): when it was fetched, and the copy itself if it is newer than
+/// the caller's (`have`, Unix time).
+pub fn copy_for_peer(
+    state_dir: &Path,
+    url: &str,
+    have: Option<i64>,
+) -> sparewall_api::BlocklistCopyReply {
+    let path = cached(&state_dir.join(CACHE_DIR), url);
+    let fetched = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
+    let newer = fetched.is_some_and(|f| have.is_none_or(|h| f > h));
+    sparewall_api::BlocklistCopyReply {
+        fetched,
+        entries: newer.then(|| std::fs::read_to_string(&path).ok()).flatten(),
+    }
+}
+
+/// When the kept copy at `p` was fetched (Unix time).
+fn fetched_at(p: &Path) -> Option<i64> {
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+}
+
+/// What the peer, the master, says of a list: `Ok(true)` when this node
+/// now holds its copy (taken just now, or already as new), `Ok(false)`
+/// when the master has none yet, or why it couldn't be asked.
+async fn from_master(link: crate::peer::Link, url: &str, path: &Path) -> Result<bool, String> {
+    use sparewall_api::PeerBlocklistProxy;
+    let have = fetched_at(path);
+    let mut conn = crate::peer::connect(link).await?;
+    let r = tokio::time::timeout(Duration::from_secs(60), conn.blocklist(url, have))
+        .await
+        .map_err(|_| "the peer did not answer in 60 s".to_string())?
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let Some(fetched) = r.fetched else {
+        return Ok(false);
+    };
+    if let Some(entries) = r.entries {
+        sparewall_core::store::write_atomic(path, entries.as_bytes())
+            .map_err(|e| format!("cannot keep it: {e}"))?;
+        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(fetched.max(0) as u64);
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(when));
+    }
+    Ok(true)
 }
 
 /// The `nft -f` script that makes a set hold exactly `els`: flushed and
@@ -149,6 +212,9 @@ struct State {
     /// Rounds in a row a set of the list couldn't be loaded, and why. One
     /// is an apply on its way (the set isn't there yet); more is health's.
     load_failures: (u32, String),
+    /// The peer whose copy this node holds, while it takes the master's
+    /// (#410); none while it fetches for itself.
+    from: Option<String>,
 }
 
 /// Health: degraded for a list never fetched once a fetch failed, one
@@ -181,8 +247,11 @@ fn assess(
                 a.as_secs() / 3600
             )),
             Some(a) => fine.push(format!(
-                "{name}: {n} entries, fetched {} min ago",
-                a.as_secs() / 60
+                "{name}: {n} entries, fetched {} min ago{}",
+                a.as_secs() / 60,
+                s.and_then(|s| s.from.as_deref())
+                    .map(|p| format!(" by {p}"))
+                    .unwrap_or_default()
             )),
         }
         if let Some(s) = s
@@ -207,7 +276,12 @@ fn assess(
     }
 }
 
-pub async fn blocklist_loop(core: Core, events: broadcast::Sender<Value>, state_dir: PathBuf) {
+pub async fn blocklist_loop(
+    core: Core,
+    events: broadcast::Sender<Value>,
+    state_dir: PathBuf,
+    pair: crate::peer::Pair,
+) {
     let dir = state_dir.join(CACHE_DIR);
     let _ = std::fs::create_dir_all(&dir);
     let mut rx = events.subscribe();
@@ -232,13 +306,63 @@ pub async fn blocklist_loop(core: Core, events: broadcast::Sender<Value>, state_
                 .is_some()
         });
         state.retain(|n, _| wanted.contains_key(n));
+        // In a pair, the backup takes the master's copies (#410): the peer
+        // it reaches is the master while this node is the backup.
+        let master = {
+            let p = pair.lock().unwrap_or_else(|p| p.into_inner());
+            (p.role.as_deref() == Some("BACKUP") && p.reachable)
+                .then(|| p.peer.clone())
+                .flatten()
+        };
+        let link = match (&master, &doc) {
+            (Some(_), Some(d)) => {
+                let node = with_core_raw(&core, &events, |c| Ok(c.node().to_string()))
+                    .await
+                    .unwrap_or_default();
+                crate::peer::tunnel_addrs(d, &node)
+                    .map(|(own, peer, _)| crate::peer::Link { own, peer })
+            }
+            _ => None,
+        };
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for (name, b) in &wanted {
             let st = state.entry(name.clone()).or_default();
             let path = cached(&dir, &b.url);
             let due = age(&path).is_none_or(|a| a.as_secs() >= b.refresh_secs());
             let waiting = st.failed.as_ref().is_some_and(|(t, _)| t.elapsed() < RETRY);
-            if due && !waiting {
+            // The master's copy, every round while it has one: cheap, as
+            // it's sent only when newer than this node's.
+            let mut taken = false;
+            if let (Some(peer), Some(link)) = (&master, link) {
+                match from_master(link, &b.url, &path).await {
+                    Ok(true) => {
+                        if st.from.as_deref() != Some(peer.as_str()) {
+                            tracing::info!(list = name, peer, "taking a blocklist from the master");
+                        }
+                        st.from = Some(peer.clone());
+                        st.failed = None;
+                        taken = true;
+                    }
+                    // Not fetched there yet: wait for it rather than fetch
+                    // too, which a publisher could refuse (429).
+                    Ok(false) => {
+                        st.from = Some(peer.clone());
+                        taken = true;
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            list = name,
+                            peer,
+                            error = e,
+                            "cannot take a blocklist from the master"
+                        );
+                        st.from = None;
+                    }
+                }
+            } else {
+                st.from = None;
+            }
+            if due && !waiting && !taken {
                 let got = match auth(&core, &events, b).await {
                     Ok(a) => crate::filters::fetch_with(&b.url, a.as_deref()).await,
                     Err(e) => Err(e),
@@ -365,6 +489,33 @@ pub async fn blocklist_loop(core: Core, events: broadcast::Sender<Value>, state_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #410: a node hands its kept copy to the peer only when it is newer
+    /// than the peer's, and says when it fetched it either way.
+    #[test]
+    fn a_kept_copy_goes_to_the_peer_when_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://lists.example/x.txt";
+        assert!(copy_for_peer(dir.path(), url, None).fetched.is_none());
+        let path = cached(&dir.path().join(CACHE_DIR), url);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "198.51.100.7\n").unwrap();
+        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let fresh = copy_for_peer(dir.path(), url, None);
+        assert_eq!(fresh.fetched, Some(1_800_000_000));
+        assert_eq!(fresh.entries.as_deref(), Some("198.51.100.7\n"));
+        let older = copy_for_peer(dir.path(), url, Some(1_700_000_000));
+        assert!(older.entries.is_some());
+        let same = copy_for_peer(dir.path(), url, Some(1_800_000_000));
+        assert_eq!((same.fetched, same.entries), (Some(1_800_000_000), None));
+        assert_eq!(fetched_at(&path), Some(1_800_000_000));
+    }
 
     #[test]
     fn a_set_is_flushed_and_refilled_in_one_script() {
