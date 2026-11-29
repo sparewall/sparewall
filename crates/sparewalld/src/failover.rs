@@ -413,6 +413,7 @@ mod tests {
             reach: vec![],
             schema: None,
             delegated: vec![],
+            version: None,
         };
         change(&mut h);
         FakePeer {

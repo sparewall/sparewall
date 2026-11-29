@@ -86,6 +86,16 @@ pub struct State {
 /// What status and `/metrics` read: `None` while the check is off.
 static CURRENT: Mutex<Option<State>> = Mutex::new(None);
 
+/// Wakes [`check_loop`] to check at once (#389).
+static CHECK_NOW: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Check the channel now, as a check from the web UI or the CLI asks, so
+/// that status, the motd and `/metrics` show the same answer. Does
+/// nothing while the check is off.
+pub fn check_now() {
+    CHECK_NOW.notify_one();
+}
+
 fn set_current(s: Option<State>) {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = s;
 }
@@ -312,6 +322,9 @@ pub async fn check_loop(core: Core, events: broadcast::Sender<Value>) {
     let mut state = load(path);
     let mut next = Instant::now() + between(FIRST);
     let mut last: Option<(bool, Option<String>)> = None;
+    // A check someone asked for (`check_now`): its answer is sent even
+    // when nothing changed, so a page waiting on it shows when it ran.
+    let mut asked = false;
     loop {
         let want = with_core_raw(&core, &events, |c| {
             let u = c.active_document()?.and_then(|d| d.updates);
@@ -326,6 +339,7 @@ pub async fn check_loop(core: Core, events: broadcast::Sender<Value>) {
             continue;
         };
         if !on {
+            asked = false;
             // Also forget a state left from before a restart.
             if current().is_some() || state != State::default() {
                 tracing::info!("the update check is off (updates.check)");
@@ -383,16 +397,24 @@ pub async fn check_loop(core: Core, events: broadcast::Sender<Value>) {
                 state = s;
                 save(path, &state);
                 set_current(Some(state.clone()));
+                if std::mem::take(&mut asked) && change.is_none() {
+                    let _ = events.send(json!({"type": "update", "update": status()}));
+                }
                 next = Instant::now() + wait;
             }
         }
         last = Some((on, channel));
         let now = Instant::now();
-        tokio::time::sleep(
-            POLL.min(next.saturating_duration_since(now))
-                .max(Duration::from_secs(1)),
-        )
-        .await;
+        tokio::select! {
+            () = tokio::time::sleep(
+                POLL.min(next.saturating_duration_since(now))
+                    .max(Duration::from_secs(1)),
+            ) => {}
+            () = CHECK_NOW.notified() => {
+                next = Instant::now();
+                asked = true;
+            }
+        }
     }
 }
 

@@ -41,6 +41,8 @@ pub struct PairStatus {
     pub state: Option<SyncState>,
     pub peer_view: Option<NodeView>,
     pub peer_image: Option<String>,
+    /// The peer's version, from its last hello (#389).
+    pub peer_version: Option<String>,
     pub last_error: Option<String>,
     /// VRRP role from keepalived (`MASTER`, `BACKUP`, `FAULT`).
     pub role: Option<String>,
@@ -226,6 +228,7 @@ impl PeerInterface {
                 reach,
                 schema: Some(i64::from(sparewall_config::SCHEMA_VERSION)),
                 delegated,
+                version: Some(sparewall_core::VERSION.to_string()),
             }))
         })
         .await
@@ -747,6 +750,7 @@ async fn sync_once(
             Ok(h) => {
                 status.reachable = true;
                 status.peer_image = h.image.clone();
+                status.peer_version = h.version.clone();
                 // What the peer reads, for refusing a change it could not
                 // (#168). One that does not say reads revision 1 only.
                 let reads = h

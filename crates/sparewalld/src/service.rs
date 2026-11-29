@@ -1056,6 +1056,16 @@ where
             doc_channel.as_deref(),
             tracked.as_deref(),
         );
+        // A check of what the background check checks (the channel's, no
+        // other image or channel asked for) refreshes its answer too, so
+        // the status reply agrees with this one (#389).
+        if image.is_none()
+            && channel
+                .as_deref()
+                .is_none_or(|c| Some(c) == doc_channel.as_deref())
+        {
+            crate::update::check_now();
+        }
         let t = target.clone();
         let remote = tokio::task::spawn_blocking(move || crate::upgrade::inspect(&t))
             .await
@@ -2132,6 +2142,7 @@ pub fn status(
             "peer_applied_hash": pair.peer_view.as_ref().and_then(|v| v.applied.clone()),
             "image": booted_image_digest(),
             "peer_image": pair.peer_image,
+            "peer_version": pair.peer_version,
             "sync_public_key": sync_key,
             "last_error": pair.last_error,
             "last_apply_ms": c.last_apply_ms(),

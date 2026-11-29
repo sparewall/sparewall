@@ -1452,7 +1452,13 @@ upgrade"), which changes neither the health summary nor any exit code,
 and `sparewall upgrade --check` shows when the node last checked on its
 own. The web UI shows the same on its status page, with a link to
 the release notes, and a small update icon beside the node's name on
-every page. Admins can start the upgrade there: it runs
+every page. Its Updates card is always there: the version the node
+runs, where it checks, and when it last did and what it found ("Up to
+date", what's available, or why the check failed), or that checks are
+off. **Check now** (any role but `monitor`) checks the channel at once,
+and the node's own answer (status, the login banner, `/metrics`)
+follows. The toolbar shows the version beside the node's name, and on
+a pair the Pair card says which release each node runs. Admins can start the upgrade there: it runs
 what `sparewall upgrade` runs, to the document's channel, after a
 confirmation, and the page follows its steps. When the node serving the
 page reboots, the page says so, reconnects, and shows how the node came

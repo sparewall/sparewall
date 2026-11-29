@@ -33,6 +33,12 @@ export class NodeStatus {
       ? updateNotice(this.status.value().update as unknown as UpdateState | undefined)
       : undefined,
   );
+  /** The Sparewall version this node runs (#389). */
+  readonly version = computed(() =>
+    this.status.hasValue()
+      ? (this.status.value().update as unknown as UpdateState | undefined)?.running
+      : undefined,
+  );
   /** ok, degraded or failed. */
   readonly level = computed(() =>
     this.status.hasValue()

@@ -19,6 +19,9 @@
       <span class="dot" aria-hidden="true"></span>
       {{ name }}
       <span class="cdk-visually-hidden">: {{ node.level() }}</span>
+      @if (node.version(); as v) {
+        <span class="version" data-testid="version">{{ v }}</span>
+      }
     </a>
   }
   @if (node.update(); as u) {

@@ -76,6 +76,7 @@ describe('PairCard (#313)', () => {
     fixture.componentRef.setInput('sync', y);
     fixture.componentRef.setInput('node', 'fw1');
     fixture.componentRef.setInput('role', role);
+    fixture.componentRef.setInput('version', '0.10.0');
     await fixture.whenStable();
     const el = fixture.nativeElement as HTMLElement;
     const button = (text: string) =>
@@ -95,6 +96,20 @@ describe('PairCard (#313)', () => {
     expect(await text(sync())).toBe('In sync, at generation 7.');
     expect(await text(sync({ state: 'behind', peer_active: 8 }))).toBe(
       'Sync: behind, at generation 7 here and 8 on fw2.',
+    );
+  });
+
+  it('says which release each node runs (#389)', async () => {
+    const versions = async (y: SyncState) => {
+      const fixture = (await render(y)).el;
+      return fixture.querySelector('[data-testid=versions]')?.textContent?.trim();
+    };
+    expect(await versions(sync({ peer_version: '0.10.0' }))).toBe('Both nodes run 0.10.0.');
+    expect(await versions(sync({ peer_version: '0.9.0' }))).toBe(
+      'This node runs 0.10.0, and fw2 runs 0.9.0.',
+    );
+    expect(await versions(sync())).toBe(
+      "This node runs 0.10.0. fw2 doesn't say which release it runs.",
     );
   });
 

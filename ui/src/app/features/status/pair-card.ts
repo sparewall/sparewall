@@ -48,6 +48,9 @@ export function failoverBlocked(role: string | undefined, sync: SyncState): stri
           </mat-card-header>
           <mat-card-content>
             <p>{{ summary() }}</p>
+            @if (versions(); as v) {
+              <p data-testid="versions">{{ v }}</p>
+            }
             @if (result(); as r) {
               <p role="status">{{ r }}</p>
             }
@@ -95,6 +98,8 @@ export class PairCard {
   readonly sync = input<SyncState | undefined>();
   readonly node = input.required<string>();
   readonly role = input<string | undefined>();
+  /** This node's version (#389). */
+  readonly version = input<string | undefined>();
   protected readonly canAct = computed(() => this.session.can('operator'));
   /** "In sync, at generation 9." and, when the nodes differ, where each is. */
   protected readonly summary = computed(() => {
@@ -106,6 +111,16 @@ export class PairCard {
         ? ` here and ${y.peer_active} on ${y.peer}`
         : '';
     return `${state}, at generation ${y.active}${where}.`;
+  });
+  /** Which release each node runs (#389): a pair partway through an upgrade runs two. */
+  protected readonly versions = computed(() => {
+    const y = this.sync();
+    const ours = this.version();
+    if (!y?.peer || !ours) return '';
+    const theirs = y.peer_version;
+    if (!theirs) return `This node runs ${ours}. ${y.peer} doesn't say which release it runs.`;
+    if (theirs === ours) return `Both nodes run ${ours}.`;
+    return `This node runs ${ours}, and ${y.peer} runs ${theirs}.`;
   });
   protected readonly blocked = computed(() => {
     const y = this.sync();

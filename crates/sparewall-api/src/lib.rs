@@ -435,6 +435,10 @@ pub struct HelloReply {
     /// reply arrives.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegated: Vec<DelegatedPrefix>,
+    /// The callee's Sparewall version (#389). Releases before it was
+    /// reported don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// A prefix DHCPv6 delegated, with the seconds left of its lifetimes when

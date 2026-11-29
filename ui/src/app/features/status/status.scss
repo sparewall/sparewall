@@ -127,3 +127,9 @@
     font-weight: normal;
   }
 }
+
+// Where the update check looks (#389).
+.update .detail {
+  color: var(--mat-sys-on-surface-variant);
+  font: var(--mat-sys-body-small);
+}

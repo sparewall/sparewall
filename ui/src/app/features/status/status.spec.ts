@@ -67,9 +67,54 @@ async function render(r: object, role = 'admin') {
 }
 
 describe('Status, updates', () => {
-  it('shows nothing when nothing is offered', async () => {
-    const { card } = await render(reply({ enabled: true, running: '0.4.0', available: 'none' }));
-    expect(card).toBeNull();
+  it('says a node is up to date, and where it looked (#389)', async () => {
+    const { card } = await render(
+      reply({
+        enabled: true,
+        running: '0.4.0',
+        available: 'none',
+        target: 'ghcr.io/sparewall/sparewall:stable',
+        checked: '2026-11-29T09:29:07Z',
+      }),
+    );
+    expect(card?.querySelector('mat-card-title')?.textContent).toContain('Up to date');
+    expect(card?.textContent).toMatch(/Running 0\.4\.0\s+·\s+checked Nov 29, 2026/);
+    expect(card?.textContent).toContain('From ghcr.io/sparewall/sparewall:stable');
+    expect(card?.textContent).not.toContain('Upgrade');
+  });
+
+  it('says when update checks are off, and still offers a check', async () => {
+    const { card } = await render(reply({ enabled: false, running: '0.4.0' }));
+    expect(card?.textContent).toContain('Update checks are off');
+    expect(card?.querySelector('mat-card-actions button')?.textContent).toContain('Check now');
+  });
+
+  it('checks now for a viewer, and says what the check found', async () => {
+    const { card, http, fixture } = await render(
+      reply({
+        enabled: true,
+        running: '0.4.0',
+        available: 'none',
+        checked: '2026-11-29T09:29:07Z',
+      }),
+      'viewer',
+    );
+    (card!.querySelector('mat-card-actions button') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(card?.textContent).toContain('Checking…');
+    http.expectOne('/call/org.sparewall.Upgrade.Check').flush({
+      booted: 'r@sha256:a',
+      target: 'ghcr.io/sparewall/sparewall:stable',
+      available: true,
+      version: '0.4.1',
+      running: '0.4.0',
+    });
+    await new Promise((r) => setTimeout(r));
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(card?.textContent).toContain(
+      '0.4.1 is available on ghcr.io/sparewall/sparewall:stable.',
+    );
   });
 
   it('names a newer version, its notes, and offers an admin the upgrade', async () => {
@@ -79,7 +124,7 @@ describe('Status, updates', () => {
         running: '0.4.0',
         available: 'newer',
         version: '0.4.1',
-        checked: 't',
+        checked: '2026-11-29T09:29:07Z',
       }),
     );
     expect(card?.textContent).toContain('0.4.1 is available');
@@ -96,7 +141,8 @@ describe('Status, updates', () => {
       'viewer',
     );
     expect(card?.textContent).toContain('0.4.1 is available');
-    expect(card?.querySelector('button')).toBeNull();
+    const buttons = [...(card?.querySelectorAll('button') ?? [])].map((b) => b.textContent);
+    expect(buttons.some((b) => b?.includes('Upgrade'))).toBe(false);
     expect(card?.textContent).toContain('An admin can upgrade from here.');
   });
 
