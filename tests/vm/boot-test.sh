@@ -661,7 +661,10 @@ vm 'sudo sparewall status -o json' > status.json
 vm 'sudo systemctl stop sparewalld.socket sparewalld.service'
 vm "printf '%s\n' '$PASSWORD' > /tmp/pw"
 vm "sudo sparewall restore --repository $REPO --password-file /tmp/pw" 2>&1 | tee restore.txt
-grep -q '3 secrets' restore.txt || fail "the secrets were not restored"
+# Every cluster secret: the backup password, the admin's, log-token, and
+# each API token's record (#398), so tokens survive a reinstall.
+want=$(jq '[.[] | select(.class == "cluster")] | length' secrets-before.json)
+grep -q "$want secrets" restore.txt || fail "the secrets were not restored (want $want): $(cat restore.txt)"
 vm 'sudo test -s /var/lib/containers/storage/volumes/sparewall-kea-leases/_data/kea-leases4.csv' \
     || fail "the DHCP leases were not restored"
 vm 'sudo systemctl start sparewalld.socket sparewalld.service' || true
@@ -675,6 +678,12 @@ diff -u export-before.yaml export-after.yaml || fail "the restored document diff
 vm 'sudo sparewall secret list -o json' > secrets-after.json
 [ "$(jq -c '[.[].name]' secrets-after.json)" = "$(jq -c '[.[].name]' secrets-before.json)" ] \
     || fail "secrets differ: $(jq -c '[.[].name]' secrets-after.json)"
+# The API tokens come back with their records (#398).
+vm 'sudo sparewall token list -o json' > tokens-after.json
+for t in $(jq -r '.[] | select(.name | startswith("token.")) | .name | ltrimstr("token.")' secrets-before.json); do
+    jq -e --arg t "$t" 'any(.[]; .name == $t)' tokens-after.json >/dev/null \
+        || fail "the API token $t was not restored: $(jq -c '[.[].name]' tokens-after.json)"
+done
 vm 'ip -br link' | grep -q '^uplink ' || fail "port not named uplink after the restore"
 deadline=$((SECONDS + 180))
 until vm 'sudo sparewall health' >/dev/null 2>&1; do
