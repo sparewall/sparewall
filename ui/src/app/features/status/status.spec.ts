@@ -253,3 +253,26 @@ describe('withoutHint', () => {
     ).toBe('the scheduled upgrade at t failed: x; scheduled upgrades wait until acknowledged');
   });
 });
+
+describe('Status, layout (#401)', () => {
+  const links = (n: number) =>
+    Object.fromEntries(Array.from({ length: n }, (_, i) => [`l${i}`, 'up']));
+
+  it("gives a pair's many links two columns, and a single node's few one", async () => {
+    const many = await render({ ...reply(undefined), links: links(10) });
+    expect(many.el.querySelector('[data-testid=links]')!.classList).toContain('wide');
+    TestBed.resetTestingModule();
+    const few = await render({ ...reply(undefined), links: links(6) });
+    expect(few.el.querySelector('[data-testid=links]')!.classList).not.toContain('wide');
+  });
+
+  it('puts the short Connections card before Links', async () => {
+    const { el } = await render({
+      ...reply(undefined),
+      links: links(3),
+      conntrack: { count: 10, max: 100 },
+    });
+    const titles = [...el.querySelectorAll('mat-card-title')].map((t) => t.textContent?.trim());
+    expect(titles.indexOf('Connections')).toBeLessThan(titles.indexOf('Links'));
+  });
+});
