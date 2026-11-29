@@ -1213,6 +1213,18 @@ impl<S: System> Coordinator<S> {
             return Ok(());
         }
         match &state.pending {
+            // Too late once its window closed (#417): a revert is on its
+            // way, and a failed one is being retried, which a confirm
+            // would stop with a mixture running. A prepared sync-link
+            // change has no deadline of its own.
+            Some(p) if p.id == id && !p.prepared && (p.reverting || now_unix() >= p.deadline) => {
+                tracing::warn!(
+                    id,
+                    revert_to = p.revert_to,
+                    "refused a confirm after the window closed"
+                );
+                Err(Error::NotPending(id))
+            }
             Some(p) if p.id == id => self.finish_confirm(state, id),
             None if state.active == id => Ok(()),
             _ => Err(Error::NotPending(id)),
@@ -1238,6 +1250,15 @@ impl<S: System> Coordinator<S> {
             revert_to = p.revert_to,
             "confirm window expired; reverting"
         );
+        // Recorded before the revert, so that while a failed one is
+        // retried the change can't be confirmed (#417).
+        if !p.reverting {
+            let mut st = state.clone();
+            if let Some(q) = st.pending.as_mut() {
+                q.reverting = true;
+            }
+            self.store.set_state(&st)?;
+        }
         let from = state.active;
         let reason = if p.from_peer || p.peer_gate {
             "the peer did not confirm it in time"
@@ -1851,6 +1872,11 @@ impl<S: System> Coordinator<S> {
     /// Install a generation's rendered files and reload what changed.
     fn activate(&mut self, id: u64, old: Option<&Rendered>, early: bool) -> Result<(), Error> {
         let t0 = Instant::now();
+        // After an activation failed (#416), what runs is a mixture the
+        // recorded generation doesn't describe: diffing against it would
+        // leave whatever the failure left. So every layer is applied, as
+        // at boot, until one succeeds.
+        let old = old.filter(|_| self.applied_hash.is_some());
         let r = self.rendered_for(id)?;
         let files = subsystem_files;
         let changed = |s: Subsystem| old.is_none_or(|o| o.subsystem(s) != r.subsystem(s));

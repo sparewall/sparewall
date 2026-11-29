@@ -3118,6 +3118,70 @@ fn failed_compensation_reports_apply_failed() {
     }
 }
 
+/// #416: after a change failed and its compensation failed too, what runs
+/// is a mixture no generation describes, so the next change applies every
+/// layer, as at boot, rather than only what differs from the record. Once
+/// a change succeeds, changes are incremental again.
+#[test]
+fn a_change_after_a_failed_compensation_applies_every_layer() {
+    for step in STEPS {
+        let (mut a, _b, _, v2) = peers_with_change();
+        let v3 = change_every_layer(&v2);
+        fail_at(&mut a, step, Some(format!("injected at {step}")), false);
+        assert!(a.c.apply(v3, &opts(2, None)).is_err(), "{step}");
+        assert_eq!(a.c.applied().unwrap(), None, "{step}");
+        fail_at(&mut a, step, None, false);
+        // A change to the firewall only.
+        let mut v4 = v2.clone();
+        v4["policy"]["users->self"]["action"] = json!("reject");
+        a.c.system().log.clear();
+        a.c.apply(v4.clone(), &opts(2, None)).unwrap();
+        let log = a.c.system().log.clone();
+        for want in ["networkd-apply", "install dhcp"] {
+            assert!(
+                log.iter().any(|l| l == want),
+                "{step}: no {want} in {log:?}"
+            );
+        }
+        assert!(a.c.applied().unwrap().is_some(), "{step}");
+        // Applied now: the next firewall-only change is incremental.
+        let mut v5 = v4.clone();
+        v5["policy"]["users->self"]["action"] = json!("drop");
+        let active = a.c.active().unwrap();
+        a.c.system().log.clear();
+        a.c.apply(v5, &opts(active, None)).unwrap();
+        let log = a.c.system().log.clone();
+        assert!(
+            !log.iter()
+                .any(|l| l == "install dhcp" || l == "networkd-apply"),
+            "{step}: {log:?}"
+        );
+    }
+}
+
+/// #417: once a change's window closed and its revert failed, a late
+/// confirm is refused: the pending record stays, and the next tick
+/// finishes the revert, rather than the node keeping the mixture.
+#[test]
+fn a_confirm_after_the_window_closed_is_refused() {
+    let (mut a, _b, _, v2) = peers_with_change();
+    let v3 = change_every_layer(&v2);
+    a.c.apply(v3, &opts(2, Some(60))).unwrap();
+    let deadline = a.c.state().unwrap().pending.unwrap().deadline;
+    fail_at(&mut a, "services", Some("injected".into()), false);
+    assert!(a.c.tick(deadline).is_err());
+    assert!(matches!(a.c.confirm(3), Err(Error::NotPending(3))));
+    let st = a.c.state().unwrap();
+    assert_eq!(
+        st.pending.as_ref().map(|p| (p.id, p.reverting)),
+        Some((3, true))
+    );
+    fail_at(&mut a, "services", None, false);
+    assert_eq!(a.c.tick(deadline + 1).unwrap(), Some(2));
+    let st = a.c.state().unwrap();
+    assert_eq!((st.active, st.confirmed, st.pending), (2, 2, None));
+}
+
 /// #14: a failed revert of an expired change is retried on every tick:
 /// the change stays pending and health failed until the revert succeeds.
 /// (A failed new change, by contrast, is not retried.)
@@ -4237,4 +4301,24 @@ fn token_records_and_ordinary_secrets_never_replace_each_other() {
     assert!(changed.is_empty(), "{changed:?}");
     c.c.tokens_from_secrets(Some(&changed)).unwrap();
     assert_eq!(c.c.token_check(&ctok).unwrap(), Some(Role::Viewer));
+}
+
+/// #420: a generation is pruned by renaming it aside first, so a crash
+/// partway through deleting it never leaves one that lists but can't be
+/// read; opening the store finishes a prune a crash cut short.
+#[test]
+fn a_prune_cut_short_is_finished_at_open() {
+    let mut t = setup();
+    t.c.apply(example(), &opts(0, None)).unwrap();
+    let gens = t.c.store().root().join("generations");
+    // As a crash would leave it: renamed aside, half deleted.
+    let aside = gens.join(".prune-7");
+    std::fs::create_dir_all(aside.join("rendered")).unwrap();
+    std::fs::write(aside.join("rendered/x"), "x").unwrap();
+    // And one torn some other way: no meta.json, so not listed.
+    std::fs::create_dir_all(gens.join("9")).unwrap();
+    std::fs::write(gens.join("9/document.json"), "{}").unwrap();
+    let store = sparewall_core::store::Store::open(t.c.store().root()).unwrap();
+    assert!(!aside.exists(), "the prune was finished");
+    assert_eq!(store.ids().unwrap(), vec![1]);
 }
