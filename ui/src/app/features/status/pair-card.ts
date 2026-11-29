@@ -47,14 +47,7 @@ export function failoverBlocked(role: string | undefined, sync: SyncState): stri
             <mat-card-subtitle>{{ node() }} ({{ role() }}) and {{ y.peer }}</mat-card-subtitle>
           </mat-card-header>
           <mat-card-content>
-            <p>
-              {{ y.state === 'in-sync' ? 'In sync' : 'Sync: ' + y.state }}, at generation
-              {{ y.active }}
-              @if (y.peer_active !== null && y.peer_active !== y.active) {
-                here and {{ y.peer_active }} on {{ y.peer }}
-              }
-              .
-            </p>
+            <p>{{ summary() }}</p>
             @if (result(); as r) {
               <p role="status">{{ r }}</p>
             }
@@ -103,6 +96,17 @@ export class PairCard {
   readonly node = input.required<string>();
   readonly role = input<string | undefined>();
   protected readonly canAct = computed(() => this.session.can('operator'));
+  /** "In sync, at generation 9." and, when the nodes differ, where each is. */
+  protected readonly summary = computed(() => {
+    const y = this.sync();
+    if (!y) return '';
+    const state = y.state === 'in-sync' ? 'In sync' : `Sync: ${y.state}`;
+    const where =
+      y.peer_active !== null && y.peer_active !== y.active
+        ? ` here and ${y.peer_active} on ${y.peer}`
+        : '';
+    return `${state}, at generation ${y.active}${where}.`;
+  });
   protected readonly blocked = computed(() => {
     const y = this.sync();
     return y ? failoverBlocked(this.role(), y) : 'No pair.';
