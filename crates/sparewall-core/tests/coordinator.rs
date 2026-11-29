@@ -4244,7 +4244,7 @@ fn token_records_and_ordinary_secrets_never_replace_each_other() {
 /// while a change waits for confirmation here.
 #[test]
 fn a_stored_generation_is_not_rerun_by_a_push() {
-    let (mut a, mut b, g2, v2) = peers_with_change();
+    let (a, mut b, g2, v2) = peers_with_change();
     b.c.receive(&g2, v2.clone(), PeerGate::Immediate).unwrap();
     let g1 = a.c.generation(1).unwrap();
     let v1 = a.c.document_value(1).unwrap();
@@ -4290,7 +4290,7 @@ fn a_peers_pending_change_keeps_its_health_gate() {
         "{e}"
     );
     // It broke a link: confirming it here is refused, as the peer's would be.
-    let l = m.required_links.iter().next().unwrap().clone();
+    let l = m.required_links.first().unwrap().clone();
     b.c.system().links.insert(l, "down".into());
     let e = b.c.confirm(2).unwrap_err();
     assert!(
