@@ -3989,3 +3989,130 @@ fn no_ipv6_no_ipv6_check() {
     assert!(t.c.health().unwrap().check("ipv6").is_none());
     assert!(!t.c.metrics().unwrap().contains("sparewall_ipv6"));
 }
+
+/// #398: API tokens follow the pair. Each is a cluster secret too, so the
+/// peer learns it (and its revocation) when the secrets arrive; last use
+/// stays per node, and browser sessions aren't shared.
+#[test]
+fn api_tokens_follow_the_pair() {
+    use sparewall_core::tokens::{Role, current};
+    let mut a = setup();
+    let mut b = setup();
+    let sync = |from: &mut T, to: &mut T| {
+        let changed =
+            to.c.receive_secrets(from.c.cluster_secrets().unwrap())
+                .unwrap();
+        to.c.tokens_from_secrets(Some(&changed)).unwrap();
+    };
+    let (tok, info) = a.c.token_create("prom", Role::Monitor, None).unwrap();
+    assert!(info.shared);
+    sync(&mut a, &mut b);
+    assert_eq!(
+        b.c.token_check(&tok).unwrap(),
+        Some(Role::Monitor),
+        "made on a, works on b"
+    );
+    let broot = b.c.store().root().to_path_buf();
+    assert!(
+        current(&broot, &info.hash).unwrap().is_some(),
+        "bound connections see it"
+    );
+    // Last use stays with the node it was used on, across an update.
+    assert!(b.c.tokens().unwrap()[0].last_used.is_some());
+    assert!(a.c.tokens().unwrap()[0].last_used.is_none());
+    sync(&mut a, &mut b);
+    assert!(
+        b.c.tokens().unwrap()[0].last_used.is_some(),
+        "b's last use kept"
+    );
+
+    // Revoked on b, it's revoked on a when b's secrets arrive.
+    assert!(b.c.token_revoke("prom").unwrap());
+    assert_eq!(b.c.token_check(&tok).unwrap(), None);
+    sync(&mut b, &mut a);
+    assert_eq!(
+        a.c.token_check(&tok).unwrap(),
+        None,
+        "revoked on b, revoked on a"
+    );
+    assert!(a.c.tokens().unwrap().is_empty());
+    // The name can be used again, and the new one follows the pair.
+    let (tok2, _) = a.c.token_create("prom", Role::Monitor, None).unwrap();
+    sync(&mut a, &mut b);
+    assert_eq!(b.c.token_check(&tok2).unwrap(), Some(Role::Monitor));
+
+    // Sessions stay with the node that signed the user in.
+    const HASH: &str = "$6$saltsaltsaltsalt$xBi0h9JAwekg0C/DjMgN2QuqkLmpxS6oSlGvlfbpVmNU6BoD2CIlyMob7DONgVGP/f3HoIdRtnZQ3hEVYIRer.";
+    a.c.user_set("alice", Role::Viewer, HASH).unwrap();
+    let (stok, _) = a.c.login("alice", "not a password").unwrap().unwrap();
+    assert!(
+        !a.c.cluster_secrets()
+            .unwrap()
+            .iter()
+            .any(|s| s.info.name.starts_with("token.session-")),
+        "a session isn't shared"
+    );
+    sync(&mut a, &mut b);
+    assert_eq!(b.c.token_check(&stok).unwrap(), None);
+
+    // A name too long for its shared record's secret is refused.
+    assert!(
+        a.c.token_create(&"x".repeat(60), Role::Viewer, None)
+            .is_err()
+    );
+}
+
+/// #398: tokens made before they were shared (by 0.9.0) are published at
+/// start, and one whose name the pair already uses for another token is
+/// renamed rather than replacing it.
+#[test]
+fn unshared_tokens_are_published_at_start() {
+    use sparewall_core::tokens::Role;
+    let mut a = setup();
+    let mut b = setup();
+    let (ta, _) = a.c.token_create("mon", Role::Monitor, None).unwrap();
+    let (tb, _) = b.c.token_create("mon", Role::Monitor, None).unwrap();
+    let (tc, _) = b.c.token_create("ci", Role::Operator, None).unwrap();
+    // As 0.9.0 left b's: no shared records, no `shared` marks.
+    for n in ["token.mon", "token.ci"] {
+        b.c.secret_delete(n).unwrap();
+    }
+    let path = b.c.store().root().join("tokens.json");
+    let raw = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"shared\": true", "\"shared\": false");
+    std::fs::write(&path, raw).unwrap();
+    assert!(b.c.tokens().unwrap().iter().all(|t| !t.shared));
+    // a's arrive, then b starts.
+    let changed = b.c.receive_secrets(a.c.cluster_secrets().unwrap()).unwrap();
+    assert_eq!(changed, ["token.mon"]);
+    let renamed = b.c.tokens_from_secrets(None).unwrap();
+    assert_eq!(renamed, ["mon-fw1"]);
+    for (tok, role) in [
+        (&ta, Role::Monitor),
+        (&tb, Role::Monitor),
+        (&tc, Role::Operator),
+    ] {
+        assert_eq!(
+            b.c.token_check(tok).unwrap(),
+            Some(role),
+            "every token still works on b"
+        );
+    }
+    let names: Vec<String> = b.c.tokens().unwrap().into_iter().map(|t| t.name).collect();
+    assert!(
+        names.contains(&"mon".to_string())
+            && names.contains(&"mon-fw1".to_string())
+            && names.contains(&"ci".to_string()),
+        "{names:?}"
+    );
+    // And they reach a.
+    let changed = a.c.receive_secrets(b.c.cluster_secrets().unwrap()).unwrap();
+    a.c.tokens_from_secrets(Some(&changed)).unwrap();
+    for tok in [&ta, &tb, &tc] {
+        assert!(
+            a.c.token_check(tok).unwrap().is_some(),
+            "b's tokens work on a"
+        );
+    }
+}

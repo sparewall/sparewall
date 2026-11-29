@@ -339,6 +339,7 @@ impl PeerInterface {
                 c.apply_admin_password()?;
             }
             c.users_changed(&changed)?;
+            c.tokens_from_secrets(Some(&changed))?;
             Ok(changed.len())
         })
         .await

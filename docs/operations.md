@@ -184,6 +184,19 @@ already bound to it. From another machine, point a context's
 side: `sparewall bridge --socket /run/sparewall-api/org.sparewall.Api`
 runs without `sudo`.
 
+**In a pair,** a token follows the pair, like a user: one made on
+either node works on both, so a scraper or script that uses a gateway
+address keeps working after a fail over, and revoking it on either node
+revokes it on both. Only its hash, name, role and expiry are shared,
+never the token itself. Each node keeps its own last use, so `token
+list` on a node shows when that node last saw it. Browser sessions stay
+with the node that signed the user in.
+
+Tokens made by an earlier release were each node's own. After the upgrade, each
+node shares its tokens with the pair at start. If both nodes had a
+token by the same name, the second node to start keeps its own under
+`<name>-<node>`, and logs a warning, so both tokens keep working.
+
 ### Users
 
 People log in to the web UI as named users, each with one of the roles

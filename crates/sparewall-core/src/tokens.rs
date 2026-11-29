@@ -3,6 +3,16 @@
 //! Tokens are random opaque strings, not JWTs, so revocation is immediate.
 //! A token is shown once; the coordinator keeps only its SHA-256 with its
 //! name, role, expiry and last use.
+//!
+//! In a pair, API tokens follow the pair (#398): each is also a cluster
+//! secret, `token.<name>`, holding its record without the last use, so
+//! it reaches the peer (and the encrypted backup) like a user. Revoking
+//! one stores a tombstone at a higher version, since secret deletions
+//! don't reach the peer. Each node keeps its own `tokens.json`, which
+//! bound connections read without the coordinator, and brings it in line
+//! with the secrets ([`Coordinator::tokens_from_secrets`]) at start and
+//! when the peer's secrets arrive. Last use stays per node, and browser
+//! sessions stay with the node that signed the user in.
 
 use std::io::Read;
 
@@ -71,6 +81,38 @@ pub struct TokenInfo {
     /// token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// An API token stored as its cluster secret too (#398). One made
+    /// before that, by an older release, isn't, and is published at the
+    /// next start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+}
+
+/// Secret name prefix of an API token's shared record.
+pub const TOKEN_PREFIX: &str = "token.";
+
+/// What the pair shares of an API token: never the token, nor its last
+/// use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Shared {
+    role: Role,
+    created: String,
+    expires: Option<i64>,
+    hash: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    removed: bool,
+}
+
+impl Shared {
+    fn of(t: &TokenInfo) -> Shared {
+        Shared {
+            role: t.role,
+            created: t.created.clone(),
+            expires: t.expires,
+            hash: t.hash.clone(),
+            removed: false,
+        }
+    }
 }
 
 const PREFIX: &str = "swt_";
@@ -121,7 +163,10 @@ impl<S: System> Coordinator<S> {
         role: Role,
         ttl_days: Option<u32>,
     ) -> Result<(String, TokenInfo), Error> {
-        if !crate::secrets::name_ok(name) || name.starts_with(SESSION_PREFIX) {
+        // The name must fit its shared record's secret name too.
+        if !crate::secrets::name_ok(&format!("{TOKEN_PREFIX}{name}"))
+            || name.starts_with(SESSION_PREFIX)
+        {
             return Err(Error::invalid(format!("invalid token name {name:?}")));
         }
         let mut all = self.tokens()?;
@@ -140,7 +185,9 @@ impl<S: System> Coordinator<S> {
             last_used: None,
             hash: hash(&token),
             user: None,
+            shared: true,
         };
+        self.share_token(name, &Shared::of(&info))?;
         all.push(info.clone());
         self.save_tokens(&all)?;
         tracing::info!(name, role = role.as_str(), "created API token");
@@ -164,6 +211,7 @@ impl<S: System> Coordinator<S> {
             last_used: None,
             hash: hash(&token),
             user: Some(user.into()),
+            shared: false,
         };
         let mut all = self.tokens()?;
         all.push(info.clone());
@@ -197,19 +245,164 @@ impl<S: System> Coordinator<S> {
 
     /// Revoke the token with SHA-256 `hash` (logging out a session).
     pub fn token_revoke_hash(&mut self, hash: &str) -> Result<bool, Error> {
-        let mut all = self.tokens()?;
-        let before = all.len();
-        all.retain(|t| t.hash != hash);
-        self.save_tokens(&all)?;
-        Ok(all.len() != before)
+        let name = self.tokens()?.into_iter().find(|t| t.hash == hash);
+        match name {
+            Some(t) => self.revoke(&t),
+            None => Ok(false),
+        }
     }
 
     pub fn token_revoke(&mut self, name: &str) -> Result<bool, Error> {
+        let found = self.tokens()?.into_iter().find(|t| t.name == name);
+        match found {
+            Some(t) => self.revoke(&t),
+            // Made on the peer and not here yet, say: its tombstone still
+            // revokes it there.
+            None => self.unshare_token(name),
+        }
+    }
+
+    /// Remove `t` here, and an API token on the peer too.
+    fn revoke(&mut self, t: &TokenInfo) -> Result<bool, Error> {
+        if t.user.is_none() {
+            self.unshare_token(&t.name)?;
+        }
         let mut all = self.tokens()?;
-        let before = all.len();
-        all.retain(|t| t.name != name);
+        all.retain(|x| x.hash != t.hash);
         self.save_tokens(&all)?;
-        Ok(all.len() != before)
+        Ok(true)
+    }
+
+    fn share_token(&mut self, name: &str, r: &Shared) -> Result<(), Error> {
+        self.secret_set(
+            &format!("{TOKEN_PREFIX}{name}"),
+            &serde_json::to_vec(r).expect("json"),
+            crate::secrets::SecretClass::Cluster,
+        )?;
+        Ok(())
+    }
+
+    fn shared_token(&mut self, name: &str) -> Result<Option<Shared>, Error> {
+        let Some(v) = self.secret_get(&format!("{TOKEN_PREFIX}{name}"))? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&v)
+            .map(Some)
+            .map_err(|e| Error::Internal(format!("token {name}: {e}")))
+    }
+
+    /// Store a tombstone for `name`'s shared record; returns whether
+    /// there was a live one.
+    fn unshare_token(&mut self, name: &str) -> Result<bool, Error> {
+        let Some(mut r) = self.shared_token(name)?.filter(|r| !r.removed) else {
+            return Ok(false);
+        };
+        r.removed = true;
+        self.share_token(name, &r)?;
+        Ok(true)
+    }
+
+    /// Bring this node's API tokens in line with the pair's (#398): at
+    /// start, and when cluster secrets arrive from the peer (`changed`
+    /// names them; `None` at start, for all). A shared record adds or
+    /// updates the token here, keeping its last use, and a tombstone
+    /// removes it. At start, a token made before tokens were shared is
+    /// published, under `<name>-<node>` if the pair already has another
+    /// token by its name. Returns the names published under a new name.
+    pub fn tokens_from_secrets(
+        &mut self,
+        changed: Option<&[String]>,
+    ) -> Result<Vec<String>, Error> {
+        let names: Vec<String> = match changed {
+            Some(c) => c
+                .iter()
+                .filter_map(|n| n.strip_prefix(TOKEN_PREFIX).map(str::to_string))
+                .collect(),
+            None => self
+                .secret_list()?
+                .into_iter()
+                .filter_map(|i| i.name.strip_prefix(TOKEN_PREFIX).map(str::to_string))
+                .collect(),
+        };
+        let mut all = self.tokens()?;
+        let before = all.clone();
+        let mut renamed = Vec::new();
+        // An unshared token by a name the pair uses for another: moved
+        // aside before the shared one takes the name.
+        if changed.is_none() {
+            let node = self.node().to_string();
+            for t in all.iter_mut().filter(|t| t.user.is_none() && !t.shared) {
+                let clash = self
+                    .shared_token(&t.name)?
+                    .is_some_and(|r| !r.removed && r.hash != t.hash);
+                if clash {
+                    let mut name = format!("{}-{node}", t.name);
+                    let mut i = 2;
+                    while self.shared_token(&name)?.is_some() {
+                        name = format!("{}-{node}-{i}", t.name);
+                        i += 1;
+                    }
+                    tracing::warn!(
+                        token = t.name,
+                        renamed = name,
+                        "the pair has another API token by this name: this node's is renamed"
+                    );
+                    t.name = name.clone();
+                    renamed.push(name);
+                }
+            }
+        }
+        for name in &names {
+            let Some(r) = self.shared_token(name)? else {
+                continue;
+            };
+            let at = all.iter().position(|t| t.user.is_none() && t.name == *name);
+            match (r.removed, at) {
+                // Only the token revoked: not one made here by the name
+                // since, which is published below.
+                (true, Some(i)) if all[i].hash == r.hash => {
+                    all.remove(i);
+                }
+                (true, _) => {}
+                (false, at) => {
+                    let last_used = at.and_then(|i| all[i].last_used.clone());
+                    let t = TokenInfo {
+                        name: name.clone(),
+                        role: r.role,
+                        created: r.created,
+                        expires: r.expires,
+                        last_used,
+                        hash: r.hash,
+                        user: None,
+                        shared: true,
+                    };
+                    match at {
+                        Some(i) => all[i] = t,
+                        None => all.push(t),
+                    }
+                }
+            }
+        }
+        // At start: publish what isn't shared yet.
+        if changed.is_none() {
+            for t in all.iter_mut().filter(|t| t.user.is_none() && !t.shared) {
+                // Over a tombstone for the name, at a higher version.
+                match self.share_token(&t.name.clone(), &Shared::of(t)) {
+                    Ok(()) => t.shared = true,
+                    // A name too long for its secret: it stays this
+                    // node's.
+                    Err(e) => tracing::warn!(
+                        token = t.name,
+                        error = %e,
+                        "cannot share an API token with the pair"
+                    ),
+                }
+            }
+        }
+        if all != before {
+            self.save_tokens(&all)?;
+        }
+        Ok(renamed)
     }
 
     /// The role a presented token grants, recording its use.

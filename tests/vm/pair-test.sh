@@ -387,6 +387,14 @@ out=$(at fw1 "SPAREWALL_TOKEN=$OP sparewall capture users -w /dev/null 2>&1" || 
 grep -qi 'permission' <<<"$out" || fail "an operator's capture was not refused: $out"
 at fw1 'sudo sparewall token revoke ci-capture' >/dev/null
 
+log "an API token made on one node works on the other (#398)"
+# For a scraper or script that uses the gateway address, whichever node
+# holds it. Checked again after the failover, and revoked on the other
+# node once fw1 is back.
+FOLLOW=$(at fw1 'sudo sparewall token create follows-the-pair --role viewer -q')
+token_works() { at "$1" "SPAREWALL_TOKEN=$FOLLOW sparewall status -o json" | jq -e .role >/dev/null; }
+wait_for 120 "the token made on fw1 to work on fw2" token_works fw2
+
 log "the LAN cannot reach the peer API, even with a permissive policy"
 # A client on users routes to the sync-tunnel addresses through fw1 (issue #3).
 ns users ip route replace 169.254.77.0/24 via 192.0.2.2
@@ -548,6 +556,7 @@ vip6 fw2 || fail "fw2 does not hold 2001:db8:10::1 after the failover"
 ns users ping -6 -c 2 -W 2 2001:db8:10::fffe >/dev/null || fail "the client cannot reach the ISP over IPv6 after the failover"
 [ "$(isp_mac6)" = "$VMAC" ] || fail "after the failover the ISP has 2001:db8:10::1 at $(isp_mac6), not $VMAC"
 wait_for 60 "fw2 reports the peer down" unreachable fw2
+token_works fw2 || fail "the token made on fw1 stopped working on fw2 after the failover"
 # The client keeps its address, now from fw2. (Without flushing it first:
 # the connection above runs from it.)
 wait_for 120 "a DHCP lease from fw2" got_lease
@@ -569,6 +578,11 @@ fw1_locked() { [ "$(shadow_hash fw1)" = '!' ]; }
 wait_for 60 "fw1 follows the lock made while it was down" fw1_locked
 wait_for 60 "fw1 backup" is_backup fw1
 is_master fw2 || fail "fw2 gave up the gateway when fw1 returned (nopreempt)"
+# Revoked on fw2, the token it learned from fw1: revoked on fw1 too.
+at fw2 'sudo sparewall token revoke follows-the-pair' >/dev/null
+token_refused() { ! token_works "$1"; }
+token_refused fw2 || fail "the revoked token still works on fw2"
+wait_for 120 "the token revoked on fw2 to be refused on fw1" token_refused fw1
 check_wan fw2 fw1
 
 log "failback on request: sparewall failover (#122)"
