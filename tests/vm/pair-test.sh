@@ -518,6 +518,18 @@ status fw1 | jq -e '.dynamic_dns.test.updated > 0 and .dynamic_dns.test.active' 
 status fw2 | jq -e '.dynamic_dns.test.active == false' >/dev/null \
     || fail "fw2 (backup) says it updates dynamic DNS: $(status fw2 | jq -c .dynamic_dns)"
 
+log "the resolver on the pair, for the failover (#402)"
+echo '{"dns": {"enabled": true, "domain": "home.arpa", "records": {"printer": "192.0.2.9"}}}' \
+    | at fw1 'cat > /tmp/dns.json'
+at fw1 'sudo sparewall merge -f /tmp/dns.json --confirm 0' >/dev/null
+wait_for 120 "fw2 in sync with the resolver on" in_sync fw2
+printer() { [ "$(ns users dig +short +time=2 +tries=1 @192.0.2.1 printer.home.arpa A)" = 192.0.2.9 ]; }
+wait_for 60 "the resolver at 192.0.2.1 to answer for printer.home.arpa" printer
+listen_ok() {
+    status "$1" | jq -e '.health.checks[] | select(.name == "dns-listen") | .level == "ok"' >/dev/null
+}
+wait_for 60 "fw2's (backup) dns-listen check" listen_ok fw2
+
 vpn_before_loss
 log "failover"
 sudo kill "$(sudo cat fw1.pid)"; rm -f fw1.pid
@@ -528,7 +540,7 @@ ns users ping -c 3 -W 2 192.0.2.1 >/dev/null || fail "gateway address unreachabl
 # already listened there (ip-freebind). And its dns-listen check asks
 # every IPv4 address it listens on, now that it holds them (#402).
 seen=$(ns users dig +short +time=2 +tries=3 @192.0.2.1 printer.home.arpa A)
-[ "$seen" = 192.0.2.9 ] || fail "the resolver at 192.0.2.1 answered '$seen' after the failover"
+[ "$seen" = 192.0.2.9 ] || fail "the resolver at 192.0.2.1 answered '$seen' after the failover (fw2 is the master)"
 v4_listeners=$(at fw2 'sudo grep -cE "^ *interface: [0-9.]+$" /run/sparewall/dns/unbound.conf')
 listen_all() {
     status fw2 | jq -e --arg n "$v4_listeners addresses" '.health.checks[]
