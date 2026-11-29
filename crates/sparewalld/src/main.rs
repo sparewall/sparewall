@@ -537,7 +537,8 @@ fn run(args: Args) -> Result<(), String> {
                 if args.fake_system {
                     std::future::pending::<()>().await
                 }
-                blocklists::blocklist_loop(core.clone(), tx.clone(), args.state.clone()).await
+                blocklists::blocklist_loop(core.clone(), tx.clone(), args.state.clone(), pair.clone())
+                    .await
             } => Ok(()),
             () = async {
                 // A fake system has no resolver to forward for.

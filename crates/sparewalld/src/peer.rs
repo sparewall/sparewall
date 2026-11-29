@@ -17,9 +17,10 @@ use futures_util::Stream;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sparewall_api::{
-    DelegatedPrefix, EventReply, FailoverReply, FetchReply, HelloReply, LineageEntry,
-    LinkDecisionReply, NetworkReach, PEER_PORT, PEER_PROTOCOL, PeerError, PeerGeneration,
-    PeerProxy, PeerSecret, PeerSecretsProxy, PushReply, PutSecretsReply, UpgradeReply,
+    BlocklistCopyReply, DelegatedPrefix, EventReply, FailoverReply, FetchReply, HelloReply,
+    LineageEntry, LinkDecisionReply, NetworkReach, PEER_PORT, PEER_PROTOCOL, PeerError,
+    PeerGeneration, PeerProxy, PeerSecret, PeerSecretsProxy, PushReply, PutSecretsReply,
+    UpgradeReply,
 };
 use sparewall_core::pair::{NodeView, SyncState, adopt_peer_base, push_plan, sync_state};
 use sparewall_core::secrets::{ADMIN_PASSWORD, SecretClass, SecretInfo, SharedSecret};
@@ -44,6 +45,9 @@ pub struct PairStatus {
     pub last_error: Option<String>,
     /// VRRP role from keepalived (`MASTER`, `BACKUP`, `FAULT`).
     pub role: Option<String>,
+    /// The peer's, from its last hello (#410).
+    #[serde(skip)]
+    pub peer_role: Option<String>,
     /// Cluster secret versions last delivered to the peer.
     #[serde(skip)]
     pub secrets_sent: Vec<(String, u64)>,
@@ -435,6 +439,33 @@ impl PeerInterface {
         tokio_stream::once(head).chain(rest)
     }
 
+    /// This node's kept copy of a blocklist its active document names
+    /// (#410), when newer than the caller's.
+    async fn blocklist(
+        &mut self,
+        url: String,
+        have: Option<i64>,
+    ) -> Result<BlocklistCopyReply, PeerError> {
+        with_core_raw(&self.core, &self.events, move |c| {
+            let named = c
+                .active_document()?
+                .is_some_and(|d| d.blocklists.values().any(|b| b.url == url));
+            if !named {
+                return Ok(BlocklistCopyReply {
+                    fetched: None,
+                    entries: None,
+                });
+            }
+            Ok(crate::blocklists::copy_for_peer(
+                c.store().root(),
+                &url,
+                have,
+            ))
+        })
+        .await
+        .map_err(peer_error)
+    }
+
     async fn fetch(&mut self, id: Option<i64>) -> Result<FetchReply, PeerError> {
         with_core_raw(&self.core, &self.events, move |c| {
             let id = match id {
@@ -747,6 +778,7 @@ async fn sync_once(
             Ok(h) => {
                 status.reachable = true;
                 status.peer_image = h.image.clone();
+                status.peer_role = h.role.clone();
                 // What the peer reads, for refusing a change it could not
                 // (#168). One that does not say reads revision 1 only.
                 let reads = h
