@@ -660,7 +660,10 @@ at fw1 'sudo sparewall merge -f /tmp/dev.json --confirm 0' >/dev/null
 if ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null 2>&1; then
     fail "the device reached the outside over IPv4 past its rule"
 fi
+# (Another LAN host, with a static address: through the node.)
+ns tother ip route replace default via 192.168.1.2
 ns tother python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null || fail "another LAN host lost the outside"
+ns tother ip route del default
 dev_set() { at fw1 "sudo nft list set inet sparewall dev_tablet_$1"; }
 c4=$(ns tclient ip -4 -br addr show dev eth0 | awk '{print $3}' | cut -d/ -f1)
 dev_set 4 | grep -qF "$c4" || fail "the device's IPv4 address $c4 wasn't learned: $(dev_set 4)"
