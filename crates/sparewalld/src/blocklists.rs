@@ -47,14 +47,15 @@ enum Source {
     Fetch,
     /// Take the peer's copies.
     Peer,
-    /// Neither yet: just started, with no role and no peer reached.
+    /// Neither yet: just started, and not master, with the peer not
+    /// reached yet.
     Defer,
 }
 
 /// One node of a pair fetches (#410): the master; with neither node master
 /// (both starting, held, or in FAULT) while they reach each other, the one
 /// whose name sorts first. A node that can't reach its peer fetches, once
-/// it has had time to learn its role and find the peer after start.
+/// it has had time to find the peer after start.
 fn source(
     peer: Option<&str>,
     node: &str,
@@ -80,7 +81,9 @@ fn source(
     if own == Some("MASTER") {
         return Source::Fetch;
     }
-    if own.is_none() && since_start < STARTUP {
+    // Just started, the peer not reached yet (the first hello takes a
+    // moment, and a backup knows its role before then): wait for it.
+    if since_start < STARTUP {
         return Source::Defer;
     }
     Source::Fetch
@@ -629,11 +632,16 @@ mod tests {
             source(Some("fw1"), "fw2", Some("MASTER"), true, Some("MASTER"), t),
             Peer
         );
-        // The peer can't be reached: fetch, once the start is past or the
-        // role is known.
-        assert_eq!(source(Some("fw1"), "fw2", None, false, None, t), Fetch);
+        // Just started, a backup that knows it is, before its first hello
+        // (a restart, #410's cold start): waits too.
         assert_eq!(
             source(Some("fw1"), "fw2", Some("BACKUP"), false, None, early),
+            Defer
+        );
+        // The peer can't be reached once the start is past: fetch.
+        assert_eq!(source(Some("fw1"), "fw2", None, false, None, t), Fetch);
+        assert_eq!(
+            source(Some("fw1"), "fw2", Some("BACKUP"), false, None, t),
             Fetch
         );
     }
