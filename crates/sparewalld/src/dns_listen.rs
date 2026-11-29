@@ -23,6 +23,9 @@ use crate::service::{Core, with_core_raw};
 
 const CHECK: &str = "dns-listen";
 const ROUND: Duration = Duration::from_secs(300);
+/// While an address is deaf, sooner: at boot the first round can come
+/// before the resolver is up.
+const RETRY: Duration = Duration::from_secs(30);
 /// A restart after an apply takes a moment: an address is deaf only once
 /// it hasn't answered for this many tries, [`PAUSE`] apart.
 const TRIES: usize = 5;
@@ -150,13 +153,18 @@ pub async fn dns_listen_loop(core: Core, events: broadcast::Sender<Value>) {
             }
         }
         let checks = assess(&results);
+        let round = if results.iter().any(|(_, r)| r.is_err()) {
+            RETRY
+        } else {
+            ROUND
+        };
         let _ = with_core_raw(&core, &events, move |c| {
             c.set_named_checks(CHECK, checks);
             Ok(())
         })
         .await;
         // Wake on an apply or a rollback, or after a round.
-        let _ = tokio::time::timeout(ROUND, async {
+        let _ = tokio::time::timeout(round, async {
             loop {
                 match rx.recv().await {
                     Ok(v)
