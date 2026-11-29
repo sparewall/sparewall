@@ -1360,9 +1360,25 @@ impl Validator<'_> {
         }
     }
 
-    /// An IPv4-only address match: a forward's.
+    /// An IPv4-only address match: a forward's. A device (#365) is its
+    /// IPv4 addresses here.
     fn check_addr_match(&mut self, p: &str, m: &Match) {
-        let f = self.check_addr_match_any(p, m);
+        let is_device = |i: &MatchItem| {
+            matches!(i, MatchItem::Text(s)
+                if s.strip_prefix('@').is_some_and(|d| self.doc.devices.contains_key(d)))
+        };
+        let rest = match m {
+            Match::List(l) if l.iter().any(is_device) => {
+                let rest: Vec<MatchItem> = l.iter().filter(|i| !is_device(i)).cloned().collect();
+                if rest.is_empty() {
+                    return;
+                }
+                Match::List(rest)
+            }
+            Match::Text(s) if is_device(&MatchItem::Text(s.clone())) => return,
+            other => other.clone(),
+        };
+        let f = self.check_addr_match_any(p, &rest);
         if f.v6 {
             self.err(p, "IPv4 only: forwards and NAT are IPv4's");
         }
@@ -2066,6 +2082,18 @@ impl Validator<'_> {
                     &p,
                     format!("an object is named {n:?} too: rules couldn't tell them apart"),
                 );
+            }
+            // Its sets' and chain's names are the ruleset's too.
+            let (s4, s6) = crate::devices::set_names(n);
+            for taken in [s4, s6, crate::devices::chain_name(n)] {
+                if doc.objects.contains_key(&taken) {
+                    self.err(
+                        &p,
+                        format!(
+                            "object {taken:?} has the name of this device's set in the ruleset"
+                        ),
+                    );
+                }
             }
             if d.mac.is_empty() && d.reservation.is_none() && d.addresses.is_empty() {
                 self.err(&p, "a device needs a mac, a reservation or addresses");

@@ -2979,6 +2979,30 @@ fn devices_are_checked() {
         "{:#?}",
         error_paths(&d)
     );
+    // Nor one of its sets' names in the ruleset.
+    let d = edit(
+        STANDALONE,
+        json!({
+            "objects": {"dev_tablet_4": {"type": "ipv4", "elements": ["192.0.2.41"]}},
+            "devices": {"tablet": {"mac": ["aa:bb:cc:dd:ee:05"]}},
+        }),
+    );
+    assert!(
+        has_error(
+            &d,
+            "devices.tablet: object \"dev_tablet_4\" has the name of this device's set"
+        ),
+        "{:#?}",
+        error_paths(&d)
+    );
+    // A forward's source: the device's IPv4 addresses.
+    assert_valid(&edit(
+        STANDALONE,
+        json!({
+            "devices": {"laptop": {"mac": ["aa:bb:cc:dd:ee:06"]}},
+            "forwards": {"web-server": {"src": ["@laptop", "198.51.100.9"]}},
+        }),
+    ));
     let many: Vec<String> = (0..65).map(|i| format!("192.0.2.{}", i + 100)).collect();
     assert!(has_error(
         &dev(json!({"x": {"addresses": many}})),

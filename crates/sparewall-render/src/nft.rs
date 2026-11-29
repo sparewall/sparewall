@@ -778,7 +778,8 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
             let addr = |dir: &str, m: &Option<Match>| -> Vec<Option<String>> {
                 match m {
                     None => vec![None],
-                    Some(m) => addr_groups(match_items(m))
+                    // Forwards are IPv4's: a device is its IPv4 set (#365).
+                    Some(m) => addr_groups(doc.split_families(m).0)
                         .into_iter()
                         .map(|g| Some(format!("ip {dir} {g}")))
                         .collect(),
@@ -1742,7 +1743,7 @@ fn device_chains(doc: &Document, sc: &mut Script) {
         sc.chain(
             &chain,
             format!(
-                "ip saddr 0.0.0.0 return\n\
+                "ip saddr {{ 0.0.0.0, 169.254.0.0/16 }} return\n\
                  update @{s4} {{ ip saddr timeout {TIMEOUT} }} return\n\
                  ip6 saddr {{ ::, fe80::/10 }} return\n\
                  update @{s6} {{ ip6 saddr timeout {TIMEOUT} }} return\n\

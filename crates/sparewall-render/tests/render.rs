@@ -2823,6 +2823,7 @@ fn devices_are_learned_from_their_packets() {
             "policy": {"users->wan": {"rules": {
                 "no-tablet": {"order": 50, "src": "@kids-tablet", "action": "reject"},
             }}},
+            "forwards": {"web-server": {"src": ["@nas"]}},
         }),
     );
     let doc = sparewall_config::from_value(v).unwrap();
@@ -2866,6 +2867,7 @@ fn devices_are_learned_from_their_packets() {
         .next()
         .unwrap();
     for want in [
+        "ip saddr { 0.0.0.0, 169.254.0.0/16 } return",
         "update @dev_kids_tablet_4 { ip saddr timeout 1h } return",
         "ip6 saddr { ::, fe80::/10 } return",
         "update @dev_kids_tablet_6 { ip6 saddr timeout 1h } return",
@@ -2895,6 +2897,12 @@ fn devices_are_learned_from_their_packets() {
         "{pre}"
     );
     assert!(!pre.contains("\"wan\""), "not the WAN: {pre}");
+    // A forward's source: the device's IPv4 set.
+    let fwd = script
+        .lines()
+        .find(|l| l.contains("comment \"forward:web-server\"") && l.contains("dnat"))
+        .unwrap();
+    assert!(fwd.contains("ip saddr @dev_nas_4"), "{fwd}");
     // The rule, in each family.
     assert!(script.contains("ip saddr @dev_kids_tablet_4"), "{script}");
     assert!(script.contains("ip6 saddr @dev_kids_tablet_6"), "{script}");
