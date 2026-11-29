@@ -560,6 +560,17 @@ wait_for 60 "the dns-listen health check on all 3 addresses" listen_ok
 jq -n '{networks: {lab: null}, zones: {lab: null}, dns: {networks: null}}' | at fw1 'cat > /tmp/lab.json'
 at fw1 'sudo sparewall merge -f /tmp/lab.json --confirm 0' >/dev/null
 
+log "Unbound starts with a root anchor a power loss emptied (#413)"
+# Unbound rewrites root.key as it runs, with no sync: a power loss can
+# leave it empty, and Unbound wouldn't start. Its start repairs it.
+rk=/var/lib/containers/storage/volumes/sparewall-unbound-state/_data/root.key
+at fw1 "sudo truncate -s 0 $rk && sudo systemctl restart sparewall-unbound"
+nas() { at fw1 'sudo sparewall lookup nas.home.arpa A --server 192.168.1.2' | grep -q '192\.168\.1\.50'; }
+wait_for 60 "Unbound to answer again" nas
+at fw1 "sudo test -s $rk" || fail "root.key is still empty"
+at fw1 'sudo journalctl -u sparewall-unbound --no-pager -n 50' | grep -q 'restoring the anchor this image shipped with' \
+    || fail "Unbound's start said nothing of the repair: $(at fw1 'sudo journalctl -u sparewall-unbound --no-pager -n 20')"
+
 log "IP blocklists: outbound to a listed address, inbound from one, who started it, the VPN's port, the kept copy (#379, #392, #393)"
 # The ISP serves the list from its outside address. fw1 fetches it from
 # there, as its own traffic doesn't pass prerouting, while the LAN client

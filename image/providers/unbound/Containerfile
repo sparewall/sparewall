@@ -2,14 +2,23 @@
 FROM quay.io/fedora/fedora-minimal:45
 # ca-certificates: the trust store TLS forwarders are verified against
 # (dns.tls_forwarders, #356).
-RUN microdnf -y install --setopt=install_weak_deps=0 unbound ca-certificates \
+# util-linux-core: setpriv, for the start script's repair as unbound.
+COPY start /usr/libexec/sparewall-unbound-start
+RUN microdnf -y install --setopt=install_weak_deps=0 unbound ca-certificates util-linux-core \
     && microdnf clean all \
     && install -d -o unbound -g unbound /var/lib/unbound \
     && (unbound-anchor -a /var/lib/unbound/root.key || test -s /var/lib/unbound/root.key) \
     && chown unbound:unbound /var/lib/unbound/root.key \
+    && install -D -m 0644 /var/lib/unbound/root.key /usr/share/sparewall-unbound/root.key \
+    && /usr/libexec/sparewall-unbound-start --check /usr/share/sparewall-unbound/root.key \
+    && : > /tmp/empty && ! /usr/libexec/sparewall-unbound-start --check /tmp/empty \
+    && head -c 60 /usr/share/sparewall-unbound/root.key > /tmp/cut \
+    && ! /usr/libexec/sparewall-unbound-start --check /tmp/cut \
+    && rm -f /tmp/empty /tmp/cut \
     && rm -rf /var/cache/* /var/log/*
 LABEL org.opencontainers.image.title="Sparewall Unbound" \
       org.opencontainers.image.source="https://github.com/sparewall/sparewall" \
       org.opencontainers.image.licenses="BSD-3-Clause"
 ENTRYPOINT []
-CMD ["/usr/sbin/unbound", "-d", "-p", "-c", "/etc/unbound/unbound.conf"]
+# Unbound, after repairing a root anchor a power loss damaged (#413).
+CMD ["/usr/libexec/sparewall-unbound-start"]

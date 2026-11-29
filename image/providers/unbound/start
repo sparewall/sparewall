@@ -1,0 +1,33 @@
+#!/bin/sh
+# Start Unbound, first repairing its root trust anchor if a power loss
+# left it empty or cut short (#413). Unbound rewrites root.key as it runs
+# (RFC 5011), with a rename but no sync, and won't start without a
+# readable one.
+set -u
+key=/var/lib/unbound/root.key
+shipped=/usr/share/sparewall-unbound/root.key
+
+# Whether $1 is a whole trust anchor file: not empty, ending a line, with a
+# complete anchor (a DNSKEY as Unbound keeps it, or the DS unbound-anchor
+# writes), and no DNSKEY line cut short.
+whole() {
+    [ -s "$1" ] || return 1
+    [ -z "$(tail -c 1 "$1")" ] || return 1
+    grep -Eq '^\.[[:space:]].*IN[[:space:]]+(DNSKEY[[:space:]]+257[[:space:]].*;;lastchange=|DS[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+2[[:space:]]+[0-9A-Fa-f]{64}[[:space:]]*$)' "$1" || return 1
+    ! grep -E '^\.[[:space:]].*IN[[:space:]]+DNSKEY[[:space:]]' "$1" | grep -qv ';;lastchange='
+}
+
+if [ "${1:-}" = --check ]; then
+    whole "$2"
+    exit
+fi
+
+if ! whole "$key"; then
+    echo "sparewall: $key is empty or cut short (a power loss while Unbound wrote it): restoring the anchor this image shipped with" >&2
+    # As unbound: the directory is its own, and this container may not
+    # write over another user's files as root.
+    setpriv --reuid=unbound --regid=unbound --clear-groups \
+        sh -c "cp '$shipped' '$key.tmp' && mv '$key.tmp' '$key'" \
+        || echo "sparewall: cannot restore $key" >&2
+fi
+exec /usr/sbin/unbound -d -p -c /etc/unbound/unbound.conf
