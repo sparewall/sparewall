@@ -539,7 +539,7 @@ ns users ping -c 3 -W 2 192.0.2.1 >/dev/null || fail "gateway address unreachabl
 # DNS at the gateway address answers at once: the standby's resolver
 # already listened there (ip-freebind). And its dns-listen check asks
 # every IPv4 address it listens on, now that it holds them (#402).
-seen=$(ns users dig +short +time=2 +tries=3 @192.0.2.1 printer.home.arpa A)
+seen=$(ns users dig +short +time=2 +tries=3 @192.0.2.1 printer.home.arpa A || true)
 [ "$seen" = 192.0.2.9 ] || fail "the resolver at 192.0.2.1 answered '$seen' after the failover (fw2 is the master)"
 v4_listeners=$(at fw2 'sudo grep -cE "^ *interface: [0-9.]+$" /run/sparewall/dns/unbound.conf')
 listen_all() {
