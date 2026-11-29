@@ -646,6 +646,7 @@ done
 vm 'systemctl list-timers --all --no-legend sparewall-backup.timer'
 vm 'sudo sparewall status -o json' > before.json
 vm 'sudo sparewall secret list -o json' > secrets-before.json
+vm 'sudo sparewall token list -o json' > tokens-before.json
 vm 'sudo sparewall export' > export-before.yaml
 
 log "restore drill: the node is lost and reinstalled"
@@ -678,12 +679,12 @@ diff -u export-before.yaml export-after.yaml || fail "the restored document diff
 vm 'sudo sparewall secret list -o json' > secrets-after.json
 [ "$(jq -c '[.[].name]' secrets-after.json)" = "$(jq -c '[.[].name]' secrets-before.json)" ] \
     || fail "secrets differ: $(jq -c '[.[].name]' secrets-after.json)"
-# The API tokens come back with their records (#398).
+# The API tokens come back with their records (#398): the same ones as
+# before (a revoked one's record is a tombstone, and stays revoked).
 vm 'sudo sparewall token list -o json' > tokens-after.json
-for t in $(jq -r '.[] | select(.name | startswith("token.")) | .name | ltrimstr("token.")' secrets-before.json); do
-    jq -e --arg t "$t" 'any(.[]; .name == $t)' tokens-after.json >/dev/null \
-        || fail "the API token $t was not restored: $(jq -c '[.[].name]' tokens-after.json)"
-done
+api_tokens() { jq -c '[.[] | select(.name | startswith("session-") | not) | .name] | sort' "$1"; }
+[ "$(api_tokens tokens-after.json)" = "$(api_tokens tokens-before.json)" ] \
+    || fail "the API tokens differ after the restore: $(api_tokens tokens-after.json), not $(api_tokens tokens-before.json)"
 vm 'ip -br link' | grep -q '^uplink ' || fail "port not named uplink after the restore"
 deadline=$((SECONDS + 180))
 until vm 'sudo sparewall health' >/dev/null 2>&1; do
