@@ -681,6 +681,15 @@ impl<S: System> Coordinator<S> {
     pub fn apply(&mut self, value: Value, opts: &ApplyOptions) -> Result<ApplyResult, Error> {
         let state = self.check_base(opts.base)?;
         self.link_change_in_progress(&state)?;
+        // Not on top of a peer's change still waiting for its gate (#421):
+        // this would confirm it without one. The peer confirms it, or it
+        // reverts, within a minute or two.
+        if let Some(p) = state.pending.as_ref().filter(|p| p.from_peer) {
+            return Err(Error::invalid(format!(
+                "generation {} from the peer is waiting for the peer's confirmation: change it once that is done, or it reverts",
+                p.id
+            )));
+        }
         let (mut doc, warnings, rendered) = self.check(value)?;
         let mut warnings: Vec<String> = warnings.iter().map(ToString::to_string).collect();
         // Record the oldest schema revision that reads it (#168). Only a
@@ -1213,6 +1222,10 @@ impl<S: System> Coordinator<S> {
             return Ok(());
         }
         match &state.pending {
+            // A peer's change keeps its health gate (#421): confirmed here
+            // only if it broke nothing that worked before it, as the
+            // peer's own confirmation is.
+            Some(p) if p.id == id && p.from_peer => self.confirm_received(id),
             Some(p) if p.id == id => self.finish_confirm(state, id),
             None if state.active == id => Ok(()),
             _ => Err(Error::NotPending(id)),
@@ -1506,7 +1519,10 @@ impl<S: System> Coordinator<S> {
     /// [`Self::receive_history`], so a push never overwrites a change this
     /// node has not seen. A generation rejected here before is refused
     /// until something newer replaces it.
-    pub fn receive(&mut self, g: &Generation, value: Value, gate: PeerGate) -> Result<(), Error> {
+    /// Whether a push of `g` would be taken here (#418): the refusals
+    /// `receive` makes before it runs anything. `Ok(false)`: it runs here
+    /// already, so there's nothing to do.
+    pub fn can_receive(&mut self, g: &Generation) -> Result<bool, Error> {
         let state = self.store.state()?;
         if let Some(r) = &state.rejected
             && r.id == g.id
@@ -1517,17 +1533,12 @@ impl<S: System> Coordinator<S> {
                 g.id, r.reason
             )));
         }
-        if self.store.exists(g.id) {
-            let have = self.store.meta(g.id)?;
-            if have.hash == g.hash {
-                if state.active != g.id {
-                    self.check(self.document_value(g.id)?)?;
-                    let old = self.rendered_for(state.active)?;
-                    self.run_foreign(g, &old, gate, "peer push")?;
-                }
-                return Ok(());
-            }
+        if state.active == g.id && self.store.exists(g.id) && self.store.meta(g.id)?.hash == g.hash
+        {
+            return Ok(false);
         }
+        // Stored here or not (#415): stored isn't proof it ran or was
+        // confirmed (a local change that expired, an older one, history).
         // A local generation with this id and other content never ran here
         // (a failed apply, a crash before `state.json` named it, history or
         // a rejected push from the peer), so `install_foreign` sets it
@@ -1536,6 +1547,19 @@ impl<S: System> Coordinator<S> {
             return Err(Error::Conflict {
                 current: state.active,
             });
+        }
+        Ok(true)
+    }
+
+    pub fn receive(&mut self, g: &Generation, value: Value, gate: PeerGate) -> Result<(), Error> {
+        if !self.can_receive(g)? {
+            return Ok(());
+        }
+        if self.store.exists(g.id) && self.store.meta(g.id)?.hash == g.hash {
+            let active = self.store.state()?.active;
+            self.check(self.document_value(g.id)?)?;
+            let old = self.rendered_for(active)?;
+            return self.run_foreign(g, &old, gate, "peer push");
         }
         self.install_foreign(g, value, gate, "peer push")
     }

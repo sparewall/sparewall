@@ -270,6 +270,11 @@ A peer that never prepared the change cannot have been counted on, so it reverts
 
 If the peer cannot take the change first (it is unreachable or an older release), nothing changes on either node. With the peer unreachable, `--allow-diverge` applies the change locally as before, and the other node needs the same change.
 
+- **Only a pair in sync** changes its sync link (#418). The peer makes the checks it would make before running a pushed change (no change pending there, it follows what runs, not one it rejected) before it says it has taken it, so a refusal is the reply and nothing changes on either node.
+- **A push gets the same checks** whether or not the generation is already stored on the receiving node (#415). Stored isn't proof that it ran there, or was confirmed.
+- **`sparewall sync`** refuses while a change waits for confirmation on the node, and a node offers its peer only what it has confirmed. So a change that expires never comes back from the peer.
+- **A peer's change pending here** keeps its gate when the admin confirms it locally: it is confirmed only if it made nothing fail that worked before (#421). A local change can't go on top of it while it waits.
+
 OS upgrades are a separate order: the BACKUP is upgraded first, then the MASTER after it fails over (see [Releases, upgrades and versioning](#releases-upgrades-and-versioning)).
 
 ### What a generation carries

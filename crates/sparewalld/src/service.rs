@@ -244,6 +244,20 @@ impl Shared {
     }
 
     async fn run_staged(&self, id: u64, window: Option<i64>) -> Result<(), FirewallError> {
+        // Only between nodes in sync (#418): a peer with a change pending,
+        // or a diverged pair, couldn't take it, and the nodes would end up
+        // on different links.
+        let (_, _, state) = crate::peer::reachable(&self.pair);
+        if state != Some(SyncState::InSync) {
+            let _ = with_core(&self.core, &self.events, move |c| c.discard_staged(id)).await;
+            return Err(FirewallError::ApplyFailed {
+                message: format!(
+                    "the change alters the sync link, which needs the pair in sync ({}): \
+                     nothing changed",
+                    state.map_or("state unknown".to_string(), |s| s.name().to_string())
+                ),
+            });
+        }
         match crate::peer::push_first(&self.core, &self.events, id).await {
             Ok(crate::peer::PushFirst::Taken) => {}
             Ok(crate::peer::PushFirst::Unknown(e)) => {
@@ -749,6 +763,20 @@ where
                 message: "this node is not in a pair".into(),
             });
         };
+        // Not while a change waits for confirmation here (#415): giving it
+        // to the peer, or taking the peer's over it, would outlive its
+        // window.
+        if let Some(id) = with_core(&fw.core, &fw.events, |c| {
+            Ok(c.state()?.pending.map(|p| p.id))
+        })
+        .await?
+        {
+            return Err(FirewallError::NotSupported {
+                message: format!(
+                    "generation {id} is waiting for confirmation here: confirm it, or let it revert, then sync"
+                ),
+            });
+        }
         let result = if from_node == peer {
             crate::peer::take_from_peer(&fw.core, &fw.events).await
         } else if from_node == node {

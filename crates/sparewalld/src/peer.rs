@@ -255,11 +255,15 @@ impl PeerInterface {
         // reply) and run it once the reply is out. A failure after that
         // is never confirmed, so the pusher reverts at its deadline.
         if gate == PeerGate::PeerConfirms && !force.unwrap_or(false) && activate.unwrap_or(true) {
-            let (g2, cfg2) = (g.clone(), config.clone());
+            let (g2, cfg2, g3) = (g.clone(), config.clone(), g.clone());
             let link = with_core_raw(&self.core, &self.events, move |c| {
                 if !c.changes_sync_link(&cfg2)? {
                     return Ok(None);
                 }
+                // The refusals `receive` would make, before the reply says
+                // it's taken (#418): the pusher moves to the new link on
+                // that reply alone.
+                c.can_receive(&g3)?;
                 c.check(cfg2)?;
                 Ok(Some(c.active()?))
             })
@@ -471,7 +475,17 @@ impl PeerInterface {
         with_core_raw(&self.core, &self.events, move |c| {
             let id = match id {
                 Some(i) => i.max(0) as u64,
-                None => c.active()?,
+                // What this node has confirmed, never a change still in its
+                // window (#415): `sync --from` would make the peer keep a
+                // change this node then reverts.
+                None => {
+                    let st = c.state()?;
+                    if st.pending.is_some() {
+                        st.confirmed
+                    } else {
+                        st.active
+                    }
+                }
             };
             Ok(FetchReply {
                 generation: to_peer(&c.generation(id)?),

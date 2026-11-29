@@ -4238,3 +4238,64 @@ fn token_records_and_ordinary_secrets_never_replace_each_other() {
     c.c.tokens_from_secrets(Some(&changed)).unwrap();
     assert_eq!(c.c.token_check(&ctok).unwrap(), Some(Role::Viewer));
 }
+
+/// #415: a push naming a generation stored here gets the same refusals as
+/// a new one: one older than what runs is a conflict, and so is any push
+/// while a change waits for confirmation here.
+#[test]
+fn a_stored_generation_is_not_rerun_by_a_push() {
+    let (mut a, mut b, g2, v2) = peers_with_change();
+    b.c.receive(&g2, v2.clone(), PeerGate::Immediate).unwrap();
+    let g1 = a.c.generation(1).unwrap();
+    let v1 = a.c.document_value(1).unwrap();
+    // Older, stored, inactive: refused, not run again.
+    let tries = b.c.system().log.len();
+    assert!(matches!(
+        b.c.receive(&g1, v1, PeerGate::Immediate),
+        Err(Error::Conflict { current: 2 })
+    ));
+    assert_eq!(b.c.system().log.len(), tries, "nothing ran");
+    // A change pending here: a push of a stored generation is refused too.
+    let mut v3 = v2.clone();
+    v3["dhcp"]["lease_time"] = json!(3600);
+    b.c.apply(v3, &opts(2, Some(300))).unwrap();
+    assert!(b.c.can_receive(&g2).is_err());
+    assert!(matches!(
+        b.c.receive(&g2, v2, PeerGate::Immediate),
+        Err(Error::Conflict { .. })
+    ));
+    assert_eq!(b.c.state().unwrap().pending.map(|p| p.id), Some(3));
+    let _ = a;
+}
+
+/// #421: a peer's change keeps its health gate when confirmed here, and a
+/// local change can't go on top of it while it waits.
+#[test]
+fn a_peers_pending_change_keeps_its_health_gate() {
+    let (_a, mut b, g2, v2) = peers_with_change();
+    let doc = sparewall_config::from_value(v2.clone()).unwrap();
+    let m = sparewall_render::render(&doc, "fw2").unwrap().meta;
+    for l in m.required_links.iter().chain(&m.replication_links) {
+        b.c.system().links.insert(l.clone(), "up".into());
+    }
+    b.c.receive(&g2, v2.clone(), PeerGate::PeerConfirms)
+        .unwrap();
+    // A local change on top: refused while the peer's waits.
+    let mut v3 = v2.clone();
+    v3["dhcp"]["lease_time"] = json!(3600);
+    let e = b.c.apply(v3, &opts(2, None)).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("waiting for the peer's confirmation"),
+        "{e}"
+    );
+    // It broke a link: confirming it here is refused, as the peer's would be.
+    let l = m.required_links.iter().next().unwrap().clone();
+    b.c.system().links.insert(l, "down".into());
+    let e = b.c.confirm(2).unwrap_err();
+    assert!(
+        e.to_string().contains("fails what did not fail before"),
+        "{e}"
+    );
+    assert_eq!(b.c.state().unwrap().pending.map(|p| p.id), Some(2));
+}
