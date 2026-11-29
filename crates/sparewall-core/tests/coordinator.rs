@@ -3182,6 +3182,22 @@ fn a_confirm_after_the_window_closed_is_refused() {
     assert_eq!((st.active, st.confirmed, st.pending), (2, 2, None));
 }
 
+/// #417, review: the peer's confirmation, arriving after the window
+/// closed and a revert failed, doesn't stop the retries either.
+#[test]
+fn a_late_peer_confirmation_is_refused() {
+    let (_a, mut b, g2, v2) = peers_with_change();
+    b.c.receive(&g2, v2, PeerGate::PeerConfirms).unwrap();
+    let deadline = b.c.state().unwrap().pending.unwrap().deadline;
+    fail_at(&mut b, "services", Some("injected".into()), false);
+    assert!(b.c.tick(deadline).is_err());
+    assert!(matches!(b.c.confirm_received(2), Err(Error::NotPending(2))));
+    assert!(matches!(b.c.confirm(2), Err(Error::NotPending(2))));
+    assert_eq!(b.c.state().unwrap().pending.map(|p| p.id), Some(2));
+    fail_at(&mut b, "services", None, false);
+    assert_eq!(b.c.tick(deadline + 1).unwrap(), Some(1));
+}
+
 /// #14: a failed revert of an expired change is retried on every tick:
 /// the change stays pending and health failed until the revert succeeds.
 /// (A failed new change, by contrast, is not retried.)

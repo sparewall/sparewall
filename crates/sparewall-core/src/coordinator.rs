@@ -247,6 +247,15 @@ fn link_change(old: &Value, new: &Value) -> bool {
     paired(old) && sync_link(old) != sync_link(new)
 }
 
+/// Whether a pending change's window has closed (#417): its revert
+/// started, or its deadline passed. No confirmation, the admin's or the
+/// peer's, takes it then: one would stop the retries of a failed revert
+/// with a mixture running. A prepared sync-link change has no deadline
+/// of its own.
+fn window_closed(p: &Pending) -> bool {
+    !p.prepared && (p.reverting || now_unix() >= p.deadline)
+}
+
 fn now_unix() -> i64 {
     jiff::Timestamp::now().as_second()
 }
@@ -998,6 +1007,13 @@ impl<S: System> Coordinator<S> {
         else {
             return Ok(());
         };
+        if window_closed(p) {
+            tracing::warn!(
+                id,
+                "ignored the peer's confirmation after the window closed"
+            );
+            return Ok(());
+        }
         if !p.peer_gate && p.needs_admin {
             return Ok(());
         }
@@ -1203,6 +1219,18 @@ impl<S: System> Coordinator<S> {
         if state.pending.as_ref().is_some_and(|p| p.link_change) {
             self.link_change_in_progress(&state)?;
         }
+        if let Some(p) = state
+            .pending
+            .as_ref()
+            .filter(|p| p.id == id && window_closed(p))
+        {
+            tracing::warn!(
+                id,
+                revert_to = p.revert_to,
+                "refused a confirm after the window closed"
+            );
+            return Err(Error::NotPending(id));
+        }
         if let Some(p) = state.pending.as_mut().filter(|p| p.id == id && p.peer_gate) {
             p.needs_admin = false;
             self.store.set_state(&state)?;
@@ -1213,18 +1241,6 @@ impl<S: System> Coordinator<S> {
             return Ok(());
         }
         match &state.pending {
-            // Too late once its window closed (#417): a revert is on its
-            // way, and a failed one is being retried, which a confirm
-            // would stop with a mixture running. A prepared sync-link
-            // change has no deadline of its own.
-            Some(p) if p.id == id && !p.prepared && (p.reverting || now_unix() >= p.deadline) => {
-                tracing::warn!(
-                    id,
-                    revert_to = p.revert_to,
-                    "refused a confirm after the window closed"
-                );
-                Err(Error::NotPending(id))
-            }
             Some(p) if p.id == id => self.finish_confirm(state, id),
             None if state.active == id => Ok(()),
             _ => Err(Error::NotPending(id)),
@@ -1828,6 +1844,13 @@ impl<S: System> Coordinator<S> {
             }
             return Err(Error::NotPending(id));
         };
+        if window_closed(&p) {
+            tracing::warn!(
+                id,
+                "refused the peer's confirmation after the window closed"
+            );
+            return Err(Error::NotPending(id));
+        }
         let newly: Vec<String> = self
             .failures()?
             .into_iter()
