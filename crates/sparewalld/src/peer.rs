@@ -483,6 +483,30 @@ impl PeerInterface {
     }
 }
 
+/// How long a push may take: the peer checks and activates the
+/// generation before it replies (#419).
+const PUSH_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long any other call to the peer may take.
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A call to the peer, bounded (#419): keepalives end a dead connection,
+/// but not a peer whose daemon is alive and stuck, and a call waiting on
+/// it forever would hold up the sync loop or `sparewall sync`, with its
+/// change lock. "timed out" reads as the peer being unreachable.
+async fn bounded<T>(
+    what: &str,
+    limit: Duration,
+    call: impl std::future::Future<Output = zlink::Result<Result<T, PeerError>>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(limit, call).await {
+        Err(_) => Err(format!(
+            "{what}: the peer timed out after {} s",
+            limit.as_secs()
+        )),
+        Ok(r) => r.map_err(|e| e.to_string())?.map_err(|e| e.to_string()),
+    }
+}
+
 /// Connect to the peer's listener on the tunnel, from this node's own
 /// tunnel address (the peer accepts no other source).
 pub async fn connect(link: Link) -> Result<Connection<zlink::tokio::unix::Stream>, String> {
@@ -960,10 +984,7 @@ async fn send_secrets(
         })
         .collect();
     let mut conn = connect(link).await?;
-    conn.put_secrets(secrets)
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    bounded("put secrets", CALL_TIMEOUT, conn.put_secrets(secrets)).await?;
     *sent = now;
     Ok(())
 }
@@ -972,10 +993,7 @@ async fn send_secrets(
 /// connection: it proves the sync tunnel still works after the change.
 async fn confirm_pushed(link: Link, id: u64) -> Result<(), String> {
     let mut conn = connect(link).await?;
-    conn.confirm(id as i64)
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    bounded("confirm", CALL_TIMEOUT, conn.confirm(id as i64)).await?;
     tracing::info!(id, "the peer confirmed our generation");
     Ok(())
 }
@@ -1013,10 +1031,12 @@ async fn push_missing(
         tracing::info!(id, peer = %peer.node, "pushing generation to the peer");
         let activate = (Some(id) != last).then_some(false);
         let gate = (gated && Some(id) == last).then_some(true);
-        conn.push(&to_peer(&g), &config, None, activate, gate)
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+        bounded(
+            "push",
+            PUSH_TIMEOUT,
+            conn.push(&to_peer(&g), &config, None, activate, gate),
+        )
+        .await?;
     }
     if gated
         && let Some(id) = last
@@ -1108,11 +1128,7 @@ pub async fn take_from_peer(
         .ok_or("this node is not paired")?;
     let link = Link { own, peer };
     let mut conn = connect(link).await?;
-    let f = conn
-        .fetch(None)
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    let f = bounded("fetch", CALL_TIMEOUT, conn.fetch(None)).await?;
     let g = from_peer(&f.generation);
     let g2 = g.clone();
     // This node asked for it, through the tunnel it is reached by.
@@ -1137,11 +1153,7 @@ async fn adopt_common_base(
     hash: &str,
 ) -> Result<bool, String> {
     let mut conn = connect(link).await?;
-    let f = conn
-        .fetch(Some(id as i64))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    let f = bounded("fetch", CALL_TIMEOUT, conn.fetch(Some(id as i64))).await?;
     let g = from_peer(&f.generation);
     if g.id != id || g.hash != hash {
         return Ok(false);
@@ -1180,16 +1192,18 @@ pub async fn give_to_peer(
     .map_err(|e| e.to_string())?;
     let gated = hello(link, &node).await?.protocol >= 2;
     let mut conn = connect(link).await?;
-    conn.push(
-        &to_peer(&g),
-        &config,
-        Some(true),
-        None,
-        gated.then_some(true),
+    bounded(
+        "push",
+        PUSH_TIMEOUT,
+        conn.push(
+            &to_peer(&g),
+            &config,
+            Some(true),
+            None,
+            gated.then_some(true),
+        ),
     )
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+    .await?;
     if gated && let Err(e) = confirm_pushed(link, g.id).await {
         // Retried on each sync pass until the peer's deadline.
         tracing::info!(id = g.id, error = %e, "the peer has not confirmed generation yet");
@@ -1201,4 +1215,21 @@ pub async fn give_to_peer(
 pub fn reachable(pair: &Pair) -> (bool, bool, Option<SyncState>) {
     let p = pair.lock().unwrap_or_else(|p| p.into_inner());
     (p.paired, p.reachable, p.state.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #419: a call the peer never answers ends, as unreachable.
+    #[tokio::test]
+    async fn a_peer_call_that_never_returns_times_out() {
+        let call = std::future::pending::<zlink::Result<Result<(), PeerError>>>();
+        let t0 = std::time::Instant::now();
+        let e = bounded("fetch", Duration::from_millis(50), call)
+            .await
+            .unwrap_err();
+        assert!(e.contains("timed out"), "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+    }
 }
