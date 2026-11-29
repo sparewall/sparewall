@@ -673,7 +673,8 @@ if ns tclient ping -6 -c 2 -W 2 2001:db8:ffff::1 >/dev/null 2>&1; then
 fi
 dev_set 6 | grep -q "$c6" || fail "the device's SLAAC address $c6 wasn't learned: $(dev_set 6)"
 # A temporary address, new to the firewall: its first packets match.
-tmp6="$(lan_prefix)abcd:1234:5678:9abc"
+p6=$(lan_prefix)
+tmp6="${p6%::}:abcd:1234:5678:9abc"
 ns tclient ip -6 addr add "$tmp6/64" dev eth0 nodad
 if ns tclient ping -6 -c 2 -W 2 -I "$tmp6" 2001:db8:ffff::1 >/dev/null 2>&1; then
     fail "the device's new address $tmp6 reached the ISP past its rule"
