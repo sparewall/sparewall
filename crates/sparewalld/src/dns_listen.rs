@@ -7,7 +7,8 @@
 //! Each address is asked, from itself, for `localhost.`, which Unbound
 //! answers from its own local zone: the forwarders and the Internet don't
 //! come into it. A pair's standby holds no gateway addresses, so it asks
-//! loopback alone; IPv6 (`::0`, every address) is left to the IPv4 checks.
+//! loopback alone, and asks again when it becomes master (#402); IPv6
+//! (`::0`, every address) is left to the IPv4 checks.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -31,6 +32,8 @@ const RETRY: Duration = Duration::from_secs(30);
 const TRIES: usize = 5;
 const PAUSE: Duration = Duration::from_secs(3);
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// After a change of VRRP state, before asking.
+const SETTLE: Duration = Duration::from_secs(3);
 
 /// The IPv4 addresses Unbound listens on, with the document's resolver
 /// on this node.
@@ -110,21 +113,29 @@ pub fn assess(results: &[(Ipv4Addr, Result<(), String>)]) -> Vec<Check> {
     let (level, message) = if deaf.is_empty() {
         (
             Level::Ok,
-            format!("the resolver answers on {} addresses", results.len()),
+            format!("the resolver answers on {}", count(results.len())),
         )
     } else {
         (
             Level::Degraded,
             format!(
-                "the resolver doesn't answer on {} of {} addresses \
+                "the resolver doesn't answer on {} of {} \
                  (restart sparewall-unbound to have it listen): {}",
                 deaf.len(),
-                results.len(),
+                count(results.len()),
                 deaf.join("; ")
             ),
         )
     };
     vec![Check::new(CHECK, level, message)]
+}
+
+fn count(n: usize) -> String {
+    if n == 1 {
+        "1 address".into()
+    } else {
+        format!("{n} addresses")
+    }
 }
 
 pub async fn dns_listen_loop(core: Core, events: broadcast::Sender<Value>) {
@@ -163,22 +174,29 @@ pub async fn dns_listen_loop(core: Core, events: broadcast::Sender<Value>) {
             Ok(())
         })
         .await;
-        // Wake on an apply or a rollback, or after a round.
-        let _ = tokio::time::timeout(round, async {
+        // Wake on an apply or a rollback, a change of VRRP state (a new
+        // master holds the gateway addresses, a standby no longer does,
+        // #402), or after a round.
+        let woke = tokio::time::timeout(round, async {
             loop {
                 match rx.recv().await {
-                    Ok(v)
-                        if ["applied", "rolled-back"]
-                            .contains(&v["type"].as_str().unwrap_or_default()) =>
-                    {
-                        break;
+                    Ok(v) => {
+                        let t = v["type"].as_str().unwrap_or_default();
+                        if ["applied", "rolled-back", "vrrp"].contains(&t) {
+                            return t == "vrrp";
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
-                    _ => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
                 }
             }
         })
         .await;
+        // keepalived adds the addresses as it changes state: give it a
+        // moment, since an address not yet held isn't asked.
+        if woke == Ok(true) {
+            tokio::time::sleep(SETTLE).await;
+        }
     }
 }
 
@@ -199,7 +217,13 @@ mod tests {
         assert!(assess(&[]).is_empty());
         let a: Ipv4Addr = "192.0.2.1".parse().unwrap();
         let b: Ipv4Addr = "127.0.0.1".parse().unwrap();
-        assert_eq!(assess(&[(a, Ok(())), (b, Ok(()))])[0].level, Level::Ok);
+        let ok = assess(&[(a, Ok(())), (b, Ok(()))]);
+        assert_eq!(ok[0].level, Level::Ok);
+        assert_eq!(ok[0].message, "the resolver answers on 2 addresses");
+        assert_eq!(
+            assess(&[(b, Ok(()))])[0].message,
+            "the resolver answers on 1 address"
+        );
         let c = assess(&[(a, Err("no answer in 2 s".into())), (b, Ok(()))]);
         assert_eq!(c[0].level, Level::Degraded);
         assert!(c[0].message.contains("1 of 2"), "{}", c[0].message);
