@@ -632,6 +632,30 @@ The firewall's input policy is drop, so from the WAN it answers only:
 
 **DNS, DHCP and NTP are never open on the WAN,** whatever the policies say. The firewall doesn't serve them there, and a `wan->self` rule that accepts UDP or TCP 53, UDP 67 or UDP 123 is refused when the document is saved. The ruleset drops them from the WAN ahead of the policies too (`infra:wan-services`), as a second layer. A VPN listening on one of those UDP ports keeps it, and `extra_ports` are redirected to the listen port before this drop: WireGuard on port 53 works either way, for clients on networks that let only DNS out.
 
+## Devices
+
+A device is something on your inside networks that rules can name, whatever its addresses are right now: a tablet, a TV, a laptop. A phone or laptop picks its own IPv6 addresses, several at once, and changes them daily, so a rule by address can't follow it. A device is named by its MAC instead, and the firewall learns the addresses it sends from.
+
+```yaml
+devices:
+  kids-tablet: { mac: ["aa:bb:cc:dd:ee:01"] }
+  printer: { reservation: users/printer }    # its MAC, and its IPv4 address
+  nas: { addresses: [192.0.2.30, "2001:db8::30"] }
+policy:
+  kids->wan:
+    action: accept
+    rules:
+      no-tablet: { order: 100, src: "@kids-tablet", action: reject }
+```
+
+- **Naming it:** a rule names a device as `@kids-tablet`, as it names an object, in `src` or `dst`, for IPv4 and IPv6 alike. A device and an object can't share a name.
+- **What identifies it:** one or more `mac`s, a DHCP `reservation` (`<network>/<name>`: its MAC and its IPv4 address), and fixed `addresses`. A MAC belongs to one device.
+- **Learning:** on an inside network the firewall sees the device's frames (a port, a VLAN, a bond), each address the device sends from joins the device's set for an hour after its last packet. The first packet from a new address is learned before any rule looks at it, so a rule matches from the start, both ways: traffic from the device, and replies and downloads to it.
+- **Without a MAC to learn from:** a device on a WireGuard network, or behind another router, is matched by its fixed `addresses` only.
+- **Limits:** a device learns at most 16 IPv4 and 64 IPv6 addresses at a time, on top of its fixed ones. One that sends from more is counted (`device:<name>:full` in the ruleset's counters) and its extra addresses aren't matched.
+- **After a change is applied,** the learned addresses start over, and each device is learned again from its next packet.
+- **Not access control against a hostile device:** another device on the same network can send with a device's MAC or address. A per-device rule is no stronger than an address rule, and a device can't be a `management.sources` entry.
+
 ## IP blocklists
 
 The firewall can drop traffic from, or to, the addresses on published blocklists, before any policy sees it:

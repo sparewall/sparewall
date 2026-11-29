@@ -751,6 +751,7 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
             format!("type filter hook prerouting priority mangle; policy accept;\n{blocklists}"),
         );
     }
+    device_chains(doc, &mut sc);
     if pair {
         sc.chain(
             "output_raw",
@@ -1695,6 +1696,90 @@ fn blocklist_chain(doc: &Document, v6: bool, out: &mut Rendered, sets: &mut Stri
         }
     }
     chain
+}
+
+/// Devices (#365): each a pair of sets, IPv4 and IPv6, holding its fixed
+/// addresses and the ones it is seen sending from, which rules match as
+/// `@<device>`; and the chains that learn them. In prerouting, from the
+/// inside networks' interfaces (Ethernet: a port, a VLAN, a bond), a frame
+/// from a device's MAC jumps to its chain, which adds the source address
+/// to its set, or refreshes it, for an hour. Before the forward and input
+/// chains, so the same packet already matches. Unspecified and link-local
+/// sources aren't learned. A full set learns nothing more, and the packets
+/// it couldn't learn from are counted. The sets aren't kept across a
+/// reload: a device is learned again from its next packet.
+fn device_chains(doc: &Document, sc: &mut Script) {
+    use sparewall_config::devices::{
+        LEARN_V4, LEARN_V6, TIMEOUT, chain_name, fixed, macs, set_names,
+    };
+    if doc.devices.is_empty() {
+        return;
+    }
+    let mut vmap: Vec<String> = Vec::new();
+    for (name, d) in &doc.devices {
+        let (s4, s6) = set_names(name);
+        let (f4, f6) = fixed(doc, d);
+        for (set, ty, learn, els) in [
+            (&s4, "ipv4_addr", LEARN_V4, &f4),
+            (&s6, "ipv6_addr", LEARN_V6, &f6),
+        ] {
+            write!(
+                sc.sets,
+                "\tset {set} {{\n\t\ttype {ty}\n\t\tsize {}\n\t\tflags dynamic,timeout\n",
+                learn + els.len()
+            )
+            .unwrap();
+            if !els.is_empty() {
+                writeln!(sc.sets, "\t\telements = {{ {} }}", els.join(", ")).unwrap();
+            }
+            sc.sets.push_str("\t}\n");
+        }
+        let m = macs(doc, d);
+        if m.is_empty() {
+            continue;
+        }
+        let chain = chain_name(name);
+        sc.chain(
+            &chain,
+            format!(
+                "ip saddr 0.0.0.0 return\n\
+                 update @{s4} {{ ip saddr timeout {TIMEOUT} }} return\n\
+                 ip6 saddr {{ ::, fe80::/10 }} return\n\
+                 update @{s6} {{ ip6 saddr timeout {TIMEOUT} }} return\n\
+                 counter comment {}\n",
+                q(&format!("device:{name}:full"))
+            ),
+        );
+        for mac in m {
+            vmap.push(format!("{mac} : jump {chain}"));
+        }
+    }
+    if vmap.is_empty() {
+        return;
+    }
+    let mut inside: Vec<String> = doc
+        .networks
+        .iter()
+        .filter(|(n, net)| {
+            net.role != NetworkRole::Wan && doc.cluster.sync_network.as_deref() != Some(n.as_str())
+        })
+        .filter_map(|(n, _)| doc.network_iface(n).map(str::to_string))
+        .collect();
+    inside.sort();
+    inside.dedup();
+    if inside.is_empty() {
+        return;
+    }
+    // (`devices` is a word of nft's own.)
+    sc.chain(
+        "learn_devices",
+        format!(
+            "type filter hook prerouting priority mangle; policy accept;\n\
+             iifname {} ether saddr vmap {{ {} }}\n",
+            ifset(&inside),
+            vmap.join(", ")
+        ),
+    );
 }
 
 /// The interfaces WAN traffic reaches the node on: the WAN's own links,

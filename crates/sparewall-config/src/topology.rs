@@ -316,6 +316,16 @@ impl Document {
         };
         let (mut v4, mut v6) = (Vec::new(), Vec::new());
         for i in items {
+            // A device (#365): its sets, one of each family.
+            if let Some(d) = i
+                .strip_prefix('@')
+                .filter(|d| self.devices.contains_key(*d))
+            {
+                let (s4, s6) = crate::devices::set_names(d);
+                v4.push(format!("@{s4}"));
+                v6.push(format!("@{s6}"));
+                continue;
+            }
             let six = match i.strip_prefix('@') {
                 Some(o) => self
                     .objects

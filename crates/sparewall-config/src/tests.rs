@@ -2916,3 +2916,103 @@ fn dns_filters_are_checked() {
         warnings(&doc)
     );
 }
+
+/// #365: devices' names, what identifies them, their MACs and addresses,
+/// and where they can be named.
+#[test]
+fn devices_are_checked() {
+    let dev = |v: serde_json::Value| edit(STANDALONE, json!({"devices": v}));
+    let ok = dev(json!({
+        "kids-tablet": {"mac": ["AA:BB:CC:DD:EE:01"]},
+        "printer": {"reservation": "users/printer"},
+        "nas": {"addresses": ["192.0.2.30", "2001:db8::30"]},
+    }));
+    assert_valid(&ok);
+    assert_eq!(crate::schema::revision(&crate::to_value(&ok)), 9);
+    for (v, want) in [
+        (
+            json!({"Bad": {"mac": ["aa:bb:cc:dd:ee:01"]}}),
+            "devices.Bad: a device's name is",
+        ),
+        (
+            json!({"x": {}}),
+            "devices.x: a device needs a mac, a reservation or addresses",
+        ),
+        (
+            json!({"x": {"mac": ["aa:bb:cc"]}}),
+            "devices.x.mac[0]: not a MAC address",
+        ),
+        (
+            json!({"x": {"reservation": "printer"}}),
+            "devices.x.reservation: expected <network>/<reservation>",
+        ),
+        (
+            json!({"x": {"reservation": "users/nope"}}),
+            "devices.x.reservation: no DHCP reservation \"users/nope\"",
+        ),
+        (
+            json!({"x": {"addresses": ["192.0.2.0/24"]}}),
+            "devices.x.addresses[0]: expected an IPv4 or IPv6 address",
+        ),
+        (
+            json!({"a": {"mac": ["52:54:00:12:34:56"]}, "b": {"reservation": "users/printer"}}),
+            "devices.b: MAC 52:54:00:12:34:56 is device \"a\"'s too",
+        ),
+        (
+            json!({"admin_nets": {"mac": ["aa:bb:cc:dd:ee:02"]}}),
+            "devices.admin_nets: a device's name is",
+        ),
+    ] {
+        let d = dev(v.clone());
+        assert!(has_error(&d, want), "{v}: {:#?}", error_paths(&d));
+    }
+    // An object's name, which rules name the same way.
+    let d = edit(
+        STANDALONE,
+        json!({
+            "objects": {"tv": {"type": "ipv4", "elements": ["192.0.2.40"]}},
+            "devices": {"tv": {"mac": ["aa:bb:cc:dd:ee:03"]}},
+        }),
+    );
+    assert!(
+        has_error(&d, "devices.tv: an object is named \"tv\" too"),
+        "{:#?}",
+        error_paths(&d)
+    );
+    let many: Vec<String> = (0..65).map(|i| format!("192.0.2.{}", i + 100)).collect();
+    assert!(has_error(
+        &dev(json!({"x": {"addresses": many}})),
+        "devices.x.addresses: at most 64"
+    ));
+    // Rules name a device, for both families; a missing name is refused.
+    let rule = |src: &str| {
+        edit(
+            STANDALONE,
+            json!({
+                "devices": {"kids-tablet": {"mac": ["aa:bb:cc:dd:ee:01"]}},
+                "policy": {"users->wan": {"rules": {"no-tablet": {"order": 50, "src": src, "action": "reject"}}}},
+            }),
+        )
+    };
+    assert_valid(&rule("@kids-tablet"));
+    assert!(has_error(
+        &rule("@nobody"),
+        "no object or device named \"nobody\""
+    ));
+    // Not a management source.
+    let d = edit(
+        STANDALONE,
+        json!({
+            "devices": {"laptop": {"mac": ["aa:bb:cc:dd:ee:04"]}},
+            "management": {"sources": ["@laptop"]},
+        }),
+    );
+    assert!(
+        has_error(
+            &d,
+            "management.sources: a device can't be a management source"
+        ),
+        "{:#?}",
+        error_paths(&d)
+    );
+}

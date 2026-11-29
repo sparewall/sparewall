@@ -2806,3 +2806,97 @@ fn blocklists_in_a_pair() {
     );
     assert_nft_ok(&r);
 }
+
+/// #365: a device is a pair of sets the ruleset fills from its packets,
+/// with its fixed addresses, and rules name it in both families.
+#[test]
+fn devices_are_learned_from_their_packets() {
+    let mut v = sparewall_config::to_value(&example("standalone.yaml"));
+    sparewall_config::merge_patch(
+        &mut v,
+        &serde_json::json!({
+            "devices": {
+                "kids-tablet": {"mac": ["AA:BB:CC:DD:EE:01"]},
+                "printer": {"reservation": "users/printer", "addresses": ["2001:db8::20"]},
+                "nas": {"addresses": ["192.0.2.30"]},
+            },
+            "policy": {"users->wan": {"rules": {
+                "no-tablet": {"order": 50, "src": "@kids-tablet", "action": "reject"},
+            }}},
+        }),
+    );
+    let doc = sparewall_config::from_value(v).unwrap();
+    let errs = validate::errors(&validate(&doc));
+    assert!(errs.is_empty(), "{errs:#?}");
+    let r = render(&doc, "fw1").unwrap();
+    let script = &r.files[&format!("nftables/{}", nft::SCRIPT)];
+    let set = |name: &str| {
+        script
+            .split(&format!("\tset {name} {{"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("no set {name}: {script}"))
+            .split("\t}")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    // Learned addresses up to 16 and 64, and the fixed ones on top.
+    let t4 = set("dev_kids_tablet_4");
+    assert!(
+        t4.contains("size 16") && t4.contains("flags dynamic,timeout"),
+        "{t4}"
+    );
+    let p4 = set("dev_printer_4");
+    assert!(
+        p4.contains("size 17") && p4.contains("elements = { 192.0.2.20 }"),
+        "{p4}"
+    );
+    let p6 = set("dev_printer_6");
+    assert!(
+        p6.contains("size 65") && p6.contains("2001:db8::20"),
+        "{p6}"
+    );
+    assert!(set("dev_nas_4").contains("192.0.2.30"));
+    // A device with a MAC has a learning chain; one with none doesn't.
+    let chain = script
+        .split("chain dev_kids_tablet {")
+        .nth(1)
+        .unwrap()
+        .split("\t}")
+        .next()
+        .unwrap();
+    for want in [
+        "update @dev_kids_tablet_4 { ip saddr timeout 1h } return",
+        "ip6 saddr { ::, fe80::/10 } return",
+        "update @dev_kids_tablet_6 { ip6 saddr timeout 1h } return",
+        "counter comment \"device:kids-tablet:full\"",
+    ] {
+        assert!(chain.contains(want), "{want}: {chain}");
+    }
+    assert!(!script.contains("chain dev_nas {"), "{script}");
+    // Inside networks' frames, by MAC (the reservation's too), lower case.
+    let pre = script
+        .split("chain learn_devices {")
+        .nth(1)
+        .unwrap()
+        .split("\t}")
+        .next()
+        .unwrap();
+    assert!(
+        pre.contains("type filter hook prerouting priority mangle"),
+        "{pre}"
+    );
+    assert!(
+        pre.contains("aa:bb:cc:dd:ee:01 : jump dev_kids_tablet"),
+        "{pre}"
+    );
+    assert!(
+        pre.contains("52:54:00:12:34:56 : jump dev_printer"),
+        "{pre}"
+    );
+    assert!(!pre.contains("\"wan\""), "not the WAN: {pre}");
+    // The rule, in each family.
+    assert!(script.contains("ip saddr @dev_kids_tablet_4"), "{script}");
+    assert!(script.contains("ip6 saddr @dev_kids_tablet_6"), "{script}");
+    assert_nft_ok(&r);
+}

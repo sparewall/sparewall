@@ -647,6 +647,40 @@ at fw1 'sudo sparewall merge -f /tmp/bl.json --confirm 0' >/dev/null
 ns tisp ip addr del 203.0.113.3/29 dev eth0
 seen=$(ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002) || fail "the client cannot reach 198.18.0.1 once the blocklist is gone"
 
+log "a device is matched by the addresses it sends from, a new temporary one too (#365)"
+# The client, named by its MAC: its IPv4 lease, its SLAAC address, and a
+# temporary address it takes now are each learned from its own packets,
+# and a rule for the device stops all of them, while another LAN host
+# still reaches the outside.
+cmac=$(ns tclient cat /sys/class/net/eth0/address)
+jq -n --arg m "$cmac" '{devices: {tablet: {mac: [$m]}},
+    policy: {"lan->wan": {rules: {"no-tablet": {order: 50, src: "@tablet", action: "reject"}}}}}' \
+    | at fw1 'cat > /tmp/dev.json'
+at fw1 'sudo sparewall merge -f /tmp/dev.json --confirm 0' >/dev/null
+if ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null 2>&1; then
+    fail "the device reached the outside over IPv4 past its rule"
+fi
+ns tother python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null || fail "another LAN host lost the outside"
+dev_set() { at fw1 "sudo nft list set inet sparewall dev_tablet_$1"; }
+c4=$(ns tclient ip -4 -br addr show dev eth0 | awk '{print $3}' | cut -d/ -f1)
+dev_set 4 | grep -qF "$c4" || fail "the device's IPv4 address $c4 wasn't learned: $(dev_set 4)"
+c6=$(client6 "$(lan_prefix)")
+if ns tclient ping -6 -c 2 -W 2 2001:db8:ffff::1 >/dev/null 2>&1; then
+    fail "the device reached the ISP over IPv6 past its rule"
+fi
+dev_set 6 | grep -q "$c6" || fail "the device's SLAAC address $c6 wasn't learned: $(dev_set 6)"
+# A temporary address, new to the firewall: its first packets match.
+tmp6="$(lan_prefix)abcd:1234:5678:9abc"
+ns tclient ip -6 addr add "$tmp6/64" dev eth0 nodad
+if ns tclient ping -6 -c 2 -W 2 -I "$tmp6" 2001:db8:ffff::1 >/dev/null 2>&1; then
+    fail "the device's new address $tmp6 reached the ISP past its rule"
+fi
+dev_set 6 | grep -q "$tmp6" || fail "the device's new address $tmp6 wasn't learned: $(dev_set 6)"
+ns tclient ip -6 addr del "$tmp6/64" dev eth0
+jq -n '{devices: null, policy: {"lan->wan": {rules: {"no-tablet": null}}}}' | at fw1 'cat > /tmp/dev.json'
+at fw1 'sudo sparewall merge -f /tmp/dev.json --confirm 0' >/dev/null
+ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null || fail "the client can't reach the outside once the device is gone"
+
 log "a rule names a host by its suffix in the delegated prefix (#245)"
 # The client is also a server at ::20 in the LAN's /64, an address it
 # sets itself (a static token), and the ISP may reach its echo port there
