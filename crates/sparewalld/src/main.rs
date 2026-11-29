@@ -9,6 +9,7 @@ mod capture;
 mod capture_check;
 mod ddns;
 mod dhcp_ha;
+mod dns_listen;
 mod dns_tls;
 mod failover;
 mod filters;
@@ -544,6 +545,13 @@ fn run(args: Args) -> Result<(), String> {
                     std::future::pending::<()>().await
                 }
                 dns_tls::dns_tls_loop(core.clone(), tx.clone()).await
+            } => Ok(()),
+            () = async {
+                // A fake system has no resolver to ask.
+                if args.fake_system {
+                    std::future::pending::<()>().await
+                }
+                dns_listen::dns_listen_loop(core.clone(), tx.clone()).await
             } => Ok(()),
             () = async {
                 // A fake system has no chrony.
