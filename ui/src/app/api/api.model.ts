@@ -13,6 +13,11 @@ export interface Schemas {
     "blocklists"?: Record<string, Schemas["Document.Blocklist"]>;
     /** Node names and pair-wide settings. */
     "cluster": Schemas["Document.Cluster"];
+    /** Devices on the inside networks, by a name of your own (#365):
+     * referenced from rules as `@name`, as an object is, and matched by
+     * their addresses, which the firewall learns from each device's own
+     * packets on an Ethernet inside network, and any fixed ones. */
+    "devices"?: Record<string, Schemas["Document.Device"]>;
     /** DHCPv4 service per network. */
     "dhcp"?: Schemas["Document.Dhcp"] | null;
     /** Recursive DNS for the served networks. */
@@ -182,6 +187,18 @@ export interface Schemas {
     "max"?: number | null;
     /** Established-TCP timeout in seconds. Default 86400. */
     "tcp_established_timeout"?: number | null;
+  };
+  /** A device (#365): what identifies it. At least one of its fields. */
+  "Document.Device": {
+    /** Fixed IPv4 or IPv6 addresses: for a device with no MAC to learn
+     * from (behind another router, across a tunnel), or always its own. */
+    "addresses"?: Array<string>;
+    /** Its MAC addresses (`aa:bb:cc:dd:ee:01`): the firewall learns the
+     * addresses it sends from on an Ethernet inside network. */
+    "mac"?: Array<string>;
+    /** A DHCP reservation, `<network>/<name>`: its MAC, learned from, and
+     * its IPv4 address, as a fixed one. */
+    "reservation"?: string | null;
   };
   /** DHCPv4: service-wide settings plus one entry per served network. */
   "Document.Dhcp": {

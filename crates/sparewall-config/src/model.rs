@@ -21,7 +21,7 @@ use serde_json::Value;
 /// (#168). A value that earlier releases reject as not built yet says so
 /// too, with `x-since-values` (`{"syslog": 4}`) on its field, and a
 /// combination of fields does in [`crate::schema::revision`] itself.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// A whole deployment: one node or an HA pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -48,6 +48,13 @@ pub struct Document {
     /// Named address and port sets, referenced from rules as `@name`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub objects: BTreeMap<String, Object>,
+    /// Devices on the inside networks, by a name of your own (#365):
+    /// referenced from rules as `@name`, as an object is, and matched by
+    /// their addresses, which the firewall learns from each device's own
+    /// packets on an Ethernet inside network, and any fixed ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("x-since" = 9))]
+    pub devices: BTreeMap<String, Device>,
     /// Zone-pair policies keyed by `"from->to"`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub policy: BTreeMap<String, Policy>,
@@ -535,6 +542,24 @@ pub struct Object {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("x-since" = 5))]
     pub suffixes: BTreeMap<String, Vec<String>>,
+}
+
+/// A device (#365): what identifies it. At least one of its fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Device {
+    /// Its MAC addresses (`aa:bb:cc:dd:ee:01`): the firewall learns the
+    /// addresses it sends from on an Ethernet inside network.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mac: Vec<String>,
+    /// A DHCP reservation, `<network>/<name>`: its MAC, learned from, and
+    /// its IPv4 address, as a fixed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation: Option<String>,
+    /// Fixed IPv4 or IPv6 addresses: for a device with no MAC to learn
+    /// from (behind another router, across a tunnel), or always its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
