@@ -28,6 +28,6 @@ if ! whole "$key"; then
     # write over another user's files as root.
     setpriv --reuid=unbound --regid=unbound --clear-groups \
         sh -c "cp '$shipped' '$key.tmp' && mv '$key.tmp' '$key'" \
-        || echo "sparewall: cannot restore $key" >&2
+        || { echo "sparewall: cannot restore $key: Unbound would not start with it" >&2; exit 1; }
 fi
 exec /usr/sbin/unbound -d -p -c /etc/unbound/unbound.conf
