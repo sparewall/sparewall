@@ -506,6 +506,39 @@ The coordinator renders the nftables ruleset from the document: a zone-based pol
 - **Both families:** a policy applies to IPv4 and IPv6 alike. A rule applies to the families its addresses and protocol allow (see [IPv6](#ipv6)).
 - **NAT** attaches to zone pairs (masquerade or SNAT outbound); **forwards** define inbound DNAT. A forward's `hairpin` zones may also use it by its outside address (NAT reflection); clients on the server's own network are then source-NATed to the firewall's address there, so replies return through it.
 
+### Devices (#365)
+
+A **device** is something on an inside network that rules, per-device caps (#330) and schedules (#331) can name, whatever its addresses are now. IPv4 is easy (a DHCP reservation fixes a device's address), but IPv6 isn't: inside networks use SLAAC, so a device picks its own addresses, several at once, and its temporary ones change daily or sooner. Sparewall hands none of them out, and a MAC only matches traffic *from* a device on its own link, never traffic *to* it after routing. So a device is a name with its MACs, and is matched by address, through sets the ruleset fills from the device's own packets.
+
+```yaml
+devices:
+  kids-tablet: { mac: ["aa:bb:cc:dd:ee:01"] }
+  tv: { reservation: lan/tv }              # its MAC and IPv4 address from the reservation
+  printer: { addresses: [192.0.2.9] }      # fixed addresses only: no MAC to learn from
+  laptop: { mac: ["aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"], addresses: ["2001:db8:1::20"] }
+
+policy:
+  kids->wan:
+    action: accept
+    rules:
+      no-tablet: { order: 100, src: "@kids-tablet", action: reject }
+```
+
+- **Where it lives:** a top-level `devices` map, not a kind of object. A device spans both families, which an `ipv4` or `ipv6` object can't, and it has fields no object has. Rules name it as `@<device>`, as they name an object, so the two share one namespace and validation refuses a name used for both.
+- **What identifies it:** one or more `mac`s, a DHCP `reservation` (`<network>/<name>`: its MAC, and its IPv4 address as a fixed one), and fixed `addresses` of either family. At least one of them. A MAC belongs to one device.
+- **Learning its addresses from its packets:** each device has an `ipv4_addr` and an `ipv6_addr` set, `dev_<device>_4` and `_6`, with `flags timeout`. In prerouting, from the inside networks' interfaces, `ether saddr vmap { <mac> : jump dev_<device> }` sends a device's packets to its chain, which adds the source address to its set (`update @dev_<device>_6 { ip6 saddr timeout 1h }`, link-local addresses aside), refreshing it on every packet. Fixed addresses are elements without a timeout. So:
+  - **The first packet** from a new temporary address is learned before it reaches the forward chain, where the same packet already matches. Nothing waits on neighbour discovery or on sparewalld.
+  - **Both directions:** a rule matches `ip saddr @dev_<device>_4` going out and `ip daddr` coming back, and #330's caps classify downloads by `daddr` and uploads by `saddr` the same way.
+  - **Nothing reloads** when a device's addresses change, and the sets are kept across a reload, as networkd's are.
+  - **A pair** needs nothing synced: each node learns from the packets it routes, so after a fail over the new master learns a device from its first packet through it. Until then, replies to it that arrive first can miss a rule for a few packets.
+  - **Cost:** one vmap lookup per packet from an inside network, and an update for a device's packets only.
+- **Stale addresses:** an address leaves the set an hour after the device last sent from it. A temporary IPv6 address is 64 random bits, so it isn't reused. An IPv4 address that DHCP hands to another device within the hour is in both devices' sets until then: sparewalld removes it from the old device's set when the lease moves (it watches leases already).
+- **Without a MAC:** a device behind a router, or across a site-to-site tunnel, is matched by its fixed `addresses` only.
+- **Not access control against a hostile device on the same link:** a device can claim another's MAC or address. That is no worse than an address-based rule today, and the docs say so.
+- **Random MACs:** phones use a random MAC per network. It's usually stable for that network, but a user can reset it, and a device whose MAC changed is just not that device any more until its entry is updated. The web UI's device picker (fed by reservations, leases and the neighbour table) makes that easy to see and fix.
+- **Visibility:** `sparewall devices` and the Network page list each device with the addresses in its sets, so a rule that doesn't match can be explained.
+- **Schema:** revision 9. Policies, forwards' `allow`, #330's caps and #331's schedules all take `@<device>` where they take an object.
+
 ### Raw rules
 
 Raw entries are literal nft statements placed at named hook points, so the zone model never has to grow a feature for every edge case.
