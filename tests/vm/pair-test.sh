@@ -527,6 +527,18 @@ status fw1 | jq -e '.dynamic_dns.test.updated > 0 and .dynamic_dns.test.active' 
 status fw2 | jq -e '.dynamic_dns.test.active == false' >/dev/null \
     || fail "fw2 (backup) says it updates dynamic DNS: $(status fw2 | jq -c .dynamic_dns)"
 
+log "the resolver on the pair, for the failover (#402)"
+echo '{"dns": {"enabled": true, "domain": "home.arpa", "records": {"printer": "192.0.2.9"}}}' \
+    | at fw1 'cat > /tmp/dns.json'
+at fw1 'sudo sparewall merge -f /tmp/dns.json --confirm 0' >/dev/null
+wait_for 120 "fw2 in sync with the resolver on" in_sync fw2
+printer() { [ "$(ns users dig +short +time=2 +tries=1 @192.0.2.1 printer.home.arpa A)" = 192.0.2.9 ]; }
+wait_for 60 "the resolver at 192.0.2.1 to answer for printer.home.arpa" printer
+listen_ok() {
+    status "$1" | jq -e '.health.checks[] | select(.name == "dns-listen") | .level == "ok"' >/dev/null
+}
+wait_for 60 "fw2's (backup) dns-listen check" listen_ok fw2
+
 log "a blocklist is fetched once for the pair, and the backup takes the master's copy (#410)"
 # A publisher may refuse a second fetch of the same list (CrowdSec's
 # answers 429): only the master fetches. The list is served from the
@@ -581,6 +593,17 @@ sudo kill "$(sudo cat fw1.pid)"; rm -f fw1.pid
 vpn_moved "master loss"
 wait_for 60 "fw2 master" is_master fw2
 ns users ping -c 3 -W 2 192.0.2.1 >/dev/null || fail "gateway address unreachable after failover"
+# DNS at the gateway address answers at once: the standby's resolver
+# already listened there (ip-freebind). And its dns-listen check asks
+# every IPv4 address it listens on, now that it holds them (#402).
+seen=$(ns users dig +short +time=2 +tries=3 @192.0.2.1 printer.home.arpa A || true)
+[ "$seen" = 192.0.2.9 ] || fail "the resolver at 192.0.2.1 answered '$seen' after the failover (fw2 is the master)"
+v4_listeners=$(at fw2 'sudo grep -cE "^ *interface: [0-9.]+$" /run/sparewall/dns/unbound.conf')
+listen_all() {
+    status fw2 | jq -e --arg n "$v4_listeners addresses" '.health.checks[]
+        | select(.name == "dns-listen") | .level == "ok" and (.message | endswith($n))' >/dev/null
+}
+wait_for 30 "fw2's dns-listen to ask all $v4_listeners of its IPv4 listen addresses" listen_all
 # The same connection keeps going through fw2.
 sleep 10
 grep -q broken flow.log && fail "the connection broke in the failover: $(tail -5 flow.log)"
