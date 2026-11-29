@@ -31,8 +31,6 @@ use crate::service::{Core, with_core_raw};
 /// How often the loop looks: lists are fetched every `refresh`, and the
 /// sets are checked against what was loaded.
 const ROUND: Duration = Duration::from_secs(60);
-/// After a failed fetch, how long until the next try.
-const RETRY: Duration = Duration::from_secs(900);
 /// After start, how long a paired node waits to learn its role and reach
 /// its peer before it fetches for itself (#410).
 const STARTUP: Duration = Duration::from_secs(120);
@@ -260,8 +258,8 @@ async fn auth(
 /// What the loop knows of a list between rounds.
 #[derive(Default)]
 struct State {
-    /// The last failed fetch, and why.
-    failed: Option<(Instant, String)>,
+    /// The fetches failing in a row, why, and when to try again (#426).
+    failed: Option<crate::filters::Failure>,
     /// What the last parse dropped or skipped, for health.
     dropped: usize,
     /// Rounds in a row a set of the list couldn't be loaded, and why. One
@@ -291,7 +289,7 @@ fn assess(
         let s = state.get(name);
         let why = s
             .and_then(|s| s.failed.as_ref())
-            .map(|(_, e)| format!(" ({e})"))
+            .map(|f| format!(" ({})", f.why))
             .unwrap_or_default();
         let n = counts.get(name).copied().unwrap_or(0);
         let waited = s.and_then(|s| s.waiting.map(|w| (s.from.clone(), w.elapsed())));
@@ -407,7 +405,7 @@ pub async fn blocklist_loop(
             let st = state.entry(name.clone()).or_default();
             let path = cached(&dir, &b.url);
             let due = age(&path).is_none_or(|a| a.as_secs() >= b.refresh_secs());
-            let waiting = st.failed.as_ref().is_some_and(|(t, _)| t.elapsed() < RETRY);
+            let waiting = st.failed.as_ref().is_some_and(|f| Instant::now() < f.next);
             // The peer's copy, every round while it has one: cheap, as it's
             // sent only when newer than this node's.
             let mut taken = from == Source::Defer;
@@ -460,7 +458,7 @@ pub async fn blocklist_loop(
             if due && !waiting && !taken {
                 let got = match auth(&core, &events, b).await {
                     Ok(a) => crate::filters::fetch_with(&b.url, a.as_deref()).await,
-                    Err(e) => Err(e),
+                    Err(e) => Err(crate::filters::FetchError::other(e)),
                 };
                 match got {
                     Ok(text) => {
@@ -484,8 +482,20 @@ pub async fn blocklist_loop(
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(list = name, error = e, "cannot fetch a blocklist");
-                        st.failed = Some((Instant::now(), e));
+                        let f = crate::filters::next_failure(
+                            st.failed.as_ref(),
+                            &e,
+                            Duration::from_secs(b.refresh_secs()),
+                            Instant::now(),
+                        );
+                        tracing::warn!(
+                            list = name,
+                            error = %e,
+                            failures = f.count,
+                            retry_in_min = (f.next - Instant::now()).as_secs() / 60,
+                            "cannot fetch a blocklist"
+                        );
+                        st.failed = Some(f);
                     }
                 }
             }
@@ -709,7 +719,11 @@ mod tests {
         state.insert(
             "b".into(),
             State {
-                failed: Some((Instant::now(), "403 Forbidden".into())),
+                failed: Some(crate::filters::Failure {
+                    why: "403 Forbidden".into(),
+                    count: 1,
+                    next: Instant::now(),
+                }),
                 ..State::default()
             },
         );

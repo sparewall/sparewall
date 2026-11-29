@@ -536,7 +536,7 @@ dns:
 ```
 
 - **What's blocked:** a blocked name gets NXDOMAIN, and so do its subdomains. Names in `allow` resolve, with their subdomains, whatever the lists say; names in `block` don't, whatever they say.
-- **Lists:** hosts files, plain lists with one name per line, and adblock-style `||name^` lines are all read. Comments and anything that isn't a name are skipped. Each node fetches its lists when the filter is applied, and again every `refresh` (default `24h`, at least `1h`). It keeps the last good copy under `/var/lib/sparewall`, and tries again 15 minutes after a failed fetch. Prefer `https://`: a list fetched over plain HTTP can be changed by anyone on the way.
+- **Lists:** hosts files, plain lists with one name per line, and adblock-style `||name^` lines are all read. Comments and anything that isn't a name are skipped. Each node fetches its lists when the filter is applied, and again every `refresh` (default `24h`, at least `1h`). It keeps the last good copy under `/var/lib/sparewall`, and after a failed fetch tries again later, backing off as blocklists do (below). Prefer `https://`: a list fetched over plain HTTP can be changed by anyone on the way.
 - **Which networks:** the firewall's resolver must serve the network, and it filters the queries it answers. Pair this with [DNS interception](#dns-interception), so that clients can't step around it by asking another server. A network in several filters gets all their names.
 - **Without a list:** until a list has been fetched, its names aren't blocked. DNS never waits for a list, and a failed fetch never stops it.
 - **Limits:** at most a million names per network's set of filters. Health is degraded past that (`dns-filters`), and also when a list hasn't been fetched for three times its `refresh`.
@@ -694,7 +694,8 @@ blocklists:
     url: https://www.spamhaus.org/drop/drop.txt
 ```
 
-- **Lists:** one IPv4 or IPv6 address or prefix per line. The first word of a line counts, so Spamhaus' `prefix ; SBL...` lines read, and `#` and `;` comments are skipped. A node fetches its lists every `refresh` (default `24h`, at least `15m`), and keeps the last good copy under `/var/lib/sparewall`. A failed fetch keeps that copy and tries again 15 minutes later, and a reboot loads the kept copy at once. Applying a change never waits for a list.
+- **Lists:** one IPv4 or IPv6 address or prefix per line. The first word of a line counts, so Spamhaus' `prefix ; SBL...` lines read, and `#` and `;` comments are skipped. A node fetches its lists every `refresh` (default `24h`, at least `15m`), and keeps the last good copy under `/var/lib/sparewall`. A failed fetch keeps that copy, and a reboot loads the kept copy at once. Applying a change never waits for a list.
+- **After a failed fetch,** the next try waits 15 minutes, doubling with each failure in a row up to the list's `refresh`, so a list that can't be fetched settles at about its normal schedule. A publisher that refuses the request (`429 Too Many Requests`, `503`) isn't asked again for an hour at first, and never before the `Retry-After` it sends. The journal shows the publisher's reply with its `Retry-After` and rate-limit headers, and the next try.
 - **In a pair,** each list is fetched once: by the master. The backup takes the master's copy over the sync link, within a minute of each fetch, and its `blocklists` check says so ("fetched 3 min ago by fw1"). A publisher that limits requests per integration, as CrowdSec does, sees one client, and a failover finds the new master's sets already current. A node fetches for itself when it is the master, while it can't reach its peer, or while its peer runs a release that can't hand a copy over (before 0.9.1).
 - **Direction:** each direction is about who starts a connection.
   - `inbound` (the default) drops connections a listed address starts from the WAN, whether to the firewall or through a port forward.
@@ -737,6 +738,8 @@ In the web UI, step 3 is the Secrets page: add `crowdsec-blocklist` with **Multi
 The credentials are sent only over HTTPS, and only to the list's own host: a redirect elsewhere goes without them.
 
 The integration's request limit applies to the whole site. A pair fetches the list once, from the master, so it counts as one client. Two standalone firewalls using the same integration would each fetch it: give each its own integration.
+
+Set `refresh` no shorter than how often the list changes, as the CrowdSec Console shows it for your integration: fetching more often only spends the limit. If the publisher starts refusing (`429`), the node backs off on its own, keeps applying the last copy it fetched, and says so in its `blocklists` health check.
 
 ## Remote-access VPN
 
