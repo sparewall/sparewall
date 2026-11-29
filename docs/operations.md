@@ -659,7 +659,7 @@ blocklists:
   - the WAN's static gateways, every node's WAN addresses, and the gateway addresses;
   - what a WAN learns its addresses and routes with, whoever sends it: DHCP and DHCPv6 replies, VRRP, and link-local IPv6 (router advertisements, neighbour discovery), so a list can't take a DHCP-learned gateway away;
   - the endpoints of VPN peers and VPN providers given as addresses;
-  - each remote-access VPN's own ports on the firewall (`listen_port` and `extra_ports`), from anywhere, so a laptop or phone on a listed network, such as a hotel's or a shared mobile address, still brings its tunnel up. WireGuard answers only its peers' keys, so a listed address gains nothing there. A port forward on the same port stays under the lists;
+  - each remote-access VPN's own ports on the firewall (`listen_port`, and over IPv4 `extra_ports`), from anywhere, so a laptop or phone on a listed network, such as a hotel's or a shared mobile address, still brings its tunnel up. WireGuard answers only its peers' keys, so a listed address gains nothing there. A UDP port forward from the WAN on the same port keeps the port under the lists;
   - each list's own `allow` entries.
 
   `outbound` applies to traffic from the inside networks only: not to the node's own, or a pair's sync link.

@@ -1622,24 +1622,36 @@ fn blocklist_chain(doc: &Document, v6: bool, out: &mut Rendered, sets: &mut Stri
     // Each VPN's own ports on the firewall (#393): a roaming peer has no
     // endpoint to exempt, and it may be on a listed network (a hotel, a
     // shared mobile address). WireGuard answers only its peers' keys, so
-    // dropping by source there gains nothing. The chain runs before DNAT:
-    // a forward on the same port isn't to a local address, and stays
-    // under the lists.
-    let mut vpn_ports: BTreeSet<u16> = BTreeSet::new();
-    for v in doc.vpn.values() {
-        vpn_ports.insert(v.listen_port);
-        vpn_ports.extend(&v.extra_ports);
-    }
-    if !vpn_ports.is_empty() {
+    // dropping by source there gains nothing. The chain runs before DNAT,
+    // where a forward's address can be the firewall's too: a port a UDP
+    // forward from the WAN also takes isn't exempt, so the forward stays
+    // under the lists. The extra ports are redirected over IPv4 only.
+    let forwarded = |p: &u16| sparewall_config::validate::wan_udp_forward(doc, *p).is_some();
+    let listen: BTreeSet<u16> = doc
+        .vpn
+        .values()
+        .map(|v| v.listen_port)
+        .filter(|p| !forwarded(p))
+        .collect();
+    let extra: BTreeSet<u16> = doc
+        .vpn
+        .values()
+        .flat_map(|v| v.extra_ports.iter().copied())
+        .filter(|p| !forwarded(p))
+        .collect();
+    for (family, ports) in [("", &listen), ("meta nfproto ipv4 ", &extra)] {
+        if ports.is_empty() {
+            continue;
+        }
         let ports = match_expr(&Match::List(
-            vpn_ports
+            ports
                 .iter()
                 .map(|p| MatchItem::Number(u32::from(*p)))
                 .collect(),
         ));
         writeln!(
             chain,
-            "iifname {} udp dport {ports} fib daddr type local return comment \"blocklist:exempt-vpn\"",
+            "iifname {} {family}udp dport {ports} fib daddr type local return comment \"blocklist:exempt-vpn\"",
             ifset(&wan)
         )
         .unwrap();
