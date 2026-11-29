@@ -103,6 +103,12 @@ struct Shared {
     removed: bool,
 }
 
+/// Whether `value` reads as an API token's shared record: the secret API
+/// won't store one, so a token is only ever made by `token create`.
+pub fn is_token_record(value: &[u8]) -> bool {
+    serde_json::from_slice::<Shared>(value).is_ok()
+}
+
 impl Shared {
     fn of(t: &TokenInfo) -> Shared {
         Shared {
@@ -164,15 +170,23 @@ impl<S: System> Coordinator<S> {
         ttl_days: Option<u32>,
     ) -> Result<(String, TokenInfo), Error> {
         // The name must fit its shared record's secret name too.
-        if !crate::secrets::name_ok(&format!("{TOKEN_PREFIX}{name}"))
+        if !crate::secrets::name_ok(name)
+            || !crate::secrets::name_ok(&format!("{TOKEN_PREFIX}{name}"))
             || name.starts_with(SESSION_PREFIX)
         {
             return Err(Error::invalid(format!("invalid token name {name:?}")));
         }
         let mut all = self.tokens()?;
-        if all.iter().any(|t| t.name == name) {
+        if all.iter().any(|t| t.name == name)
+            || self.shared_token(name)?.is_some_and(|r| !r.removed)
+        {
             return Err(Error::invalid(format!(
                 "a token named {name:?} exists; revoke it first"
+            )));
+        }
+        if self.token_secret_taken(name)? {
+            return Err(Error::invalid(format!(
+                "the secret {TOKEN_PREFIX}{name} holds something else: choose another token name"
             )));
         }
         let token = random_token()?;
@@ -282,13 +296,59 @@ impl<S: System> Coordinator<S> {
         Ok(())
     }
 
+    /// The shared record behind `name`, if its secret holds one. A secret
+    /// by that name made before tokens were shared, an ordinary one a
+    /// configuration may use, isn't one: see [`Self::token_secret_taken`].
     fn shared_token(&mut self, name: &str) -> Result<Option<Shared>, Error> {
         let Some(v) = self.secret_get(&format!("{TOKEN_PREFIX}{name}"))? else {
             return Ok(None);
         };
-        serde_json::from_slice(&v)
-            .map(Some)
-            .map_err(|e| Error::Internal(format!("token {name}: {e}")))
+        Ok(serde_json::from_slice(&v).ok())
+    }
+
+    /// Whether the secret `token.<name>` exists and isn't a token's
+    /// record: an ordinary secret, which is left alone.
+    fn token_secret_taken(&mut self, name: &str) -> Result<bool, Error> {
+        Ok(self
+            .secret_info(&format!("{TOKEN_PREFIX}{name}"))?
+            .is_some()
+            && self.shared_token(name)?.is_none())
+    }
+
+    /// Whether the secret `secret` is an API token's shared record, which
+    /// only `token create` and `token revoke` change.
+    pub fn secret_is_token(&mut self, secret: &str) -> Result<bool, Error> {
+        Ok(match secret.strip_prefix(TOKEN_PREFIX) {
+            Some(name) => self.shared_token(name)?.is_some(),
+            None => false,
+        })
+    }
+
+    /// A name for this node's token `base` that neither its other tokens
+    /// nor the pair use, and that fits a secret name: `<base>-<node>`,
+    /// then `-2`, `-3`…, cutting `base` short if need be.
+    fn free_token_name(&mut self, base: &str, taken: &[String]) -> Result<String, Error> {
+        let node = self.node().to_string();
+        for i in 1u32.. {
+            let suffix = if i == 1 {
+                format!("-{node}")
+            } else {
+                format!("-{node}-{i}")
+            };
+            let room = 64usize.saturating_sub(TOKEN_PREFIX.len() + suffix.len());
+            let cut: String = base.chars().take(room).collect();
+            let name = format!("{}{suffix}", cut.trim_end_matches(['-', '_', '.']));
+            if crate::secrets::name_ok(&name)
+                && crate::secrets::name_ok(&format!("{TOKEN_PREFIX}{name}"))
+                && !taken.contains(&name)
+                && self
+                    .secret_info(&format!("{TOKEN_PREFIX}{name}"))?
+                    .is_none()
+            {
+                return Ok(name);
+            }
+        }
+        unreachable!("an unbounded search")
     }
 
     /// Store a tombstone for `name`'s shared record; returns whether
@@ -327,29 +387,31 @@ impl<S: System> Coordinator<S> {
         let mut all = self.tokens()?;
         let before = all.clone();
         let mut renamed = Vec::new();
-        // An unshared token by a name the pair uses for another: moved
-        // aside before the shared one takes the name.
+        // An unshared token by a name the pair uses for another token, or
+        // an ordinary secret takes: moved aside to a free name first.
         if changed.is_none() {
-            let node = self.node().to_string();
-            for t in all.iter_mut().filter(|t| t.user.is_none() && !t.shared) {
-                let clash = self
-                    .shared_token(&t.name)?
-                    .is_some_and(|r| !r.removed && r.hash != t.hash);
-                if clash {
-                    let mut name = format!("{}-{node}", t.name);
-                    let mut i = 2;
-                    while self.shared_token(&name)?.is_some() {
-                        name = format!("{}-{node}-{i}", t.name);
-                        i += 1;
-                    }
-                    tracing::warn!(
-                        token = t.name,
-                        renamed = name,
-                        "the pair has another API token by this name: this node's is renamed"
-                    );
-                    t.name = name.clone();
-                    renamed.push(name);
+            for i in 0..all.len() {
+                let t = &all[i];
+                if t.user.is_some() || t.shared {
+                    continue;
                 }
+                let (name, hash) = (t.name.clone(), t.hash.clone());
+                let clash = self
+                    .shared_token(&name)?
+                    .is_some_and(|r| !r.removed && r.hash != hash)
+                    || self.token_secret_taken(&name)?;
+                if !clash {
+                    continue;
+                }
+                let taken: Vec<String> = all.iter().map(|t| t.name.clone()).collect();
+                let new = self.free_token_name(&name, &taken)?;
+                tracing::warn!(
+                    token = name,
+                    renamed = new,
+                    "the pair has another API token, or a secret, by this name: this node's is renamed"
+                );
+                all[i].name = new.clone();
+                renamed.push(new);
             }
         }
         for name in &names {

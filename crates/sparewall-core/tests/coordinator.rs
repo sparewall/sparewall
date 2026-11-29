@@ -4116,3 +4116,89 @@ fn unshared_tokens_are_published_at_start() {
         );
     }
 }
+
+/// #398, review: an ordinary secret named like a token's record (made
+/// before tokens were shared) is left alone, and its name can't be taken
+/// by a token; names are checked as before.
+#[test]
+fn ordinary_token_secrets_are_left_alone() {
+    use sparewall_core::secrets::SecretClass;
+    use sparewall_core::tokens::Role;
+    let mut t = setup();
+    t.c.secret_set("token.api", b"not json", SecretClass::Cluster)
+        .unwrap();
+    // Start: no error, the secret untouched.
+    assert!(t.c.tokens_from_secrets(None).unwrap().is_empty());
+    assert_eq!(t.c.secret_get("token.api").unwrap().unwrap(), b"not json");
+    assert!(!t.c.secret_is_token("token.api").unwrap());
+    let e = t.c.token_create("api", Role::Viewer, None).unwrap_err();
+    assert!(e.to_string().contains("holds something else"), "{e}");
+    assert_eq!(t.c.secret_get("token.api").unwrap().unwrap(), b"not json");
+    // Revoking by that name doesn't touch it either.
+    assert!(!t.c.token_revoke("api").unwrap());
+    assert_eq!(t.c.secret_get("token.api").unwrap().unwrap(), b"not json");
+    for bad in ["", "-x", ".x", "session-x"] {
+        assert!(
+            t.c.token_create(bad, Role::Viewer, None).is_err(),
+            "{bad:?}"
+        );
+    }
+    let (_, info) = t.c.token_create("ok", Role::Viewer, None).unwrap();
+    assert!(t.c.secret_is_token("token.ok").unwrap());
+    assert!(sparewall_core::tokens::is_token_record(
+        &t.c.secret_get("token.ok").unwrap().unwrap()
+    ));
+    assert!(info.shared);
+}
+
+/// #398, review: a legacy token renamed on a clash gets a name no other
+/// token here, nor the pair, nor an ordinary secret uses, and one that
+/// fits a secret name.
+#[test]
+fn legacy_tokens_are_renamed_to_free_names() {
+    use sparewall_core::secrets::SecretClass;
+    use sparewall_core::tokens::Role;
+    let mut a = setup();
+    let mut b = setup();
+    let long = "l".repeat(58);
+    let (pa, _) = a.c.token_create("foo", Role::Viewer, None).unwrap();
+    a.c.token_create(&long, Role::Viewer, None).unwrap();
+    let (fb, _) = b.c.token_create("foo", Role::Viewer, None).unwrap();
+    let (fb1, _) = b.c.token_create("foo-fw1", Role::Viewer, None).unwrap();
+    let (lb, _) = b.c.token_create(&long, Role::Viewer, None).unwrap();
+    let (sb, _) = b.c.token_create("api", Role::Viewer, None).unwrap();
+    // As 0.9.0 left b's, and with an ordinary secret by one of the names.
+    for n in ["foo", "foo-fw1", long.as_str(), "api"] {
+        b.c.secret_delete(&format!("token.{n}")).unwrap();
+    }
+    b.c.secret_set("token.api", b"plain", SecretClass::Cluster)
+        .unwrap();
+    let path = b.c.store().root().join("tokens.json");
+    let raw = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"shared\": true", "\"shared\": false");
+    std::fs::write(&path, raw).unwrap();
+    b.c.receive_secrets(a.c.cluster_secrets().unwrap()).unwrap();
+    let mut renamed = b.c.tokens_from_secrets(None).unwrap();
+    renamed.sort();
+    let names: Vec<String> = b.c.tokens().unwrap().into_iter().map(|t| t.name).collect();
+    let mut unique = names.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "duplicate names: {names:?}");
+    assert!(renamed.contains(&"foo-fw1-2".to_string()), "{renamed:?}");
+    assert!(renamed.contains(&"api-fw1".to_string()), "{renamed:?}");
+    for n in &renamed {
+        assert!(
+            sparewall_core::secrets::name_ok(&format!("token.{n}")),
+            "{n}"
+        );
+    }
+    for tok in [&pa, &fb, &fb1, &lb, &sb] {
+        assert!(
+            b.c.token_check(tok).unwrap().is_some(),
+            "every token works on b"
+        );
+    }
+    assert_eq!(b.c.secret_get("token.api").unwrap().unwrap(), b"plain");
+}

@@ -924,7 +924,15 @@ where
                 message: "users are set with sparewall user".into(),
             });
         }
-        if name.starts_with(TOKEN_PREFIX) {
+        // An ordinary secret may have a name like a token's record (one
+        // made before tokens were shared): only a record is refused, or a
+        // value that would read as one.
+        if name.starts_with(TOKEN_PREFIX)
+            && (sparewall_core::tokens::is_token_record(value.as_bytes()) || {
+                let n = name.clone();
+                with_core(&fw.core, &fw.events, move |c| c.secret_is_token(&n)).await?
+            })
+        {
             return Err(FirewallError::NotSupported {
                 message: "API tokens are made with sparewall token".into(),
             });
@@ -1005,7 +1013,10 @@ where
                 message: "users are removed with sparewall user remove".into(),
             });
         }
-        if name.starts_with(TOKEN_PREFIX) {
+        if name.starts_with(TOKEN_PREFIX) && {
+            let n = name.clone();
+            with_core(&fw.core, &fw.events, move |c| c.secret_is_token(&n)).await?
+        } {
             return Err(FirewallError::NotSupported {
                 message: "API tokens are revoked with sparewall token revoke".into(),
             });
