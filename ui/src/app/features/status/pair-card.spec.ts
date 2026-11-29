@@ -89,6 +89,15 @@ describe('PairCard (#313)', () => {
     return { el, calls, button, click, asked: () => asked };
   }
 
+  it('says where each node is, in one sentence (#401)', async () => {
+    const text = async (y: SyncState) =>
+      (await render(y)).el.querySelector('mat-card-content p')?.textContent?.trim();
+    expect(await text(sync())).toBe('In sync, at generation 7.');
+    expect(await text(sync({ state: 'behind', peer_active: 8 }))).toBe(
+      'Sync: behind, at generation 7 here and 8 on fw2.',
+    );
+  });
+
   it('shows nothing on a standalone node', async () => {
     const { el } = await render(sync({ peer: null }));
     expect(el.querySelector('[data-testid=pair]')).toBeNull();

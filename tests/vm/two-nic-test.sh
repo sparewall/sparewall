@@ -560,7 +560,7 @@ wait_for 60 "the dns-listen health check on all 3 addresses" listen_ok
 jq -n '{networks: {lab: null}, zones: {lab: null}, dns: {networks: null}}' | at fw1 'cat > /tmp/lab.json'
 at fw1 'sudo sparewall merge -f /tmp/lab.json --confirm 0' >/dev/null
 
-log "IP blocklists: outbound to a listed address, inbound from one, who started it, the kept copy (#379, #392)"
+log "IP blocklists: outbound to a listed address, inbound from one, who started it, the VPN's port, the kept copy (#379, #392, #393)"
 # The ISP serves the list from its outside address. fw1 fetches it from
 # there, as its own traffic doesn't pass prerouting, while the LAN client
 # can no longer reach 198.18.0.1; pings from a listed ISP address are
@@ -594,6 +594,21 @@ ns tisp ping -c 3 -W 1 -I 203.0.113.3 203.0.113.2 >/dev/null 2>&1 || true
 in1=$(bl_count inbound)
 ns tisp ping -c 3 -W 1 -I 203.0.113.6 203.0.113.2 >/dev/null 2>&1 || true
 [ "$(bl_count inbound)" = "$in1" ] || fail "pings from the gateway, which is exempt, were dropped by the blocklist"
+# A roaming VPN peer on a listed network still reaches the VPN's port
+# (#393), while its datagrams to another port are dropped.
+udp_from_listed() { # port: three datagrams from the listed 203.0.113.3 to fw1
+    ns tisp python3 -c 'import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("203.0.113.3", 0))
+for _ in range(3):
+    s.sendto(b"x" * 32, ("203.0.113.2", int(sys.argv[1])))' "$1"
+    sleep 1
+}
+in1=$(bl_count inbound)
+udp_from_listed 51821
+[ "$(bl_count inbound)" = "$in1" ] || fail "datagrams from the listed 203.0.113.3 to the VPN's port 51821 were dropped by the blocklist"
+udp_from_listed 51999
+[ "$(bl_count inbound)" -gt "$in1" ] || fail "datagrams from the listed 203.0.113.3 to port 51999 weren't dropped by the blocklist"
 jq -e '.health.checks[] | select(.name == "blocklists") | .level == "ok" and (.message | contains("test: 4 entries"))' \
     <<<"$(status fw1)" >/dev/null || fail "the blocklists check: $(status fw1 | jq -c '.health.checks[] | select(.name == "blocklists")')"
 # Each direction is about who starts a connection (#392). With inbound

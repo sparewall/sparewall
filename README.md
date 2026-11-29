@@ -22,6 +22,9 @@ nftables and a small Rust coordinator.
   conntrackd, WireGuard, Podman. The only new code is the coordinator
   (`sparewalld`), its CLI (`sparewall`), and the web UI with its HTTP
   API gateway (`sparewall-httpd`).
+- **Published IP blocklists,** such as CrowdSec's or Spamhaus DROP,
+  dropped ahead of every policy and port forward
+  ([IP blocklists](docs/operations.md#ip-blocklists)).
 - **A web UI and an HTTP API, off until you turn them on.** Status and
   health, the configuration as a form with a dry-run review, a zone
   policy matrix, history and rollback, and users and API tokens. Every

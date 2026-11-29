@@ -624,6 +624,27 @@ pub trait PeerSecretsProxy {
     ) -> zlink::Result<Result<PutSecretsReply, PeerError>>;
 }
 
+/// A blocklist's kept copy, from the node that fetched it (#410).
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct BlocklistCopyReply {
+    /// When the callee fetched it (Unix time); none: it has no copy.
+    pub fetched: Option<i64>,
+    /// The kept copy, one entry per line: only when newer than the
+    /// caller's (`have`).
+    pub entries: Option<String>,
+}
+
+#[zlink::proxy("org.sparewall.Peer")]
+pub trait PeerBlocklistProxy {
+    /// The callee's kept copy of the blocklist at `url`, if it is newer
+    /// than `have` (Unix time), so a pair fetches each list once (#410).
+    async fn blocklist(
+        &mut self,
+        url: &str,
+        have: Option<i64>,
+    ) -> zlink::Result<Result<BlocklistCopyReply, PeerError>>;
+}
+
 // ---------------------------------------------------------------------------
 // Users, tokens and roles.
 

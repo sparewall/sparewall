@@ -3166,6 +3166,19 @@ impl Validator<'_> {
     }
 }
 
+/// The forward that takes UDP `port` from a zone with a WAN network, if
+/// any.
+pub fn wan_udp_forward(doc: &Document, port: u16) -> Option<&str> {
+    doc.forwards
+        .iter()
+        .find(|(_, f)| {
+            f.proto == "udp"
+                && wan_zone(doc, f.from.as_deref().unwrap_or("wan"))
+                && match_has_port(doc, &f.dport, port)
+        })
+        .map(|(n, _)| n.as_str())
+}
+
 /// Whether a zone holds a WAN network.
 fn wan_zone(doc: &Document, zone: &str) -> bool {
     doc.networks_with_role(NetworkRole::Wan)
@@ -3179,13 +3192,8 @@ fn wan_udp_user(doc: &Document, port: u16) -> Option<String> {
         .networks_with_role(NetworkRole::Wan)
         .map(|(n, _)| n)
         .collect();
-    for (name, f) in &doc.forwards {
-        if f.proto == "udp"
-            && wan_zone(doc, f.from.as_deref().unwrap_or("wan"))
-            && match_has_port(doc, &f.dport, port)
-        {
-            return Some(format!("forwards.{}", seg(name)));
-        }
+    if let Some(name) = wan_udp_forward(doc, port) {
+        return Some(format!("forwards.{}", seg(name)));
     }
     if port == 53
         && let Some(d) = &doc.dns

@@ -272,6 +272,21 @@ See [the web UI and HTTP API](operations.md#the-web-ui-and-http-api) in
 operations.md for the pages, users and roles, and for calling the API
 with a token.
 
+## Where next
+
+[operations.md](operations.md) covers what a site usually adds once the
+node runs, among them:
+
+- **[IP blocklists](operations.md#ip-blocklists):** drop the addresses on
+  a published list, such as CrowdSec's or Spamhaus DROP, before any
+  policy.
+- **[DNS filters](operations.md#dns-filters)** for a network, and
+  **[forwarding over TLS](operations.md#forwarding-over-tls).**
+- **[Backups](operations.md#backup-and-restore)** of the configuration and the
+  node's state.
+
+To add a second node, see [pairing.md](pairing.md).
+
 ## Advanced: a VLAN trunk
 
 With a VLAN-aware switch, one port can carry every network as a tagged

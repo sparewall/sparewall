@@ -647,7 +647,8 @@ blocklists:
     url: https://www.spamhaus.org/drop/drop.txt
 ```
 
-- **Lists:** one IPv4 or IPv6 address or prefix per line. The first word of a line counts, so Spamhaus' `prefix ; SBL...` lines read, and `#` and `;` comments are skipped. Each node fetches its lists every `refresh` (default `24h`, at least `15m`), and keeps the last good copy under `/var/lib/sparewall`. A failed fetch keeps that copy and tries again 15 minutes later, and a reboot loads the kept copy at once. Applying a change never waits for a list.
+- **Lists:** one IPv4 or IPv6 address or prefix per line. The first word of a line counts, so Spamhaus' `prefix ; SBL...` lines read, and `#` and `;` comments are skipped. A node fetches its lists every `refresh` (default `24h`, at least `15m`), and keeps the last good copy under `/var/lib/sparewall`. A failed fetch keeps that copy and tries again 15 minutes later, and a reboot loads the kept copy at once. Applying a change never waits for a list.
+- **In a pair,** each list is fetched once: by the master. The backup takes the master's copy over the sync link, within a minute of each fetch, and its `blocklists` check says so ("fetched 3 min ago by fw1"). A publisher that limits requests per integration, as CrowdSec does, sees one client, and a failover finds the new master's sets already current. A node fetches for itself when it is the master, while it can't reach its peer, or while its peer runs a release that can't hand a copy over (before 0.9.1).
 - **Direction:** each direction is about who starts a connection.
   - `inbound` (the default) drops connections a listed address starts from the WAN, whether to the firewall or through a port forward.
   - `outbound` drops connections that inside networks start to a listed address, and counts them, which shows a host calling out to one.
@@ -659,9 +660,8 @@ blocklists:
   - the WAN's static gateways, every node's WAN addresses, and the gateway addresses;
   - what a WAN learns its addresses and routes with, whoever sends it: DHCP and DHCPv6 replies, VRRP, and link-local IPv6 (router advertisements, neighbour discovery), so a list can't take a DHCP-learned gateway away;
   - the endpoints of VPN peers and VPN providers given as addresses;
+  - each remote-access VPN's own ports on the firewall (`listen_port`, and over IPv4 `extra_ports`), from anywhere, so a laptop or phone on a listed network, such as a hotel's or a shared mobile address, still brings its tunnel up. WireGuard answers only its peers' keys, so a listed address gains nothing there. A UDP port forward from the WAN on the same port keeps the port under the lists;
   - each list's own `allow` entries.
-
-  A remote-access VPN client that roams (a laptop or phone, with no fixed `endpoint`) isn't exempt. On a listed network, such as a hotel's or a shared mobile address, its tunnel won't come up with an `inbound` list (#393). Until that's fixed, if you rely on the VPN while travelling, either use `direction: [outbound]` only, or add the network's address to the list's `allow` once you know it.
 
   `outbound` applies to traffic from the inside networks only: not to the node's own, or a pair's sync link.
 
@@ -688,6 +688,8 @@ CrowdSec publishes its blocklists for firewalls as a "Raw IP List" integration, 
 In the web UI, step 3 is the Secrets page: add `crowdsec-blocklist` with **Multi-line** on, as `USERNAME=…` and `PASSWORD=…`. Then add the list under Configuration, Firewall, with the secret as its credentials.
 
 The credentials are sent only over HTTPS, and only to the list's own host: a redirect elsewhere goes without them.
+
+The integration's request limit applies to the whole site. A pair fetches the list once, from the master, so it counts as one client. Two standalone firewalls using the same integration would each fetch it: give each its own integration.
 
 ## Remote-access VPN
 
