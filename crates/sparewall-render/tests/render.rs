@@ -2742,6 +2742,8 @@ fn blocklists() {
         lines[2]
     );
     assert!(!lines[2].contains("198.51.100.7"), "{}", lines[2]);
+    // No VPN, no VPN exemption.
+    assert!(!chain.contains("exempt-vpn"), "{chain}");
     assert_nft_ok(&r);
     // None without blocklists.
     let r = render(&example("standalone.yaml"), "fw1").unwrap();
@@ -2804,5 +2806,45 @@ fn blocklists_in_a_pair() {
         out.contains("\"swsync\"") && out.contains("\"lo\""),
         "{out}"
     );
+    // A roaming peer, from wherever, reaches the VPN's ports on the
+    // firewall: the listen port, and over IPv4 the extra ones (#393).
+    // Before every list's drops.
+    let lines: Vec<&str> = chain.lines().map(str::trim).collect();
+    let exempt: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].contains("blocklist:exempt-vpn"))
+        .collect();
+    assert_eq!(exempt.len(), 2, "{chain}");
+    assert!(
+        lines[exempt[0]].contains(" udp dport 51820 fib daddr type local return"),
+        "{}",
+        lines[exempt[0]]
+    );
+    assert!(
+        lines[exempt[1]]
+            .contains(" meta nfproto ipv4 udp dport { 53, 443 } fib daddr type local return"),
+        "{}",
+        lines[exempt[1]]
+    );
+    let first_drop = lines
+        .iter()
+        .position(|l| l.contains("drop comment"))
+        .unwrap();
+    assert!(exempt[1] < first_drop, "{chain}");
+    // A UDP forward from the WAN on the listen port (to another address,
+    // say): that port isn't exempt, so the forward stays under the lists.
+    let mut v = sparewall_config::to_value(&doc);
+    sparewall_config::merge_patch(
+        &mut v,
+        &serde_json::json!({"forwards": {"game": {"proto": "udp", "dport": 51820, "to": "192.0.2.80"}}}),
+    );
+    let doc = sparewall_config::from_value(v).unwrap();
+    let r = render(&doc, "fw1").unwrap();
+    let script = &r.files[&format!("nftables/{}", nft::SCRIPT)];
+    let exempt: Vec<&str> = script
+        .lines()
+        .filter(|l| l.contains("blocklist:exempt-vpn"))
+        .collect();
+    assert_eq!(exempt.len(), 1, "{exempt:?}");
+    assert!(!exempt[0].contains("51820"), "{}", exempt[0]);
     assert_nft_ok(&r);
 }
