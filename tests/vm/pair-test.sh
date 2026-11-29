@@ -45,6 +45,7 @@ cleanup() {
     selinux_reports
     sudo pkill -f "$HERE/echo.py" 2>/dev/null || true
     pkill -f "$HERE/ddns-stub.py" 2>/dev/null || true
+    [ -n "${BL_PID:-}" ] && kill "$BL_PID" 2>/dev/null || true
     sudo pkill -f "ping -D -i 0.2" 2>/dev/null || true
     [ -n "${REGISTRY:-}" ] && sudo podman rm -f "$REGISTRY" >/dev/null 2>&1 || true
     stop_pair
@@ -518,6 +519,54 @@ status fw1 | jq -e '.dynamic_dns.test.updated > 0 and .dynamic_dns.test.active' 
 status fw2 | jq -e '.dynamic_dns.test.active == false' >/dev/null \
     || fail "fw2 (backup) says it updates dynamic DNS: $(status fw2 | jq -c .dynamic_dns)"
 
+log "a blocklist is fetched once for the pair, and the backup takes the master's copy (#410)"
+# A publisher may refuse a second fetch of the same list (CrowdSec's
+# answers 429): only the master fetches. The list is served from the
+# host, which QEMU's user network shows the nodes at 10.0.2.2.
+BL=$WORK/bl
+mkdir -p "$BL"
+printf '198.18.0.77\n2001:db8:dead::/48\n' > "$BL/list.txt"
+python3 -m http.server 8099 --bind 127.0.0.1 --directory "$BL" 2> "$BL/http.log" &
+BL_PID=$!
+echo '{"blocklists": {"test": {"url": "http://10.0.2.2:8099/list.txt", "refresh": "15m"}}}' \
+    | at fw1 'cat > /tmp/bl.json'
+at fw1 'sudo sparewall merge -f /tmp/bl.json --confirm 0' >/dev/null
+bl_holds() { at "$1" 'sudo nft list set inet sparewall bl_test_4' | grep -q '198\.18\.0\.77'; }
+wait_for 120 "fw1 (master) to load the blocklist" bl_holds fw1
+wait_for 120 "fw2 (backup) to load the master's copy" bl_holds fw2
+bl_from_master() {
+    status fw2 | jq -e '.health.checks[] | select(.name == "blocklists")
+        | .level == "ok" and (.message | contains("by fw1"))' >/dev/null
+}
+wait_for 60 "fw2's blocklists check to say it has fw1's copy" bl_from_master
+# More than a round of each node's loop: still one fetch.
+sleep 75
+fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
+[ "$fetches" = 1 ] || fail "the list was fetched $fetches times, not once: $(cat "$BL/http.log")"
+# A cold start of both coordinators at once, with nothing kept: still one
+# fetch, as neither knows its role at first (#410).
+# (Each wait names its jobs: the list server and the dynamic DNS stub
+# run in the background too.)
+pids=()
+for n in fw1 fw2; do
+    at "$n" 'sudo rm -f /var/lib/sparewall/blocklists/*.list && sudo nft flush set inet sparewall bl_test_4' &
+    pids+=($!)
+done
+wait "${pids[@]}"
+pids=()
+for n in fw1 fw2; do
+    at "$n" 'sudo systemctl restart sparewalld' &
+    pids+=($!)
+done
+wait "${pids[@]}"
+wait_for 300 "fw1 to load the blocklist again" bl_holds fw1
+wait_for 300 "fw2 to load it again" bl_holds fw2
+wait_for 120 "fw1 in sync after the restart" in_sync fw1
+wait_for 120 "fw2 in sync after the restart" in_sync fw2
+sleep 75
+fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
+[ "$fetches" = 2 ] || fail "after a cold start the list was fetched $((fetches - 1)) times, not once: $(cat "$BL/http.log")"
+
 vpn_before_loss
 log "failover"
 sudo kill "$(sudo cat fw1.pid)"; rm -f fw1.pid
@@ -548,6 +597,8 @@ vip6 fw2 || fail "fw2 does not hold 2001:db8:10::1 after the failover"
 ns users ping -6 -c 2 -W 2 2001:db8:10::fffe >/dev/null || fail "the client cannot reach the ISP over IPv6 after the failover"
 [ "$(isp_mac6)" = "$VMAC" ] || fail "after the failover the ISP has 2001:db8:10::1 at $(isp_mac6), not $VMAC"
 wait_for 60 "fw2 reports the peer down" unreachable fw2
+# The new master kept the copy it took from fw1 (#410).
+bl_holds fw2 || fail "fw2 lost the blocklist in the failover"
 # The client keeps its address, now from fw2. (Without flushing it first:
 # the connection above runs from it.)
 wait_for 120 "a DHCP lease from fw2" got_lease
