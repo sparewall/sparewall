@@ -493,7 +493,7 @@ pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// but not a peer whose daemon is alive and stuck, and a call waiting on
 /// it forever would hold up the sync loop or `sparewall sync`, with its
 /// change lock. "timed out" reads as the peer being unreachable.
-async fn bounded<T>(
+pub(crate) async fn bounded<T>(
     what: &str,
     limit: Duration,
     call: impl std::future::Future<Output = zlink::Result<Result<T, PeerError>>>,

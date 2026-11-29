@@ -329,6 +329,9 @@ pub trait UpgradePeer {
     async fn upgrade(&self, image: &str) -> Result<(), String>;
 }
 
+/// How long a hello may take.
+const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The peer over the sync tunnel.
 pub struct LinkPeer {
     pub link: Link,
@@ -338,12 +341,16 @@ pub struct LinkPeer {
 
 impl UpgradePeer for LinkPeer {
     async fn hello(&self) -> Result<HelloReply, String> {
-        connect(self.link)
-            .await?
-            .hello(&self.node, PEER_PROTOCOL)
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
+        let mut conn = connect(self.link).await?;
+        // Bounded (#419), as the sync loop's hello is: the failover gate
+        // and its role poll call this, and their own deadlines are only
+        // checked between calls.
+        crate::peer::bounded(
+            "hello",
+            HELLO_TIMEOUT,
+            conn.hello(&self.node, PEER_PROTOCOL),
+        )
+        .await
     }
 
     async fn upgrade(&self, image: &str) -> Result<(), String> {
