@@ -121,8 +121,26 @@
       </mat-card>
     }
 
+    @if (conntrack(); as ct) {
+      @if (ct.count !== null && ct.max) {
+        <mat-card appearance="outlined">
+          <mat-card-header>
+            <mat-icon matCardAvatar>swap_horiz</mat-icon>
+            <mat-card-title>Connections</mat-card-title>
+            <mat-card-subtitle>
+              {{ ct.count | number }} of {{ ct.max | number }} ({{ ct.count / ct.max | percent }})
+            </mat-card-subtitle>
+          </mat-card-header>
+          <mat-card-content>
+            <mat-progress-bar mode="determinate" [value]="(100 * ct.count) / ct.max" />
+          </mat-card-content>
+        </mat-card>
+      }
+    }
+
     @if (links().length) {
-      <mat-card appearance="outlined">
+      <!-- A pair's many links get two columns, so short cards share a row. -->
+      <mat-card appearance="outlined" [class.wide]="links().length > 6" data-testid="links">
         <mat-card-header>
           <mat-icon matCardAvatar>lan</mat-icon>
           <mat-card-title>Links</mat-card-title>
@@ -179,23 +197,6 @@
           </dl>
         </mat-card-content>
       </mat-card>
-    }
-
-    @if (conntrack(); as ct) {
-      @if (ct.count !== null && ct.max) {
-        <mat-card appearance="outlined">
-          <mat-card-header>
-            <mat-icon matCardAvatar>swap_horiz</mat-icon>
-            <mat-card-title>Connections</mat-card-title>
-            <mat-card-subtitle>
-              {{ ct.count | number }} of {{ ct.max | number }} ({{ ct.count / ct.max | percent }})
-            </mat-card-subtitle>
-          </mat-card-header>
-          <mat-card-content>
-            <mat-progress-bar mode="determinate" [value]="(100 * ct.count) / ct.max" />
-          </mat-card-content>
-        </mat-card>
-      }
     }
   </div>
   <app-metrics-history />
