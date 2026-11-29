@@ -218,7 +218,8 @@ If a step fails, the coordinator **compensates**: it activates the previous gene
 What happens next depends on what failed:
 
 - **A failed new change** is not retried. The admin applies a fix or rolls back.
-- **A failed revert** of an expired pending change is retried every second until it succeeds. The pending change stays recorded, and health stays *failed*, until it does.
+- **A failed revert** of an expired pending change is retried every second until it succeeds. The pending change stays recorded, and health stays *failed*, until it does. It can't be confirmed any more once its window has closed (#417): a confirm would stop the retries with the mixture running.
+- **The next activation after a failure** applies every layer, as at boot, not only what differs from the recorded generation (#416). The recorded generation doesn't describe a mixture, and a diff against it would leave whatever the failure left in place. Once an activation succeeds, they are incremental again.
 
 Recording the change (step 5) can fail too, after activation succeeded, if `state.json` cannot be written. The node must then run whatever the readable record names:
 

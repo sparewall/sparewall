@@ -247,6 +247,15 @@ fn link_change(old: &Value, new: &Value) -> bool {
     paired(old) && sync_link(old) != sync_link(new)
 }
 
+/// Whether a pending change's window has closed (#417): its revert
+/// started, or its deadline passed. No confirmation, the admin's or the
+/// peer's, takes it then: one would stop the retries of a failed revert
+/// with a mixture running. A prepared sync-link change has no deadline
+/// of its own.
+fn window_closed(p: &Pending) -> bool {
+    !p.prepared && (p.reverting || now_unix() >= p.deadline)
+}
+
 fn now_unix() -> i64 {
     jiff::Timestamp::now().as_second()
 }
@@ -1007,6 +1016,13 @@ impl<S: System> Coordinator<S> {
         else {
             return Ok(());
         };
+        if window_closed(p) {
+            tracing::warn!(
+                id,
+                "ignored the peer's confirmation after the window closed"
+            );
+            return Ok(());
+        }
         if !p.peer_gate && p.needs_admin {
             return Ok(());
         }
@@ -1212,6 +1228,18 @@ impl<S: System> Coordinator<S> {
         if state.pending.as_ref().is_some_and(|p| p.link_change) {
             self.link_change_in_progress(&state)?;
         }
+        if let Some(p) = state
+            .pending
+            .as_ref()
+            .filter(|p| p.id == id && window_closed(p))
+        {
+            tracing::warn!(
+                id,
+                revert_to = p.revert_to,
+                "refused a confirm after the window closed"
+            );
+            return Err(Error::NotPending(id));
+        }
         if let Some(p) = state.pending.as_mut().filter(|p| p.id == id && p.peer_gate) {
             p.needs_admin = false;
             self.store.set_state(&state)?;
@@ -1251,6 +1279,15 @@ impl<S: System> Coordinator<S> {
             revert_to = p.revert_to,
             "confirm window expired; reverting"
         );
+        // Recorded before the revert, so that while a failed one is
+        // retried the change can't be confirmed (#417).
+        if !p.reverting {
+            let mut st = state.clone();
+            if let Some(q) = st.pending.as_mut() {
+                q.reverting = true;
+            }
+            self.store.set_state(&st)?;
+        }
         let from = state.active;
         let reason = if p.from_peer || p.peer_gate {
             "the peer did not confirm it in time"
@@ -1831,6 +1868,13 @@ impl<S: System> Coordinator<S> {
             }
             return Err(Error::NotPending(id));
         };
+        if window_closed(&p) {
+            tracing::warn!(
+                id,
+                "refused the peer's confirmation after the window closed"
+            );
+            return Err(Error::NotPending(id));
+        }
         let newly: Vec<String> = self
             .failures()?
             .into_iter()
@@ -1875,6 +1919,11 @@ impl<S: System> Coordinator<S> {
     /// Install a generation's rendered files and reload what changed.
     fn activate(&mut self, id: u64, old: Option<&Rendered>, early: bool) -> Result<(), Error> {
         let t0 = Instant::now();
+        // After an activation failed (#416), what runs is a mixture the
+        // recorded generation doesn't describe: diffing against it would
+        // leave whatever the failure left. So every layer is applied, as
+        // at boot, until one succeeds.
+        let old = old.filter(|_| self.applied_hash.is_some());
         let r = self.rendered_for(id)?;
         let files = subsystem_files;
         let changed = |s: Subsystem| old.is_none_or(|o| o.subsystem(s) != r.subsystem(s));
