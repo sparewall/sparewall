@@ -2334,19 +2334,16 @@ fn dns_tls_forwarders() {
     );
     assert_eq!(r.files["dns/tls-ca.pem"], ca);
     // Unbound sets up its outgoing TLS only when it starts: what it
-    // trusts is a restart key, so a change to it restarts Unbound.
+    // trusts is in the restart key, so a change to it restarts Unbound.
     let key = r.meta.services["dns"].restart_key.clone();
-    assert!(
-        key.as_deref().is_some_and(|k| k.starts_with("tls:")),
-        "{key:?}"
-    );
-    assert!(
+    assert!(key.is_some());
+    assert_ne!(
         render(&example("standalone.yaml"), "fw1")
             .unwrap()
             .meta
             .services["dns"]
-            .restart_key
-            .is_none()
+            .restart_key,
+        key
     );
     // Without a CA: the system trust store alone, and no file.
     let mut v = sparewall_config::to_value(&doc);
@@ -2359,6 +2356,42 @@ fn dns_tls_forwarders() {
         r.meta.services["dns"].restart_key, key,
         "another CA, another key"
     );
+}
+
+/// #399: Unbound opens its listening sockets only when it starts, so a
+/// change to what it listens on restarts it rather than reloading it,
+/// and a change it picks up on a reload doesn't.
+#[test]
+fn a_change_of_listeners_restarts_the_resolver() {
+    let with = |patch: serde_json::Value| {
+        let mut v = sparewall_config::to_value(&example("standalone.yaml"));
+        sparewall_config::merge_patch(&mut v, &patch);
+        let doc = sparewall_config::from_value(v).unwrap();
+        let errs = validate::errors(&validate(&doc));
+        assert!(errs.is_empty(), "{errs:#?}");
+        let r = render(&doc, "fw1").unwrap();
+        (
+            r.files["dns/unbound.conf"].clone(),
+            r.meta.services["dns"].restart_key.clone().unwrap(),
+        )
+    };
+    let (one, key) = with(serde_json::json!({"dns": {"networks": ["users"]}}));
+    assert!(one.contains("interface: 192.0.2.1\n"), "{one}");
+    assert!(!one.contains("interface: 198.51.100.1\n"), "{one}");
+    let (two, more) = with(serde_json::json!({"dns": {"networks": ["users", "guests"]}}));
+    assert!(two.contains("interface: 198.51.100.1\n"), "{two}");
+    assert_ne!(key, more, "another network, another listener: a restart");
+    // A local record is picked up on a reload.
+    let (_, same) = with(serde_json::json!({
+        "dns": {"networks": ["users"], "records": {"nas": "192.0.2.20"}}
+    }));
+    assert_eq!(key, same, "a record reloads");
+    // Passthrough server options may be read only at start.
+    let (_, opts) = with(serde_json::json!({
+        "dns": {"networks": ["users"]},
+        "provider_options": {"unbound": {"server": {"so-rcvbuf": "4m"}}}
+    }));
+    assert_ne!(key, opts);
 }
 
 /// #363: whatever the policies say, the WAN never reaches DNS, DHCP or NTP

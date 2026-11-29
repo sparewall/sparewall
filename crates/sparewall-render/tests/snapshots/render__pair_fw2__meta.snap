@@ -36,6 +36,7 @@ services:
     unit: sparewall-unbound.service
     subsystem: dns
     reload: true
+    restart_key: 19e5a5692f84b80e3344b0936ae9f9cb91e5d5a95584328491a1368cd4630d7f
     check:
       container: sparewall-unbound
       mount: /etc/unbound

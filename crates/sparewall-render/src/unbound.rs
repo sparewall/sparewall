@@ -96,6 +96,37 @@ pub fn serves_ipv6(doc: &Document) -> bool {
             .any(|n| doc.networks.get(n).is_some_and(|x| x.ipv6.is_some()))
 }
 
+/// The addresses Unbound listens on: the gateway address of each network
+/// it serves (a pair's virtual one), each VPN address it answers on, and
+/// loopback. With IPv6 on a served network (#214), every address (`::0`),
+/// since a delegated network's change with the prefix, and the
+/// advertisements name the node by its link-local address there; the
+/// firewall drops IPv6 DNS from every other interface, whatever the
+/// policies say (`service:dns-served-only`).
+pub fn listen_addresses(doc: &Document, node: &str) -> BTreeSet<String> {
+    let mut listen = BTreeSet::new();
+    for n in served_networks(doc) {
+        if let Some(a) = gateway_addr(doc, &n, node) {
+            listen.insert(a.to_string());
+        }
+    }
+    for vpn in doc.vpn.values() {
+        for a in &vpn.addresses {
+            if vpn.dns.contains(&a.0.addr()) {
+                listen.insert(a.0.addr().to_string());
+            }
+        }
+    }
+    listen.insert("127.0.0.1".into());
+    if served_networks(doc)
+        .iter()
+        .any(|n| doc.networks.get(n).is_some_and(|x| x.ipv6.is_some()))
+    {
+        listen.insert("::0".into());
+    }
+    listen
+}
+
 pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(), Error> {
     let Some(dns) = doc.dns.as_ref().filter(|d| d.enabled) else {
         return Ok(());
@@ -105,12 +136,8 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
     }
     let mut s = String::from(crate::HEADER);
     s.push_str("server:\n");
-    let mut listen: BTreeSet<String> = BTreeSet::new();
     let mut allow: BTreeSet<String> = BTreeSet::new();
     for n in served_networks(doc) {
-        if let Some(a) = gateway_addr(doc, &n, node) {
-            listen.insert(a.to_string());
-        }
         if let Some(sub) = doc.subnet(&n, node) {
             allow.insert(sub.to_string());
         }
@@ -118,24 +145,15 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
     for vpn in doc.vpn.values() {
         for a in &vpn.addresses {
             if vpn.dns.contains(&a.0.addr()) {
-                listen.insert(a.0.addr().to_string());
                 allow.insert(a.0.trunc().to_string());
             }
         }
     }
-    listen.insert("127.0.0.1".into());
-    // IPv6 where a served network has it (#214): on every address, since
-    // a delegated network's change with the prefix, and the
-    // advertisements name the node by its link-local address there. The
-    // firewall drops IPv6 DNS from every other interface, whatever the
-    // policies say (`service:dns-served-only`).
     let v6: Vec<&sparewall_config::model::NetworkIpv6> = served_networks(doc)
         .iter()
         .filter_map(|n| doc.networks.get(n)?.ipv6.as_ref())
         .collect();
-    if !v6.is_empty() {
-        listen.insert("::0".into());
-    }
+    let listen = listen_addresses(doc, node);
     for l in &listen {
         writeln!(s, "    interface: {l}").unwrap();
     }
@@ -301,16 +319,41 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
             unit: UNIT.into(),
             subsystem: Subsystem::Dns,
             reload: true,
-            restart_key: tls.then(|| {
-                let mut h = Sha256::new();
-                h.update(dns.tls_ca.as_deref().unwrap_or_default());
-                format!("tls:{}", hex(&h.finalize()))
-            }),
+            restart_key: Some(restart_key(&listen, &v6, passthrough, tls.then_some(dns))),
             management: false,
             check: Some(check_spec()),
         },
     );
     Ok(())
+}
+
+/// What Unbound reads only when it starts, so that a change to it
+/// restarts the resolver instead of reloading it: a reload opens no new
+/// sockets, so a network added to `dns.networks` would go unanswered
+/// (#399), and the outgoing TLS is set up once (#356). That is the
+/// addresses it listens on and whether over IPv6, the passthrough
+/// `server` options (some of them, `so-*` and `do-*` say, are read at
+/// start; all of them restart, being rare), and with TLS forwarders,
+/// what it trusts.
+fn restart_key(
+    listen: &BTreeSet<String>,
+    v6: &[&sparewall_config::model::NetworkIpv6],
+    passthrough: Option<&serde_json::Map<String, serde_json::Value>>,
+    tls: Option<&sparewall_config::model::Dns>,
+) -> String {
+    let mut h = Sha256::new();
+    for l in listen {
+        h.update(format!("interface: {l}\n"));
+    }
+    h.update(format!("do-ip6: {}\n", !v6.is_empty()));
+    if let Some(o) = passthrough {
+        h.update(passthrough::unbound_server(o));
+    }
+    if let Some(d) = tls {
+        h.update("tls\n");
+        h.update(d.tls_ca.as_deref().unwrap_or_default());
+    }
+    hex(&h.finalize())
 }
 
 /// Unbound's config test, in its container, with the files at

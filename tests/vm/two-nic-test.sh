@@ -541,6 +541,25 @@ wait_for 30 "the LAN's advertisements to name the node again" rdnss
 seen=$(ns tclient dig +short +time=3 +tries=2 "@$ll%eth0" nas.home.arpa A)
 [ "$seen" = 192.168.1.50 ] || fail "without the filter, the node's resolver over IPv6 answered '$seen'"
 
+log "a network added to dns.networks is answered at once (#399)"
+# Unbound opens its sockets only when it starts: a change of what it
+# listens on restarts it, where a reload would leave it deaf there. Asked
+# from the node, the query comes from the new address itself.
+jq -n '{networks: {lab: {port: "lan0", vlan: 50, addresses: {fw1: "192.168.50.2/24"}}},
+        zones: {lab: {networks: ["lab"]}}, dns: {networks: ["lan", "lab"]}}' \
+    | at fw1 'cat > /tmp/lab.json'
+at fw1 'sudo sparewall merge -f /tmp/lab.json --confirm 0' >/dev/null
+lab_answers() { at fw1 'sudo sparewall lookup nas.home.arpa A --server 192.168.50.2' | grep -q '192\.168\.1\.50'; }
+wait_for 30 "the resolver to answer on the new network's 192.168.50.2" lab_answers
+# Health asks each address too: the LAN's, the new one and loopback.
+listen_ok() {
+    status fw1 | jq -e '.health.checks[] | select(.name == "dns-listen")
+        | .level == "ok" and (.message | contains("on 3 addresses"))' >/dev/null
+}
+wait_for 60 "the dns-listen health check on all 3 addresses" listen_ok
+jq -n '{networks: {lab: null}, zones: {lab: null}, dns: {networks: null}}' | at fw1 'cat > /tmp/lab.json'
+at fw1 'sudo sparewall merge -f /tmp/lab.json --confirm 0' >/dev/null
+
 log "IP blocklists: outbound to a listed address, inbound from one, who started it, the kept copy (#379, #392)"
 # The ISP serves the list from its outside address. fw1 fetches it from
 # there, as its own traffic doesn't pass prerouting, while the LAN client
