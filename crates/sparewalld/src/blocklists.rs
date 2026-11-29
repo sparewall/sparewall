@@ -66,13 +66,18 @@ fn source(
     let Some(peer) = peer else {
         return Source::Fetch;
     };
-    if own == Some("MASTER") {
-        return Source::Fetch;
-    }
     if reachable {
-        if peer_role == Some("MASTER") || peer < node {
-            return Source::Peer;
-        }
+        // Exactly one master: it fetches. Both or neither (starting, held,
+        // in FAULT, or a split the two still see across the sync link):
+        // the first name does.
+        return match (own == Some("MASTER"), peer_role == Some("MASTER")) {
+            (true, false) => Source::Fetch,
+            (false, true) => Source::Peer,
+            _ if peer < node => Source::Peer,
+            _ => Source::Fetch,
+        };
+    }
+    if own == Some("MASTER") {
         return Source::Fetch;
     }
     if own.is_none() && since_start < STARTUP {
@@ -615,6 +620,15 @@ mod tests {
         }
         // Just started, no role, no peer reached yet: neither.
         assert_eq!(source(Some("fw1"), "fw2", None, false, None, early), Defer);
+        // Both master, and still reaching each other: one fetches.
+        assert_eq!(
+            source(Some("fw2"), "fw1", Some("MASTER"), true, Some("MASTER"), t),
+            Fetch
+        );
+        assert_eq!(
+            source(Some("fw1"), "fw2", Some("MASTER"), true, Some("MASTER"), t),
+            Peer
+        );
         // The peer can't be reached: fetch, once the start is past or the
         // role is known.
         assert_eq!(source(Some("fw1"), "fw2", None, false, None, t), Fetch);
