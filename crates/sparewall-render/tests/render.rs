@@ -2742,6 +2742,8 @@ fn blocklists() {
         lines[2]
     );
     assert!(!lines[2].contains("198.51.100.7"), "{}", lines[2]);
+    // No VPN, no VPN exemption.
+    assert!(!chain.contains("exempt-vpn"), "{chain}");
     assert_nft_ok(&r);
     // None without blocklists.
     let r = render(&example("standalone.yaml"), "fw1").unwrap();
@@ -2804,5 +2806,24 @@ fn blocklists_in_a_pair() {
         out.contains("\"swsync\"") && out.contains("\"lo\""),
         "{out}"
     );
+    // A roaming peer, from wherever, reaches the VPN's ports on the
+    // firewall: the listen port and the extra ones (#393). Before every
+    // list's drops.
+    let exempt = chain
+        .lines()
+        .map(str::trim)
+        .position(|l| l.contains("blocklist:exempt-vpn"))
+        .unwrap_or_else(|| panic!("no VPN exemption: {chain}"));
+    let lines: Vec<&str> = chain.lines().map(str::trim).collect();
+    assert!(
+        lines[exempt].contains("udp dport { 53, 443, 51820 } fib daddr type local return"),
+        "{}",
+        lines[exempt]
+    );
+    let first_drop = lines
+        .iter()
+        .position(|l| l.contains("drop comment"))
+        .unwrap();
+    assert!(exempt < first_drop, "{chain}");
     assert_nft_ok(&r);
 }

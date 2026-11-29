@@ -1591,10 +1591,11 @@ fn blocklist_exempt(doc: &Document) -> (Vec<String>, Vec<String>) {
     (v4.into_iter().collect(), v6.into_iter().collect())
 }
 
-/// The `blocklists` chain (#379), jumped to first from prerouting at raw
-/// priority: before conntrack and DNAT, so a listed address is dropped
-/// on its way to the firewall and to a forward alike, and a flow begun
-/// before it was listed stops too. Each list's sets are declared empty and
+/// The `blocklists` chain (#379), its own prerouting hook at mangle
+/// priority (#392): after conntrack, so a drop can match who started a
+/// connection, and before DNAT, so a listed address is dropped on its way
+/// to the firewall and to a forward alike, and a flow begun before it was
+/// listed stops too. Each list's sets are declared empty and
 /// kept across a reload: the coordinator fills them from the lists it
 /// fetches. Empty without blocklists or a WAN.
 fn blocklist_chain(doc: &Document, v6: bool, out: &mut Rendered, sets: &mut String) -> String {
@@ -1617,6 +1618,31 @@ fn blocklist_chain(doc: &Document, v6: bool, out: &mut Rendered, sets: &mut Stri
             "udp sport 547 udp dport 546 return comment \"blocklist:exempt\"\n\
              ip6 saddr fe80::/10 return comment \"blocklist:exempt\"\n",
         );
+    }
+    // Each VPN's own ports on the firewall (#393): a roaming peer has no
+    // endpoint to exempt, and it may be on a listed network (a hotel, a
+    // shared mobile address). WireGuard answers only its peers' keys, so
+    // dropping by source there gains nothing. The chain runs before DNAT:
+    // a forward on the same port isn't to a local address, and stays
+    // under the lists.
+    let mut vpn_ports: BTreeSet<u16> = BTreeSet::new();
+    for v in doc.vpn.values() {
+        vpn_ports.insert(v.listen_port);
+        vpn_ports.extend(&v.extra_ports);
+    }
+    if !vpn_ports.is_empty() {
+        let ports = match_expr(&Match::List(
+            vpn_ports
+                .iter()
+                .map(|p| MatchItem::Number(u32::from(*p)))
+                .collect(),
+        ));
+        writeln!(
+            chain,
+            "iifname {} udp dport {ports} fib daddr type local return comment \"blocklist:exempt-vpn\"",
+            ifset(&wan)
+        )
+        .unwrap();
     }
     // Outbound is from inside: not from the WAN, the sync link or tunnel,
     // or the node itself.
