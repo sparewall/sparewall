@@ -543,6 +543,21 @@ wait_for 60 "fw2's blocklists check to say it has fw1's copy" bl_from_master
 sleep 75
 fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
 [ "$fetches" = 1 ] || fail "the list was fetched $fetches times, not once: $(cat "$BL/http.log")"
+# A cold start of both coordinators at once, with nothing kept: still one
+# fetch, as neither knows its role at first (#410).
+for n in fw1 fw2; do
+    at "$n" 'sudo rm -f /var/lib/sparewall/blocklists/*.list && sudo nft flush set inet sparewall bl_test_4' &
+done
+wait
+for n in fw1 fw2; do at "$n" 'sudo systemctl restart sparewalld' & done
+wait
+wait_for 300 "fw1 to load the blocklist again" bl_holds fw1
+wait_for 300 "fw2 to load it again" bl_holds fw2
+wait_for 120 "fw1 in sync after the restart" in_sync fw1
+wait_for 120 "fw2 in sync after the restart" in_sync fw2
+sleep 75
+fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
+[ "$fetches" = 2 ] || fail "after a cold start the list was fetched $((fetches - 1)) times, not once: $(cat "$BL/http.log")"
 
 vpn_before_loss
 log "failover"

@@ -45,6 +45,9 @@ pub struct PairStatus {
     pub last_error: Option<String>,
     /// VRRP role from keepalived (`MASTER`, `BACKUP`, `FAULT`).
     pub role: Option<String>,
+    /// The peer's, from its last hello (#410).
+    #[serde(skip)]
+    pub peer_role: Option<String>,
     /// Cluster secret versions last delivered to the peer.
     #[serde(skip)]
     pub secrets_sent: Vec<(String, u64)>,
@@ -775,6 +778,7 @@ async fn sync_once(
             Ok(h) => {
                 status.reachable = true;
                 status.peer_image = h.image.clone();
+                status.peer_role = h.role.clone();
                 // What the peer reads, for refusing a change it could not
                 // (#168). One that does not say reads revision 1 only.
                 let reads = h
