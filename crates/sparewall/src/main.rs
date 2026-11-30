@@ -10,9 +10,9 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use futures_util::{StreamExt, pin_mut};
 use serde_json::{Value, json};
 use sparewall_api::{
-    ApplyReply, AuthProxy, ClusterProxy, DiagnosticsProxy, FirewallError, FirewallProxy,
-    Generation, LogEntry, MetricsProxy, Neighbour, QueryReply, Route, RuleHit, SecretsProxy,
-    UpgradeProxy, VpnProxy,
+    ApplyReply, AuthProxy, ClusterProxy, DeviceState, DiagnosticsProxy, DiscoveredDevice,
+    FirewallError, FirewallProxy, Generation, LogEntry, MetricsProxy, Neighbour, QueryReply, Route,
+    RuleHit, SecretsProxy, UpgradeProxy, VpnProxy,
 };
 use sparewall_config::{Format, path};
 
@@ -258,6 +258,17 @@ enum Cmd {
             requires = "check_password"
         )]
         state: PathBuf,
+    },
+    /// Devices (#365): each with the addresses it is matched by now, or
+    /// with --discovered, what the node sees on its inside networks to
+    /// name as one (leases, reservations, the neighbour table).
+    Devices {
+        /// What the node sees, by MAC, rather than the devices named.
+        #[arg(long)]
+        discovered: bool,
+        /// With --discovered: only this network's.
+        #[arg(long, requires = "discovered")]
+        network: Option<String>,
     },
     /// The neighbour table (ARP and NDP), by network.
     #[command(alias = "neighbors")]
@@ -952,6 +963,58 @@ fn health_exit(level: &str, strict: bool) -> Option<u8> {
         "degraded" if strict => Some(7),
         _ => None,
     }
+}
+
+fn device_table(ds: &[DeviceState]) -> String {
+    let mut rows = vec![vec![
+        "DEVICE".to_string(),
+        "MAC".into(),
+        "FIXED".into(),
+        "LEARNED".into(),
+    ]];
+    let list = |v: &[String]| {
+        if v.is_empty() {
+            "-".to_string()
+        } else {
+            v.join(" ")
+        }
+    };
+    for d in ds {
+        rows.push(vec![
+            d.name.clone(),
+            list(&d.macs),
+            list(&d.fixed),
+            list(&d.learned),
+        ]);
+    }
+    columns(&rows)
+}
+
+fn discovered_table(ds: &[DiscoveredDevice]) -> String {
+    let mut rows = vec![vec![
+        "NETWORK".to_string(),
+        "MAC".into(),
+        "HOSTNAME".into(),
+        "ADDRESSES".into(),
+        "DEVICE".into(),
+        "SEEN IN".into(),
+    ]];
+    for d in ds {
+        let addrs: Vec<String> = d.ipv4.iter().chain(&d.ipv6).cloned().collect();
+        rows.push(vec![
+            or_dash(&d.network),
+            d.mac.clone(),
+            or_dash(&d.hostname),
+            if addrs.is_empty() {
+                "-".into()
+            } else {
+                addrs.join(" ")
+            },
+            or_dash(&d.device),
+            d.sources.join(","),
+        ]);
+    }
+    columns(&rows)
 }
 
 fn neighbour_table(ns: &[Neighbour]) -> String {
@@ -1765,6 +1828,42 @@ impl App {
                              `sparewall secret set {}`.",
                             sparewall_core::backup::PASSWORD_SECRET
                         );
+                    }
+                }
+            }
+            Cmd::Devices {
+                discovered: true,
+                network,
+            } => {
+                let r = self.conn().await?.discovered(network.as_deref()).await??;
+                match self.output {
+                    Some(Output::Json) | Some(Output::Yaml) => print_value(
+                        &serde_json::to_value(&r.devices).unwrap_or_default(),
+                        self.output,
+                    ),
+                    _ => print!("{}", discovered_table(&r.devices)),
+                }
+            }
+            Cmd::Devices { .. } => {
+                let r = self.conn().await?.devices().await??;
+                match self.output {
+                    Some(Output::Json) | Some(Output::Yaml) => print_value(
+                        &serde_json::to_value(&r.devices).unwrap_or_default(),
+                        self.output,
+                    ),
+                    _ => {
+                        print!("{}", device_table(&r.devices));
+                        for d in &r.devices {
+                            if let Some(e) = &d.error {
+                                eprintln!("{}: what it learned is unknown: {e}", d.name);
+                            }
+                        }
+                        for d in r.devices.iter().filter(|d| d.full) {
+                            eprintln!(
+                                "{}: a set is full, so addresses it sends from beyond the limit aren't matched",
+                                d.name
+                            );
+                        }
                     }
                 }
             }

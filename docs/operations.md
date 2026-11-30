@@ -293,6 +293,18 @@ The UI has these pages:
     firewall itself sends.
   - Selecting a pair edits its policy. Edits to several pairs are
     reviewed and applied together.
+- **Devices:** the document's devices (#365), each with what
+  identifies it and the addresses the firewall matches it by now, as
+  `sparewall devices` lists them, and whether a set is full.
+  - Below them, what the node sees on its inside networks (DHCP leases,
+    reservations, the neighbour table), as `sparewall devices
+    --discovered` lists it. An operator adds one as a device without
+    typing anything: the name comes from its hostname, and it is matched
+    by its reservation, or else its MAC.
+  - A MAC no device names, whose hostname is a device's name, is
+    probably that device after its MAC changed (a phone's random MAC
+    reset): one button adds the MAC to it.
+  - Edits are reviewed and applied together, as in the editor.
 - **VPN:** each instance's peers. An admin can read a peer's WireGuard configuration, as `sparewall vpn client-config` prints it, on any of the instance's ports: shown only when asked (each read is logged with who asked), offered as a `.conf` file and, for a remote-access peer, a QR code drawn in the browser.
 - **Users, API tokens and Secrets:** for admins. Secrets lists each secret's name, version and the settings that reference it, never its value. It adds, replaces and deletes secrets (a delete names the settings still using one), and sets and checks the backup password, as `sparewall backup --check-password` does. A value is typed twice, hidden. Credentials of several `KEY=value` lines go in a textarea, shown as you type (Shift+Enter in the hidden value switches to it), or are read from a file, unseen. The dialog says which lines a setting expects.
   - A new password is hashed in the browser, as `sparewall user passwd`
@@ -676,6 +688,8 @@ policy:
 - **Learning:** on an inside network the firewall sees the device's frames (a port, a VLAN, a bond), each address the device sends from joins the device's set for an hour after its last packet. The first packet from a new address is learned before any rule looks at it, so a rule matches from the start, both ways: traffic from the device, and replies and downloads to it.
 - **Without a MAC to learn from:** a device on a WireGuard network, or behind another router, is matched by its fixed `addresses` only.
 - **Limits:** a device learns at most 16 IPv4 and 64 IPv6 addresses at a time, on top of its fixed ones. One that sends from more is counted (`device:<name>:full` in the ruleset's counters) and its extra addresses aren't matched.
+- **What it's matched by now:** `sparewall devices` lists each device with its MACs, its fixed addresses, and the addresses it has been seen sending from, and says when a device's set is full.
+- **Finding a device to name:** `sparewall devices --discovered` lists what the node sees on its inside networks, by MAC: from DHCP leases (with the hostname the device gave), reservations, and the neighbour table, which also shows devices with static addresses and their IPv6 addresses. Each entry says which device already names it, if one does. `--network` narrows it to one network.
 - **After a change is applied,** the learned addresses start over, and each device is learned again from its next packet.
 - **Not access control against a hostile device:** another device on the same network can send with a device's MAC or address. A per-device rule is no stronger than an address rule, and a device can't be a `management.sources` entry.
 

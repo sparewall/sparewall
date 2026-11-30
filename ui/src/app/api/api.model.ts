@@ -944,6 +944,38 @@ export interface Schemas {
     "role": string;
     "updated": string;
   };
+  /** A device of the document (#365), with the addresses the firewall matches it by now. */
+  "org.sparewall.Diagnostics.DeviceState": {
+    /** A set of it couldn't be read (not loaded yet, or nft failed): what it learned is then unknown, not empty. */
+    "error"?: string | null;
+    /** Its fixed addresses, and its reservation's. */
+    "fixed": Array<string>;
+    /** A set of it is full: addresses it sends from beyond the limit aren't learned, and its rules don't match them. */
+    "full": boolean;
+    /** The addresses learned from its packets, each for an hour after the last. */
+    "learned": Array<string>;
+    /** Lower case: its own and its reservation's. */
+    "macs": Array<string>;
+    "name": string;
+  };
+  /** Something the node sees on an inside network (#365), by its MAC, to name as a device: from DHCP leases, reservations and the neighbour table. */
+  "org.sparewall.Diagnostics.DiscoveredDevice": {
+    /** The device that already names this MAC, if one does. */
+    "device"?: string | null;
+    /** The name it gave in its DHCP request, or its reservation's. */
+    "hostname"?: string | null;
+    "ipv4": Array<string>;
+    /** Global addresses only: link-local ones say nothing. */
+    "ipv6": Array<string>;
+    /** Lower case. */
+    "mac": string;
+    /** The network it was seen on. */
+    "network"?: string | null;
+    /** Its DHCP reservation, `<network>/<name>`. */
+    "reservation"?: string | null;
+    /** Where it was seen: `lease`, `reservation`, `neighbour`. */
+    "sources": Array<string>;
+  };
   /** One journal entry of Sparewall's own units. */
   "org.sparewall.Diagnostics.LogEntry": {
     /** The entry's other fields, such as an upgrade's `F_STEP` and `F_DETAIL` or a rule hit's `F_RULE`; not the journal's own (`_PID`, `__CURSOR` and the like). */
@@ -1185,6 +1217,26 @@ export interface Calls {
     };
     role: "admin";
     streams: true;
+  };
+  /** The document's devices (#365), with the addresses each is matched by now: fixed, and learned from its packets. */
+  "org.sparewall.Diagnostics.Devices": {
+    parameters: Record<string, never>;
+    reply: {
+      "devices": Array<Schemas["org.sparewall.Diagnostics.DeviceState"]>;
+    };
+    role: "viewer";
+    streams: false;
+  };
+  /** What this node sees on its inside networks, by MAC (#365), to name as devices: from DHCP leases, reservations and the neighbour table, each marked with the device that already names it. */
+  "org.sparewall.Diagnostics.Discovered": {
+    parameters: {
+      "network"?: string | null;
+    };
+    reply: {
+      "devices": Array<Schemas["org.sparewall.Diagnostics.DiscoveredDevice"]>;
+    };
+    role: "viewer";
+    streams: false;
   };
   /** New hits as they are logged, filtered as `Hits` is, until the caller goes. */
   "org.sparewall.Diagnostics.FollowHits": {
