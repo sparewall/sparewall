@@ -1576,8 +1576,9 @@ there, starts the upgrade. It skips the window, and records why, unless:
 
 - health is `ok`, counting only the checks that bear on the node's
   fitness (#452). A degraded `blocklists`, `dns-filters`, `devices`,
-  `tls`, `ddns`, `backup`, `upgrade`, `selinux`, `reach`, `dns-tls`,
-  `ntp-nts`, `log-forwarding` or `seed` doesn't skip a window: an outside
+  `tls`, `ddns`, `backup`, `upgrade`, `selinux`, `services` (degraded
+  only for the web UI and metrics units), `reach`, `ntp-nts`,
+  `log-forwarding` or `seed` doesn't skip a window: an outside
   service's answer, the peer's fault seen from here, or, for SELinux
   denials, a condition the upgrade may be what fixes. A failed check
   always does;

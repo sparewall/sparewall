@@ -32,23 +32,25 @@ impl Level {
 
 /// Checks whose `degraded` doesn't make a node unfit to hold the gateway
 /// addresses, or to be upgraded (#452): an outside service's answer
-/// (blocklists, DNS filters, certificates, dynamic DNS, backups, the
-/// TLS probes), a device set filled by its own device, a condition only
-/// an upgrade clears (SELinux), or the peer's fault seen from here
-/// (`reach`: the peer doesn't answer). Every other check, and any new
-/// one, gates.
+/// (blocklists, DNS filters, certificates, dynamic DNS, backups, the NTS
+/// probe), a device set filled by its own device, a management-only unit
+/// (`services` is degraded only for those; a data-plane one fails), a
+/// condition only an upgrade clears (SELinux), or the peer's fault seen
+/// from here (`reach`: the peer doesn't answer). `dns-tls` gates: a node
+/// whose resolver can't answer is no target. Every other check, and any
+/// new one, gates.
 pub const ADVISORY: &[&str] = &[
     "backup",
     "blocklists",
     "ddns",
     "devices",
     "dns-filters",
-    "dns-tls",
     "log-forwarding",
     "ntp-nts",
     "reach",
     "seed",
     "selinux",
+    "services",
     "tls",
     "upgrade",
 ];
