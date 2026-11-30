@@ -30,6 +30,29 @@ impl Level {
     }
 }
 
+/// Checks whose `degraded` doesn't make a node unfit to hold the gateway
+/// addresses, or to be upgraded (#452): an outside service's answer
+/// (blocklists, DNS filters, certificates, dynamic DNS, backups, the
+/// TLS probes), a device set filled by its own device, a condition only
+/// an upgrade clears (SELinux), or the peer's fault seen from here
+/// (`reach`: the peer doesn't answer). Every other check, and any new
+/// one, gates.
+pub const ADVISORY: &[&str] = &[
+    "backup",
+    "blocklists",
+    "ddns",
+    "devices",
+    "dns-filters",
+    "dns-tls",
+    "log-forwarding",
+    "ntp-nts",
+    "reach",
+    "seed",
+    "selinux",
+    "tls",
+    "upgrade",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
@@ -54,6 +77,21 @@ pub struct Health {
 }
 
 impl Health {
+    /// The level the gates go by (#452): failover's default and the
+    /// scheduled upgrade's. A degraded check that says nothing about
+    /// holding the gateway addresses or being upgraded ([`ADVISORY`]) is
+    /// left out; a failed one never is.
+    pub fn gate_level(&self) -> Level {
+        self.checks
+            .iter()
+            .map(|c| match c.level {
+                Level::Degraded if ADVISORY.contains(&c.name.as_str()) => Level::Ok,
+                l => l,
+            })
+            .max()
+            .unwrap_or(Level::Ok)
+    }
+
     pub fn from_checks(checks: Vec<Check>) -> Self {
         let level = checks.iter().map(|c| c.level).max().unwrap_or(Level::Ok);
         Health { level, checks }
@@ -61,5 +99,35 @@ impl Health {
 
     pub fn check(&self, name: &str) -> Option<&Check> {
         self.checks.iter().find(|c| c.name == name)
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    /// #452: the gates' level leaves out degraded advisory checks only.
+    #[test]
+    fn the_gate_level_leaves_out_advisory_degradations() {
+        let h = |checks: Vec<Check>| Health::from_checks(checks).gate_level();
+        let c = |n: &str, l| Check::new(n, l, "");
+        assert_eq!(h(vec![]), Level::Ok);
+        assert_eq!(
+            h(vec![
+                c("blocklists", Level::Degraded),
+                c("selinux", Level::Degraded)
+            ]),
+            Level::Ok
+        );
+        assert_eq!(h(vec![c("links", Level::Degraded)]), Level::Degraded);
+        assert_eq!(
+            h(vec![c("tls", Level::Failed)]),
+            Level::Failed,
+            "failed always gates"
+        );
+        assert_eq!(
+            h(vec![c("something-new", Level::Degraded)]),
+            Level::Degraded
+        );
     }
 }

@@ -181,7 +181,10 @@ async fn gate<P: UpgradePeer>(peer: &P, ours: &str) -> Result<String, String> {
             h.role.as_deref().unwrap_or("of unknown VRRP state")
         ));
     }
-    match h.health.as_deref() {
+    // As the gates read health (#452): without the degraded checks that
+    // don't bear on holding the addresses. An older peer sends only its
+    // overall health.
+    match h.gate_health.as_deref().or(h.health.as_deref()) {
         Some("ok") => {}
         other => return refuse(format!("its health is {}", other.unwrap_or("unknown"))),
     }
@@ -409,6 +412,7 @@ mod tests {
             pending: false,
             image: None,
             health: Some("ok".into()),
+            gate_health: None,
             role: Some("BACKUP".into()),
             link_decision: None,
             reach: vec![],
@@ -486,6 +490,40 @@ mod tests {
             let e = run_with(&p, &y, "h", &FAST).await.unwrap_err();
             assert!(e.contains(why), "{e}");
             assert!(!y.0.exists());
+        }
+    }
+
+    /// #452: a peer degraded only by checks that don't bear on holding the
+    /// gateway addresses is taken; one degraded by a check that does, or
+    /// failed, isn't.
+    #[tokio::test]
+    async fn the_gate_reads_the_health_that_bears_on_the_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let y = Yield(dir.path().join("yield"));
+        let p = peer(dir.path(), true, |h| {
+            h.health = Some("degraded".into());
+            h.gate_health = Some("ok".into());
+        });
+        let m = run_with(&p, &y, "h", &FAST).await.unwrap();
+        assert!(m.contains("holds the gateway addresses"), "{m}");
+        for gate in ["degraded", "failed"] {
+            let _ = std::fs::remove_file(&y.0);
+            let p = peer(
+                dir.path(),
+                true,
+                match gate {
+                    "degraded" => |h: &mut HelloReply| {
+                        h.health = Some("degraded".into());
+                        h.gate_health = Some("degraded".into());
+                    },
+                    _ => |h: &mut HelloReply| {
+                        h.health = Some("failed".into());
+                        h.gate_health = Some("failed".into());
+                    },
+                },
+            );
+            let e = run_with(&p, &y, "h", &FAST).await.unwrap_err();
+            assert!(e.contains(&format!("health is {gate}")), "{e}");
         }
     }
 }

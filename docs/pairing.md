@@ -261,7 +261,10 @@ The master yields and the target takes over as it would from a failed
 node, connection tracking included. The old master then returns as
 BACKUP and stays there. The command returns once the target is master.
 It refuses if the target is not the backup, its health is not `ok`
-(degraded, failed, or a required link down), it is not running the same
+(degraded, failed, or a required link down; a check degraded for a reason
+that says nothing about holding the addresses, such as a stale
+blocklist, a certificate the master hasn't issued yet, or the master not
+answering ARP, doesn't count, #452), it is not running the same
 configuration, or the pair is held or not in sync. If the target does
 not take over within a minute, the addresses stay where they were.
 

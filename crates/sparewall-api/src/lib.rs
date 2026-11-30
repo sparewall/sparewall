@@ -417,6 +417,11 @@ pub struct HelloReply {
     pub image: Option<String>,
     /// The callee's health level (`ok`, `degraded`, `failed`).
     pub health: Option<String>,
+    /// Its level as the gates read it (#452): `health` without the
+    /// degraded checks that don't bear on holding the gateway addresses.
+    /// Older nodes don't send it; `health` stands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_health: Option<String>,
     /// The callee's VRRP role, if known.
     pub role: Option<String>,
     /// How the callee decided its last sync-link change (protocol 3),

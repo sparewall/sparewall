@@ -208,7 +208,9 @@ impl PeerInterface {
                 hash: d.hash,
                 kept: d.kept,
             });
-            let health = c.health()?.level.as_str().to_string();
+            let h = c.health()?;
+            let health = h.level.as_str().to_string();
+            let gate_health = Some(h.gate_level().as_str().to_string());
             Ok(Ok(HelloReply {
                 node: v.node,
                 protocol: PEER_PROTOCOL.min(protocol),
@@ -227,6 +229,7 @@ impl PeerInterface {
                 pending,
                 image: crate::service::booted_image_digest(),
                 health: Some(health),
+                gate_health,
                 role,
                 link_decision,
                 reach,

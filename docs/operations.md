@@ -1574,7 +1574,13 @@ standby first, then the handover) runs unchanged. Each window is tried
 once: when it opens, the node checks the channel and, if a newer image is
 there, starts the upgrade. It skips the window, and records why, unless:
 
-- health is `ok`: not degraded, so no unacknowledged SELinux denials;
+- health is `ok`, counting only the checks that bear on the node's
+  fitness (#452). A degraded `blocklists`, `dns-filters`, `devices`,
+  `tls`, `ddns`, `backup`, `upgrade`, `selinux`, `reach`, `dns-tls`,
+  `ntp-nts`, `log-forwarding` or `seed` doesn't skip a window: an outside
+  service's answer, the peer's fault seen from here, or, for SELinux
+  denials, a condition the upgrade may be what fixes. A failed check
+  always does;
 - no change waits for confirmation, and the pair is not held
   (`cluster.hold`);
 - in a pair, the two are in sync;

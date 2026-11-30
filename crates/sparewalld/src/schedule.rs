@@ -438,6 +438,10 @@ async fn tick(
             let r = Record::read(c.store().root());
             let held = c.active_document()?.is_some_and(|d| d.cluster.hold);
             let s = status(c, &p)?;
+            // As the gates read it (#452): a degraded check that an
+            // upgrade fixes, or that says nothing of the node's fitness,
+            // doesn't skip the window.
+            let gate = c.health()?.gate_level().as_str().to_string();
             Ok((
                 r,
                 Facts {
@@ -445,7 +449,7 @@ async fn tick(
                     sync: s.sync["state"].as_str().unwrap_or("unknown").to_string(),
                     held,
                     pending: !s.sync["pending"].is_null(),
-                    health: s.health["level"].as_str().unwrap_or("unknown").to_string(),
+                    health: gate,
                 },
             ))
         })

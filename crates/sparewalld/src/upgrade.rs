@@ -1167,6 +1167,7 @@ mod tests {
             pending: false,
             image: (!image.is_empty()).then(|| image.into()),
             health: Some(health.into()),
+            gate_health: None,
             role: Some(role.into()),
             link_decision: None,
             reach: vec![],
