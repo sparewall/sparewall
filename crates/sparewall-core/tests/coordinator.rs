@@ -4508,3 +4508,70 @@ fn an_in_doubt_change_is_kept_here_when_the_peer_is_gone() {
         );
     }
 }
+
+/// #455: a node that only receives generations prunes them as one that
+/// applies does, keeping what its state names.
+#[test]
+fn a_node_that_only_receives_prunes() {
+    use sparewall_core::coordinator::DEFAULT_KEEP;
+    let mut a = pair_node("fw1");
+    let mut b = pair_node("fw2");
+    let n = DEFAULT_KEEP as u64 + 5;
+    for i in 0..n {
+        let mut v = pair_example();
+        v["networks"]["users"]["mtu"] = json!(1400 + i);
+        let id = a.c.apply(v, &opts(i, None)).unwrap().generation.id;
+        let g = a.c.generation(id).unwrap();
+        b.c.receive(&g, a.c.document_value(id).unwrap(), PeerGate::Immediate)
+            .unwrap();
+    }
+    assert_eq!(b.c.active().unwrap(), n);
+    let kept = b.c.store().ids().unwrap();
+    assert!(kept.len() <= DEFAULT_KEEP, "{} kept", kept.len());
+    assert!(kept.contains(&n));
+}
+
+/// Review of #461: a node far behind takes the peer's history first, then
+/// the generation it leads to; nothing on the way is pruned before that
+/// receive walks back to the active one.
+#[test]
+fn a_long_push_through_history_isnt_pruned_halfway() {
+    use sparewall_core::coordinator::DEFAULT_KEEP;
+    let mut a = pair_node("fw1");
+    let mut b = pair_node("fw2");
+    let apply = |a: &mut T, i: u64| {
+        let mut v = pair_example();
+        v["networks"]["users"]["mtu"] = json!(1400 + i);
+        a.c.apply(v, &opts(i, None)).unwrap().generation.id
+    };
+    // b follows a for five generations, then falls behind.
+    for i in 0..5 {
+        let id = apply(&mut a, i);
+        let g = a.c.generation(id).unwrap();
+        b.c.receive(&g, a.c.document_value(id).unwrap(), PeerGate::Immediate)
+            .unwrap();
+    }
+    let mut last = 0;
+    for i in 5..(DEFAULT_KEEP as u64 + 4) {
+        last = apply(&mut a, i);
+    }
+    // What a still has after b's active, as a push sends it.
+    let ids: Vec<u64> =
+        a.c.store()
+            .ids()
+            .unwrap()
+            .into_iter()
+            .filter(|&id| id > 5)
+            .collect();
+    assert_eq!(ids.first(), Some(&6), "a still has what b needs");
+    for &id in &ids[..ids.len() - 1] {
+        let g = a.c.generation(id).unwrap();
+        b.c.receive_history(&g, a.c.document_value(id).unwrap())
+            .unwrap();
+    }
+    let g = a.c.generation(last).unwrap();
+    b.c.receive(&g, a.c.document_value(last).unwrap(), PeerGate::Immediate)
+        .unwrap();
+    assert_eq!(b.c.active().unwrap(), last);
+    assert!(b.c.store().ids().unwrap().len() <= DEFAULT_KEEP);
+}

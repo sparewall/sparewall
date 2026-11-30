@@ -1645,6 +1645,9 @@ impl<S: System> Coordinator<S> {
         }
         self.store.save(g, &doc, &rendered)?;
         tracing::info!(id = g.id, "stored the peer's generation in history");
+        // Not pruned here: a push stores history before the generation it
+        // leads to, and pruning between could remove a base that one
+        // needs (review of #461). The receive that runs it prunes.
         Ok(())
     }
 
@@ -1773,6 +1776,36 @@ impl<S: System> Coordinator<S> {
     /// over and over. With [`PeerGate::PeerConfirms`] it then runs pending
     /// until the peer confirms it (see [`Self::confirm_received`]).
     fn run_foreign(
+        &mut self,
+        g: &Generation,
+        old: &Rendered,
+        gate: PeerGate,
+        why: &str,
+    ) -> Result<(), Error> {
+        self.run_foreign_inner(g, old, gate, why)?;
+        // A node that only receives prunes too (#455), or it keeps every
+        // generation, and its hello grows with them.
+        self.prune_kept();
+        Ok(())
+    }
+
+    /// Prune old generations as an apply does, keeping what the state
+    /// names. A failure is logged: the generation is already in place.
+    fn prune_kept(&mut self) {
+        let r = self.store.state().and_then(|s| {
+            let protect: Vec<u64> = [s.active, s.confirmed]
+                .into_iter()
+                .chain(s.pending.as_ref().map(|p| p.revert_to))
+                .chain(s.pending.as_ref().map(|p| p.id))
+                .collect();
+            self.store.prune(self.keep, &protect)
+        });
+        if let Err(e) = r {
+            tracing::warn!(error = %e, "cannot prune old generations");
+        }
+    }
+
+    fn run_foreign_inner(
         &mut self,
         g: &Generation,
         old: &Rendered,
