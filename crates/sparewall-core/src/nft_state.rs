@@ -93,6 +93,13 @@ pub fn normalize(live: &Value, preserved: &[String]) -> Components {
                         // (review of #435).
                         e.retain(|x| x["elem"]["timeout"].is_null());
                     }
+                    // nft lists no `elem` for an empty set: one emptied by
+                    // that is the same as one never filled.
+                    if o.get("elem")
+                        .is_some_and(|e| e.as_array().is_some_and(Vec::is_empty))
+                    {
+                        o.remove("elem");
+                    }
                     if preserved.contains(&name) {
                         o.remove("elem");
                     } else if let Some(Value::Array(e)) = o.get_mut("elem") {
@@ -189,6 +196,17 @@ mod tests {
                          "size": 16, "elem": elem}},
             ]})
         };
+        // Loaded empty (nft lists no `elem`), then learning an address.
+        let bare = json!({"nftables": [
+            {"table": {"family": "inet", "name": "sparewall", "handle": 3}},
+            {"set": {"family": "inet", "name": "dev_tablet_4", "table": "sparewall",
+                     "type": "ipv4_addr", "handle": 9, "flags": ["dynamic", "timeout"], "size": 16}},
+        ]});
+        let one = json!([{"elem": {"val": "192.168.1.100", "timeout": 3600, "expires": 3500}}]);
+        assert_eq!(
+            drift(&normalize(&bare, &[]), &normalize(&t(one), &[])),
+            None
+        );
         let loaded = normalize(&t(json!(["192.0.2.20"])), &[]);
         let learned = json!([
             "192.0.2.20",
