@@ -375,8 +375,15 @@ async fn ip(args: &[&str]) -> bool {
 }
 
 /// What to do with the lease link, if anything: `Some(true)` to bring it
-/// up, `Some(false)` to take it down.
-pub fn wanted(master: bool, up: Option<bool>) -> Option<bool> {
+/// up, `Some(false)` to take it down. Nothing while the role is unknown,
+/// as at a daemon start before keepalived's state is read (#443): the
+/// master would otherwise drop its WAN lease and take it again.
+pub fn wanted(role: Option<&str>, up: Option<bool>) -> Option<bool> {
+    let master = match role {
+        Some("MASTER") => true,
+        Some("BACKUP" | "FAULT" | "STOP") => false,
+        _ => return None,
+    };
     match up {
         Some(up) if up != master => Some(master),
         _ => None,
@@ -394,6 +401,7 @@ pub async fn lease_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair
             p.role.as_deref() == Some("MASTER")
         };
         let role = pair.lock().unwrap_or_else(|p| p.into_inner()).role.clone();
+        let role_now = role.clone();
         let (links, doc, own) = with_core_raw(&core, &events, move |c| {
             let doc = c.active_document()?;
             let v6 = doc.as_ref().filter(|d| d.is_pair() && d.routes_ipv6());
@@ -415,7 +423,7 @@ pub async fn lease_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair
             p.peer_delegated.clone()
         };
         for link in &links {
-            if let Some(up) = wanted(master, link_up(link).await) {
+            if let Some(up) = wanted(role_now.as_deref(), link_up(link).await) {
                 let verb = if up { "up" } else { "down" };
                 let ok = tokio::process::Command::new("networkctl")
                     .args([verb, link])
@@ -494,12 +502,17 @@ mod tests {
 
     #[test]
     fn the_link_follows_the_role() {
-        assert_eq!(wanted(true, Some(false)), Some(true));
-        assert_eq!(wanted(false, Some(true)), Some(false));
-        assert_eq!(wanted(true, Some(true)), None);
-        assert_eq!(wanted(false, Some(false)), None);
-        // Not created yet (an apply is on its way): nothing to do.
-        assert_eq!(wanted(true, None), None);
+        let m = Some("MASTER");
+        assert_eq!(wanted(m, Some(false)), Some(true));
+        assert_eq!(wanted(Some("BACKUP"), Some(true)), Some(false));
+        assert_eq!(wanted(Some("FAULT"), Some(true)), Some(false));
+        assert_eq!(wanted(m, Some(true)), None);
+        assert_eq!(wanted(Some("BACKUP"), Some(false)), None);
+        // A link that isn't there: nothing.
+        assert_eq!(wanted(m, None), None);
+        // The role unknown (a daemon start, #443): the link is left alone.
+        assert_eq!(wanted(None, Some(true)), None);
+        assert_eq!(wanted(None, Some(false)), None);
     }
 
     fn pair_v6() -> Document {
