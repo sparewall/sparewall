@@ -270,6 +270,71 @@ struct State {
     from: Option<String>,
     /// Since when this node waits for its peer's first copy (#410).
     waiting: Option<Instant>,
+    /// A digest of the list's settings and credentials: a change clears
+    /// the back-off, so fixing the cause takes effect (#445).
+    key: Option<Vec<u8>>,
+    /// The URL the list had last round, to carry its copy over when only
+    /// the URL changes (#444).
+    url: Option<String>,
+    /// The list came back empty once after having entries: kept the last
+    /// copy; a second empty answer is taken (#447).
+    empty_held: bool,
+}
+
+/// How long a copy no list names any more is kept, so a change rolled
+/// back, or not confirmed, still has it (#444).
+const RETIRE: Duration = Duration::from_secs(24 * 3600);
+
+/// Where a list's back-off is kept, beside its copy, so a restart honours
+/// it (#445): the Unix time of the next try.
+fn retry_path(copy: &Path) -> PathBuf {
+    copy.with_extension("retry")
+}
+
+fn save_retry(copy: &Path, f: &crate::filters::Failure, key: &[u8]) {
+    let wait = f.next.saturating_duration_since(Instant::now());
+    let at = SystemTime::now() + wait;
+    if let Ok(d) = at.duration_since(SystemTime::UNIX_EPOCH) {
+        let line = format!("{} {}", d.as_secs(), hex::encode(key));
+        let _ = sparewall_core::store::write_atomic(&retry_path(copy), line.as_bytes());
+    }
+}
+
+/// A back-off kept from before a restart, if it hasn't passed and the
+/// list's settings and credentials are what they were (review of #465).
+fn restored_failure(copy: &Path, key: &[u8]) -> Option<crate::filters::Failure> {
+    let text = std::fs::read_to_string(retry_path(copy)).ok()?;
+    let mut parts = text.split_whitespace();
+    let at: u64 = parts.next()?.parse().ok()?;
+    if parts.next() != Some(hex::encode(key).as_str()) {
+        return None;
+    }
+    let left = (SystemTime::UNIX_EPOCH + Duration::from_secs(at))
+        .duration_since(SystemTime::now())
+        .ok()?;
+    Some(crate::filters::Failure {
+        why: "waiting, as before the restart".into(),
+        count: 1,
+        next: Instant::now() + left.min(crate::filters::MAX_RETRY_AFTER),
+    })
+}
+
+/// Why a fetched body isn't taken as the list, if it isn't (#447): it had
+/// lines but no address in them (an error or maintenance page), or it is
+/// empty where the last copy had entries, for the first time.
+fn refuse_body(p: &Parsed, had: usize, empty_held: bool) -> Option<String> {
+    if p.v4.len() + p.v6.len() > 0 {
+        return None;
+    }
+    if p.skipped > 0 {
+        return Some(format!(
+            "nothing usable in the answer: {} lines that aren't addresses (an error page?); kept the last copy",
+            p.skipped
+        ));
+    }
+    (had > 0 && !empty_held).then(|| {
+        format!("the list came back empty after {had} entries; kept the last copy (taken if it is empty again)")
+    })
 }
 
 /// Health: degraded for a list never fetched once a fetch failed, one
@@ -355,6 +420,8 @@ pub async fn blocklist_loop(
     // What each set was last loaded with (a digest), so an unchanged list
     // isn't reloaded every round. Empty at start: a reboot reloads all.
     let mut loaded: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    // Copies no list names, and since when (#444).
+    let mut retired: BTreeMap<PathBuf, Instant> = BTreeMap::new();
     let started = Instant::now();
     loop {
         let doc: Option<Document> = with_core_raw(&core, &events, |c| c.active_document())
@@ -395,16 +462,59 @@ pub async fn blocklist_loop(
                 paired,
             )
         };
+        // The fetching node asks its peer too, while it reaches it (#432):
+        // after a role swap the old master may hold a copy the new one
+        // has no other way to get while the publisher refuses it.
+        let reachable = pair.lock().unwrap_or_else(|p| p.into_inner()).reachable;
         let link = match (&from, &doc) {
             (Source::Peer, Some(d)) => crate::peer::tunnel_addrs(d, &node)
+                .map(|(own, peer, _)| crate::peer::Link { own, peer }),
+            (Source::Fetch, Some(d)) if reachable => crate::peer::tunnel_addrs(d, &node)
                 .map(|(own, peer, _)| crate::peer::Link { own, peer }),
             _ => None,
         };
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for (name, b) in &wanted {
-            let st = state.entry(name.clone()).or_default();
             let path = cached(&dir, &b.url);
-            let due = age(&path).is_none_or(|a| a.as_secs() >= b.refresh_secs());
+            let st = state.entry(name.clone()).or_default();
+            // The URL changed, the name stayed: until the new URL's first
+            // fetch, the old copy goes on filtering (#444). It keeps its
+            // fetch time, so the new URL is fetched at once.
+            if let Some(old) = st.url.as_deref().filter(|u| *u != b.url)
+                && !path.exists()
+            {
+                let from = cached(&dir, old);
+                if std::fs::copy(&from, &path).is_ok()
+                    && let Ok(t) = std::fs::metadata(&from).and_then(|m| m.modified())
+                {
+                    let _ = std::fs::File::options()
+                        .write(true)
+                        .open(&path)
+                        .and_then(|f| f.set_modified(t));
+                }
+            }
+            st.url = Some(b.url.clone());
+            // Its settings and credentials as they are: a change clears the
+            // back-off (#445).
+            let creds = auth(&core, &events, b).await;
+            let mut h = Sha256::new();
+            h.update(serde_json::to_vec(b).unwrap_or_default());
+            h.update(format!("{creds:?}").as_bytes());
+            let key = h.finalize().to_vec();
+            match &st.key {
+                // The first round since start: a back-off kept from before,
+                // if the settings are the same (#445, review of #465).
+                None => st.failed = restored_failure(&path, &key),
+                Some(k) if *k != key => {
+                    st.failed = None;
+                    st.empty_held = false;
+                    let _ = std::fs::remove_file(retry_path(&path));
+                }
+                Some(_) => {}
+            }
+            let key_now = key.clone();
+            st.key = Some(key);
+            let mut due = age(&path).is_none_or(|a| a.as_secs() >= b.refresh_secs());
             let waiting = st.failed.as_ref().is_some_and(|f| Instant::now() < f.next);
             // The peer's copy, every round while it has one: cheap, as it's
             // sent only when newer than this node's.
@@ -424,6 +534,7 @@ pub async fn blocklist_loop(
                             st.failed = None;
                             st.waiting = None;
                             taken = true;
+                            let _ = std::fs::remove_file(retry_path(&path));
                         }
                         // Not fetched there yet: wait for it rather than
                         // fetch too, which a publisher could refuse (429),
@@ -450,22 +561,79 @@ pub async fn blocklist_loop(
                         }
                     }
                 }
+                // The fetching node takes its peer's copy when it is newer
+                // than its own, or it has none (#432). It still fetches as
+                // its refresh says: this only gives it something to apply
+                // meanwhile.
+                (Source::Fetch, Some(peer), Some(link)) => {
+                    let before = fetched_at(&path);
+                    match from_master(link, &b.url, &path).await {
+                        Ok(true) if fetched_at(&path) != before => {
+                            tracing::info!(
+                                list = name,
+                                peer,
+                                "took the peer's newer copy of a blocklist"
+                            );
+                            st.from = Some(peer.clone());
+                            due = age(&path).is_none_or(|a| a.as_secs() >= b.refresh_secs());
+                            // A fresh copy: whatever the publisher refused
+                            // is behind it (review of #465).
+                            st.failed = None;
+                            let _ = std::fs::remove_file(retry_path(&path));
+                        }
+                        Ok(_) => {}
+                        // An older peer, or unreachable: as before.
+                        Err(e) => {
+                            tracing::debug!(
+                                list = name,
+                                peer,
+                                error = e,
+                                "cannot ask the peer for its copy"
+                            );
+                        }
+                    }
+                    st.waiting = None;
+                }
                 _ => {
                     st.from = None;
                     st.waiting = None;
                 }
             }
             if due && !waiting && !taken {
-                let got = match auth(&core, &events, b).await {
+                let got = match creds {
                     Ok(a) => crate::filters::fetch_with(&b.url, a.as_deref()).await,
                     Err(e) => Err(crate::filters::FetchError::other(e)),
                 };
+                // A body that isn't the list, and a copy that can't be kept,
+                // count as failed fetches: back off (#446, #447).
+                let had = blocklists::parse(&std::fs::read_to_string(&path).unwrap_or_default());
+                let had = had.v4.len() + had.v6.len();
+                let got = got.and_then(|text| {
+                    let p = blocklists::parse(&text);
+                    match refuse_body(&p, had, st.empty_held) {
+                        Some(why) => {
+                            if p.skipped == 0 {
+                                st.empty_held = true;
+                            }
+                            Err(crate::filters::FetchError::other(why))
+                        }
+                        None => Ok(p),
+                    }
+                });
+                let got = got.and_then(|p| {
+                    sparewall_core::store::write_atomic(&path, kept(&p).as_bytes())
+                        .map(|()| p)
+                        .map_err(|e| {
+                            crate::filters::FetchError::other(format!("cannot keep the copy: {e}"))
+                        })
+                });
                 match got {
-                    Ok(text) => {
-                        let p = blocklists::parse(&text);
+                    Ok(p) => {
                         st.dropped = p.dropped;
-                        match sparewall_core::store::write_atomic(&path, kept(&p).as_bytes()) {
-                            Ok(()) => {
+                        st.empty_held = false;
+                        let _ = std::fs::remove_file(retry_path(&path));
+                        {
+                            {
                                 tracing::info!(
                                     list = name,
                                     v4 = p.v4.len(),
@@ -475,9 +643,7 @@ pub async fn blocklist_loop(
                                     "fetched a blocklist"
                                 );
                                 st.failed = None;
-                            }
-                            Err(e) => {
-                                tracing::warn!(list = name, error = %e, "cannot keep a blocklist")
+                                st.from = None;
                             }
                         }
                     }
@@ -495,6 +661,7 @@ pub async fn blocklist_loop(
                             retry_in_min = (f.next - Instant::now()).as_secs() / 60,
                             "cannot fetch a blocklist"
                         );
+                        save_retry(&path, &f, &key_now);
                         st.failed = Some(f);
                     }
                 }
@@ -548,11 +715,27 @@ pub async fn blocklist_loop(
             };
         }
         // Sets of lists no longer wanted go with the next apply; their
-        // kept copies go now.
-        let keep: BTreeSet<PathBuf> = wanted.values().map(|b| cached(&dir, &b.url)).collect();
+        // kept copies a day later, so a change that's rolled back or not
+        // confirmed still has them (#444).
+        let keep: BTreeSet<PathBuf> = wanted
+            .values()
+            .flat_map(|b| {
+                let c = cached(&dir, &b.url);
+                [retry_path(&c), c]
+            })
+            .collect();
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if !keep.contains(&e.path()) {
-                let _ = std::fs::remove_file(e.path());
+            let p = e.path();
+            if keep.contains(&p) {
+                retired.remove(&p);
+            } else if retired
+                .entry(p.clone())
+                .or_insert_with(Instant::now)
+                .elapsed()
+                >= RETIRE
+            {
+                let _ = std::fs::remove_file(&p);
+                retired.remove(&p);
             }
         }
         let lists: BTreeMap<String, (String, u64)> = wanted
@@ -571,7 +754,9 @@ pub async fn blocklist_loop(
             loop {
                 match rx.recv().await {
                     Ok(v)
-                        if ["applied", "rolled-back"]
+                        // A failed apply restores the generation before
+                        // it, whose sets may be new and empty (#448).
+                        if ["applied", "rolled-back", "apply-failed"]
                             .contains(&v["type"].as_str().unwrap_or_default()) =>
                     {
                         break;
@@ -594,6 +779,52 @@ pub async fn blocklist_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #447: a body that isn't the list isn't taken; an empty one after
+    /// entries is held once.
+    #[test]
+    fn a_body_that_isnt_the_list_is_refused() {
+        let page = blocklists::parse("<html>\n<body>Maintenance</body>\n</html>\n");
+        assert!(
+            refuse_body(&page, 0, false)
+                .unwrap()
+                .contains("nothing usable")
+        );
+        let empty = blocklists::parse("");
+        assert!(
+            refuse_body(&empty, 3305, false)
+                .unwrap()
+                .contains("came back empty")
+        );
+        assert_eq!(refuse_body(&empty, 3305, true), None, "empty again: taken");
+        assert_eq!(refuse_body(&empty, 0, false), None, "never had entries");
+        let list = blocklists::parse("198.51.100.7\n");
+        assert_eq!(refuse_body(&list, 0, false), None);
+    }
+
+    /// #445: the back-off survives a restart, on disk beside the copy.
+    #[test]
+    fn the_back_off_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("x.list");
+        let f = crate::filters::Failure {
+            why: "429".into(),
+            count: 2,
+            next: Instant::now() + Duration::from_secs(3600),
+        };
+        save_retry(&copy, &f, b"k1");
+        // Other settings or credentials since: not restored.
+        assert!(restored_failure(&copy, b"k2").is_none());
+        let back = restored_failure(&copy, b"k1").unwrap();
+        let left = back.next.saturating_duration_since(Instant::now());
+        assert!(
+            left > Duration::from_secs(3500) && left <= Duration::from_secs(3600),
+            "{left:?}"
+        );
+        // One that has passed is forgotten.
+        std::fs::write(retry_path(&copy), format!("1 {}", hex::encode(b"k1"))).unwrap();
+        assert!(restored_failure(&copy, b"k1").is_none());
+    }
 
     /// #410: one node of a pair fetches.
     #[test]

@@ -1165,6 +1165,20 @@ impl<S: System> Coordinator<S> {
         Ok(())
     }
 
+    /// The operator decided an in-doubt sync-link change on this node, by
+    /// giving its configuration to the peer (`sparewall sync --from` this
+    /// node, #441): keep it, as if the peer had. For a node whose peer is
+    /// gone for good, or replaced before its decision was read.
+    pub fn keep_in_doubt_here(&mut self) -> Result<(), Error> {
+        if let Some(p) = self.store.state()?.pending.filter(|p| p.prepared) {
+            tracing::warn!(
+                id = p.id,
+                "the peer's sync-link change, in doubt here, is kept by sparewall sync"
+            );
+        }
+        self.resolve_in_doubt(true)
+    }
+
     /// In doubt and the peer unreachable: run the other link (old or new)
     /// to look for it there. Only the sync link differs between them.
     pub fn alternate_in_doubt(&mut self) -> Result<(), Error> {

@@ -103,6 +103,14 @@ sparewall token list
 sparewall token revoke prometheus
 ```
 
+On a pair, cluster secrets follow the pair: a new version set on either
+node reaches the other. A delete does too: `sparewall secret delete`
+leaves a record at the next version, so the peer deletes its copy rather
+than sending it back, and a secret set again after a delete continues
+from that version, so a rotation done as delete-then-set holds on both
+nodes (#442). Until both nodes run 0.10.0, a delete reaches only the node
+it was made on.
+
 A secret cannot be read back, so `secret set` helps you check what you
 stored. At a prompt it asks twice (`--no-confirm` asks once). It warns
 about a carriage return or whitespace at either end of the value, which
@@ -709,8 +717,10 @@ blocklists:
 ```
 
 - **Lists:** one IPv4 or IPv6 address or prefix per line. The first word of a line counts, so Spamhaus' `prefix ; SBL...` lines read, and `#` and `;` comments are skipped. A node fetches its lists every `refresh` (default `24h`, at least `15m`), and keeps the last good copy under `/var/lib/sparewall`. A failed fetch keeps that copy, and a reboot loads the kept copy at once. Applying a change never waits for a list.
+  - **What counts as a failed fetch:** an answer that isn't a list (lines but no address in them, such as an error or maintenance page), and a copy that can't be written, back off like a refusal and keep the last copy. A list that comes back empty after having entries is held once; an empty answer again is taken (#446, #447).
+  - **Changing a list:** a list whose URL changes keeps filtering with its old copy until the new URL's first fetch, and a copy no list names any more is kept for a day, so a change that's rolled back or not confirmed finds it (#444). Changing a list's URL or its credentials clears its back-off, so a fix takes effect at once. The back-off is kept on disk, so a restart honours a publisher's `Retry-After` (#445).
 - **After a failed fetch,** the next try waits 15 minutes, doubling with each failure in a row up to the list's `refresh`, so a list that can't be fetched settles at about its normal schedule. A publisher that refuses the request (`429 Too Many Requests`, `503`) isn't asked again for an hour at first, nor before the `Retry-After` it sends (honoured up to a week). The journal shows the publisher's reply with its `Retry-After` and rate-limit headers, and the next try.
-- **In a pair,** each list is fetched once: by the master. The backup takes the master's copy over the sync link, within a minute of each fetch, and its `blocklists` check says so ("fetched 3 min ago by fw1"). A publisher that limits requests per integration, as CrowdSec does, sees one client, and a failover finds the new master's sets already current. A node fetches for itself when it is the master, while it can't reach its peer, or while its peer runs a release that can't hand a copy over (before 0.9.1).
+- **In a pair,** each list is fetched once: by the master. The backup takes the master's copy over the sync link, within a minute of each fetch, and its `blocklists` check says so ("fetched 3 min ago by fw1"). A publisher that limits requests per integration, as CrowdSec does, sees one client, and a failover finds the new master's sets already current. A node fetches for itself when it is the master, while it can't reach its peer, or while its peer runs a release that can't hand a copy over (before 0.9.1). The master also takes its peer's copy when that is newer than its own, or it has none, so after a role swap the new master applies the list the old one held while the publisher still refuses it (#432).
 - **Direction:** each direction is about who starts a connection.
   - `inbound` (the default) drops connections a listed address starts from the WAN, whether to the firewall or through a port forward.
   - `outbound` drops connections that inside networks start to a listed address, and counts them, which shows a host calling out to one.
@@ -1043,6 +1053,7 @@ running system, each repeated on every health request:
 | `dns-filters` | Each list a DNS filter names has been fetched within three times its `refresh`, once a fetch has been tried, and no view holds more than a million names. Degraded, never failed: DNS still answers, with the last copy of a list or without it | That a list holds what its publisher means it to |
 | `ntp-nts` | With `ntp.nts`, at least one server is sending authenticated time: its last response authenticated, and it has sent valid ones (`chronyc ntpdata`). Asked every 5 minutes and after each change. Degraded, never failed | That the server's time is right |
 | `blocklists` | With `blocklists`, each list has been fetched within three times its `refresh` (once a fetch has been tried), and none was cut at the limit of 250,000 entries. Degraded, never failed: the last copy, or none, still applies | That a list holds what its publisher means |
+| `devices` | With `devices`, no device's set is full: one is, at 16 learned IPv4 or 64 IPv6 addresses, and the device's rules miss what it sends from beyond them. Checked each minute. A set that can't be read is noted, not degraded. Degraded, never failed | That a device's MAC is still its own (a phone's random MAC can change: the Devices page shows it) |
 | `dns-tls` | With `dns.tls_forwarders`, at least one forwarder address answers a query over TLS, its certificate verified against its name, as the resolver asks it; each that doesn't is named, with why. Asked every 5 minutes and after each change. Degraded, never failed | That the forwarder's answers are right |
 | `dns-listen` | With the default resolver, it answers on each IPv4 address it listens on that the node holds: each served network's gateway address, VPN addresses it serves, and loopback. Each is asked, from that address, for `localhost.`, which the resolver answers itself. A pair's standby holds no gateway addresses, so it asks loopback alone. Asked every 5 minutes (every 30 seconds while an address is deaf), after each change, and when the node becomes master or backup, with a few tries over 15 seconds while the resolver restarts. Degraded, never failed | IPv6, and that names resolve upstream |
 | `ddns` | On the node that updates them (standalone, or the master), each dynamic DNS entry's last update succeeded, its address is public, and its names resolve to it. Degraded, never failed | That resolvers elsewhere have the new address yet |
@@ -1483,7 +1494,22 @@ previous image.
 If a run stops with one node on the new image (a failure after the
 handover, or a reboot during it), run `sparewall upgrade` again. A master
 that already runs the target upgrades only the standby and keeps the
-gateway addresses: no handover, no reboot of the master. Releases before
+gateway addresses: no handover, no reboot of the master. A standby that
+already runs it (a run that stopped after the standby's reboot) isn't
+staged again: the master checks it and hands over (#439).
+
+The gate waits for the standby to return on this node's configuration as
+it is then, so a change applied during the run doesn't fail it (#440). A
+gate that times out says what it was waiting for: the new image, the
+standby's health, its role, or the configuration. The roles are checked
+again just before the standby is told to reboot, and the standby refuses
+if it has become the master: if a failover happened during the download,
+nothing is rebooted, and the run says the roles moved (#454).
+
+**A held pair** (`cluster.hold`) has no master: neither node holds the
+gateway addresses. `sparewall upgrade` there upgrades the node it is run
+on, alone, with no handover; run it on each node. A scheduled window on a
+held pair is skipped and recorded on both nodes (#453). Releases before
 0.3.2 hand over and reboot the master regardless; with one of those as
 master, run `sudo bootc upgrade && sudo systemctl reboot` on the standby
 instead, which moves no addresses. The containers signature policy
@@ -1574,7 +1600,14 @@ standby first, then the handover) runs unchanged. Each window is tried
 once: when it opens, the node checks the channel and, if a newer image is
 there, starts the upgrade. It skips the window, and records why, unless:
 
-- health is `ok`: not degraded, so no unacknowledged SELinux denials;
+- health is `ok`, counting only the checks that bear on the node's
+  fitness (#452). A degraded `blocklists`, `dns-filters`, `devices`,
+  `tls`, `ddns`, `backup`, `upgrade`, `selinux`, `services` (degraded
+  only for the web UI and metrics units), `reach`, `ntp-nts`,
+  `log-forwarding` or `seed` doesn't skip a window: an outside
+  service's answer, the peer's fault seen from here, or, for SELinux
+  denials, a condition the upgrade may be what fixes. A failed check
+  always does;
 - no change waits for confirmation, and the pair is not held
   (`cluster.hold`);
 - in a pair, the two are in sync;
@@ -1660,4 +1693,13 @@ upgrading:
 ## Exit codes
 
 0 ok, 1 error, 2 usage, 3 validation failed, 4 conflict, 5 unreachable
-(including a pair peer), 6 permission denied.
+(including a pair peer), 6 permission denied, 7 degraded (`sparewall
+health --strict`).
+
+`sparewall health` exits 1 when the node has failed, and 0 when it is ok
+or degraded: keepalived's track script runs it, and a degraded node
+keeps the gateway addresses. `sparewall health --strict` also exits 7
+when degraded (working, but something needs attention), so a script or
+monitor can wait for a node, or a pair, to be fully ready: on a pair, it
+also exits 7 until the pair is in sync, including while a change is
+still being applied.
