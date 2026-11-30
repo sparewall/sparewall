@@ -1062,7 +1062,7 @@ where
                 message: format!("{ADMIN_PASSWORD} is removed with sparewall passwd --lock"),
             });
         }
-        let existed = with_core(&fw.core, &fw.events, move |c| c.secret_delete(&name)).await?;
+        let existed = with_core(&fw.core, &fw.events, move |c| c.secret_remove(&name)).await?;
         if !existed {
             return Err(FirewallError::NotSupported {
                 message: "no such secret".into(),
@@ -1209,11 +1209,18 @@ where
     async fn failover(
         &mut self,
         to: Option<String>,
+        allow_degraded: Option<bool>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<FailoverReply, FirewallError> {
-        crate::failover::failover(&fw.core, &fw.events, &fw.pair, to.as_deref())
-            .await
-            .map_err(|message| FirewallError::ApplyFailed { message })
+        crate::failover::failover(
+            &fw.core,
+            &fw.events,
+            &fw.pair,
+            to.as_deref(),
+            allow_degraded.unwrap_or(false),
+        )
+        .await
+        .map_err(|message| FirewallError::ApplyFailed { message })
     }
 }
 

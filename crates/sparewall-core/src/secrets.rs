@@ -40,6 +40,10 @@ pub struct SecretInfo {
 pub struct SharedSecret {
     pub info: SecretInfo,
     pub value: Vec<u8>,
+    /// A tombstone (#442): the secret was deleted at `info.version`, and
+    /// the peer deletes its older copy rather than sending it back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 pub fn name_ok(name: &str) -> bool {
@@ -177,23 +181,105 @@ impl<S: System> Coordinator<S> {
         }
     }
 
-    /// Store a secret (a new version if it exists).
+    /// Store a secret (a new version if it exists, or over its tombstone:
+    /// a secret set again after a delete continues from its version, so it
+    /// wins over the peer's older copy, #442).
     pub fn secret_set(
         &mut self,
         name: &str,
         value: &[u8],
         class: SecretClass,
     ) -> Result<SecretInfo, Error> {
-        let version = self.secret_info(name)?.map_or(1, |i| i.version + 1);
-        self.secret_put(
+        let had = self.secret_info(name)?.map_or(0, |i| i.version);
+        let gone = self.secret_tombstone(name)?.map_or(0, |i| i.version);
+        let info = self.secret_put(
             SecretInfo {
                 name: name.to_string(),
                 class,
-                version,
+                version: had.max(gone) + 1,
                 updated: jiff::Timestamp::now().to_string(),
             },
             value,
+        )?;
+        self.drop_tombstone(name);
+        Ok(info)
+    }
+
+    fn tombstones_dir(&self) -> PathBuf {
+        self.secrets_dir().join("removed")
+    }
+
+    /// A deleted cluster secret's tombstone, if there is one (#442).
+    pub fn secret_tombstone(&self, name: &str) -> Result<Option<SecretInfo>, Error> {
+        let p = self.tombstones_dir().join(format!("{name}.json"));
+        match fs::read(&p) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map(Some)
+                .map_err(|e| Error::Internal(format!("{}: {e}", p.display()))),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn secret_tombstones(&self) -> Vec<SecretInfo> {
+        let Ok(rd) = fs::read_dir(self.tombstones_dir()) else {
+            return vec![];
+        };
+        let mut out: Vec<SecretInfo> = rd
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+            .filter_map(|e| serde_json::from_slice(&fs::read(e.path()).ok()?).ok())
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    fn put_tombstone(&self, info: &SecretInfo) -> Result<(), Error> {
+        let dir = self.tombstones_dir();
+        fs::create_dir_all(&dir).map_err(|e| Error::Internal(format!("{}: {e}", dir.display())))?;
+        crate::store::write_atomic(
+            &dir.join(format!("{}.json", info.name)),
+            &serde_json::to_vec_pretty(info).expect("json"),
         )
+        .map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    fn drop_tombstone(&self, name: &str) {
+        let _ = fs::remove_file(self.tombstones_dir().join(format!("{name}.json")));
+    }
+
+    /// Delete a secret as `sparewall secret delete` does: a cluster secret
+    /// leaves a tombstone at the next version, which reaches the peer, so
+    /// the peer's copy doesn't come back (#442). Returns whether it existed.
+    pub fn secret_remove(&mut self, name: &str) -> Result<bool, Error> {
+        let Some(info) = self.secret_info(name)? else {
+            return Ok(false);
+        };
+        if info.class == SecretClass::Cluster {
+            self.put_tombstone(&SecretInfo {
+                version: info.version + 1,
+                updated: jiff::Timestamp::now().to_string(),
+                ..info
+            })?;
+        }
+        self.secret_delete(name)
+    }
+
+    /// The cluster secrets' names and versions, tombstones included, to
+    /// tell when they need sending again.
+    pub fn cluster_versions(&self) -> Result<Vec<(String, u64, bool)>, Error> {
+        let mut v: Vec<(String, u64, bool)> = self
+            .secret_list()?
+            .into_iter()
+            .filter(|i| i.class == SecretClass::Cluster)
+            .map(|i| (i.name, i.version, false))
+            .chain(
+                self.secret_tombstones()
+                    .into_iter()
+                    .map(|i| (i.name, i.version, true)),
+            )
+            .collect();
+        v.sort();
+        Ok(v)
     }
 
     fn secret_put(&mut self, info: SecretInfo, value: &[u8]) -> Result<SecretInfo, Error> {
@@ -233,10 +319,27 @@ impl<S: System> Coordinator<S> {
             if info.class == SecretClass::Cluster
                 && let Some(value) = self.secret_get(&info.name)?
             {
-                out.push(SharedSecret { info, value });
+                out.push(SharedSecret {
+                    info,
+                    value,
+                    removed: false,
+                });
             }
         }
         Ok(out)
+    }
+
+    /// Tombstones of deleted cluster secrets, to send to a peer that reads
+    /// them (protocol 4, #442).
+    pub fn cluster_tombstones(&self) -> Vec<SharedSecret> {
+        self.secret_tombstones()
+            .into_iter()
+            .map(|info| SharedSecret {
+                info,
+                value: vec![],
+                removed: true,
+            })
+            .collect()
     }
 
     /// Store cluster secrets from the peer, keeping newer local versions.
@@ -249,21 +352,56 @@ impl<S: System> Coordinator<S> {
             if s.info.class != SecretClass::Cluster {
                 continue;
             }
+            // One that can't be stored doesn't stop the rest (#442).
+            let name = s.info.name.clone();
+            match self.receive_secret(s) {
+                Ok(true) => changed.push(name),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(secret = name, error = %e, "cannot store the peer's secret")
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// One secret from the peer; whether it changed anything here.
+    fn receive_secret(&mut self, s: SharedSecret) -> Result<bool, Error> {
+        let have = self.secret_info(&s.info.name)?;
+        let gone = self.secret_tombstone(&s.info.name)?;
+        if s.removed {
+            // The peer deleted it: delete an older copy here, and keep the
+            // newest tombstone either way.
+            if gone.as_ref().is_some_and(|g| g.version >= s.info.version) {
+                return Ok(false);
+            }
+            if have.as_ref().is_some_and(|h| h.version >= s.info.version) {
+                // Set again here since: this node's value wins.
+                return Ok(false);
+            }
+            self.put_tombstone(&s.info)?;
+            return self.secret_delete(&s.info.name);
+        }
+        // Deleted here at or after this version: it doesn't come back.
+        if gone.as_ref().is_some_and(|g| g.version >= s.info.version) {
+            return Ok(false);
+        }
+        {
             // A token's record and an ordinary secret by the same
             // `token.<name>` (#398) never replace each other, whatever
             // their versions: each node keeps its own, and the token's
             // reconciliation leaves the ordinary one alone.
             if s.info.name.starts_with(crate::tokens::TOKEN_PREFIX)
-                && let Some(have) = self.secret_get(&s.info.name)?
-                && crate::tokens::is_token_record(&have) != crate::tokens::is_token_record(&s.value)
+                && let Some(mine) = self.secret_get(&s.info.name)?
+                && crate::tokens::is_token_record(&mine) != crate::tokens::is_token_record(&s.value)
             {
                 tracing::warn!(
                     secret = s.info.name,
                     "the peer's secret and this node's by that name differ in kind (an API token's record and an ordinary secret): kept this node's"
                 );
-                continue;
+                return Ok(false);
             }
-            let take = match self.secret_info(&s.info.name)? {
+            let take = match have {
                 None => true,
                 Some(have) if have.version < s.info.version => true,
                 Some(have) if have.version == s.info.version && s.info.updated < have.updated => {
@@ -272,11 +410,12 @@ impl<S: System> Coordinator<S> {
                 _ => false,
             };
             if take {
-                changed.push(s.info.name.clone());
+                let name = s.info.name.clone();
                 self.secret_put(s.info, &s.value)?;
+                self.drop_tombstone(&name);
             }
+            Ok(take)
         }
-        Ok(changed)
     }
 
     /// Store the identity's seeded password hash as the admin password,
