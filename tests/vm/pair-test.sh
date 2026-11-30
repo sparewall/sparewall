@@ -586,6 +586,12 @@ wait_for 120 "fw2 in sync after the restart" in_sync fw2
 sleep 75
 fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
 [ "$fetches" = 2 ] || fail "after a cold start the list was fetched $((fetches - 1)) times, not once: $(cat "$BL/http.log")"
+# The master with no copy takes its peer's (#432): after a role swap the
+# old master may hold the only one. No fetch for it.
+at fw1 'sudo rm -f /var/lib/sparewall/blocklists/*.list && sudo nft flush set inet sparewall bl_test_4'
+wait_for 150 "fw1 (master) to take fw2's copy" bl_holds fw1
+fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
+[ "$fetches" = 2 ] || fail "the master fetched the list rather than take its peer's copy: $(cat "$BL/http.log")"
 
 vpn_before_loss
 log "failover"

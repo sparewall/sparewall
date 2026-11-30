@@ -390,10 +390,20 @@ impl PeerInterface {
     /// `sparewall failover` run on the backup, the caller: hand it the
     /// gateway addresses if it is fit to take them. Returns once the
     /// handover has started (`crate::failover::start_for_peer`).
-    async fn failover(&mut self, to: String) -> Result<FailoverReply, PeerError> {
-        crate::failover::start_for_peer(&self.core, &self.events, &self.pair, &to)
-            .await
-            .map_err(|message| PeerError::Rejected { message })
+    async fn failover(
+        &mut self,
+        to: String,
+        allow_degraded: Option<bool>,
+    ) -> Result<FailoverReply, PeerError> {
+        crate::failover::start_for_peer(
+            &self.core,
+            &self.events,
+            &self.pair,
+            &to,
+            allow_degraded.unwrap_or(false),
+        )
+        .await
+        .map_err(|message| PeerError::Rejected { message })
     }
 
     /// An upgrade started on the backup: run it here, the master, and

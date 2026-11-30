@@ -1202,11 +1202,18 @@ where
     async fn failover(
         &mut self,
         to: Option<String>,
+        allow_degraded: Option<bool>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<FailoverReply, FirewallError> {
-        crate::failover::failover(&fw.core, &fw.events, &fw.pair, to.as_deref())
-            .await
-            .map_err(|message| FirewallError::ApplyFailed { message })
+        crate::failover::failover(
+            &fw.core,
+            &fw.events,
+            &fw.pair,
+            to.as_deref(),
+            allow_degraded.unwrap_or(false),
+        )
+        .await
+        .map_err(|message| FirewallError::ApplyFailed { message })
     }
 }
 

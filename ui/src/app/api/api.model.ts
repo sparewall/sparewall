@@ -1153,6 +1153,7 @@ export interface Calls {
   /** Move a pair's gateway addresses to `to` (default: the node with the higher VRRP priority). Returns when the move is done, or why it did not happen. */
   "org.sparewall.Cluster.Failover": {
     parameters: {
+      "allow_degraded"?: boolean | null;
       "to"?: string | null;
     };
     reply: {
