@@ -4485,3 +4485,26 @@ fn one_bad_secret_doesnt_stop_the_rest() {
     let changed = b.c.receive_secrets(vec![s("bad/name"), s("good")]).unwrap();
     assert_eq!(changed, ["good"]);
 }
+
+/// #441: the deciding node is gone for good while its sync-link change is
+/// in doubt here. `sparewall sync --from` this node keeps it here, on the
+/// new link, even while the node was looking for its peer on the old one.
+#[test]
+fn an_in_doubt_change_is_kept_here_when_the_peer_is_gone() {
+    for trying_old in [false, true] {
+        let (_a, mut b) = moving_link(0);
+        b.c.confirm_received(2).unwrap();
+        if trying_old {
+            b.c.alternate_in_doubt().unwrap();
+            assert!(b.c.in_doubt().unwrap().is_some_and(|(_, _, old)| old));
+        }
+        b.c.keep_in_doubt_here().unwrap();
+        assert!(b.c.in_doubt().unwrap().is_none(), "{trying_old}");
+        assert_eq!(at(&b), (2, 2, false), "{trying_old}");
+        let net = format!("{:?}", b.c.system().network);
+        assert!(
+            net.contains("10.255.1.2/30"),
+            "on the new link: {trying_old}"
+        );
+    }
+}
