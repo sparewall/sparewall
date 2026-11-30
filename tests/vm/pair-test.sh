@@ -588,8 +588,16 @@ fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
 [ "$fetches" = 2 ] || fail "after a cold start the list was fetched $((fetches - 1)) times, not once: $(cat "$BL/http.log")"
 # The master with no copy takes its peer's (#432): after a role swap the
 # old master may hold the only one. No fetch for it.
-at fw1 'sudo rm -f /var/lib/sparewall/blocklists/*.list && sudo nft flush set inet sparewall bl_test_4'
-wait_for 150 "fw1 (master) to take fw2's copy" bl_holds fw1
+# (The glob is root's: the directory isn't readable otherwise.) The copy
+# comes back on fw1 with fw2's fetch time, and the list is loaded.
+bl_time() { at "$1" "sudo sh -c 'stat -c %Y /var/lib/sparewall/blocklists/*.list'" 2>/dev/null; }
+t2=$(bl_time fw2)
+[ -n "$t2" ] || fail "fw2 has no copy of the list to give"
+at fw1 "sudo sh -c 'rm -f /var/lib/sparewall/blocklists/*.list'"
+[ -z "$(bl_time fw1)" ] || fail "fw1's copy wasn't removed"
+taken() { [ "$(bl_time fw1)" = "$t2" ]; }
+wait_for 150 "fw1 (master) to take fw2's copy" taken
+wait_for 90 "fw1 to load it" bl_holds fw1
 fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
 [ "$fetches" = 2 ] || fail "the master fetched the list rather than take its peer's copy: $(cat "$BL/http.log")"
 
