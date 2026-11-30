@@ -1799,9 +1799,9 @@ fn device_chains(doc: &Document, sc: &mut Script) {
     let mut inside: Vec<String> = doc
         .networks
         .iter()
-        .filter(|(n, net)| {
-            net.role != NetworkRole::Wan && doc.cluster.sync_network.as_deref() != Some(n.as_str())
-        })
+        // Not the WAN, and not a sync network of its own; a sync network
+        // shared with the LAN (two-NIC pairs, #177) is the LAN, and learns.
+        .filter(|(_, net)| !matches!(net.role, NetworkRole::Wan | NetworkRole::Sync))
         .filter_map(|(n, _)| doc.network_iface(n).map(str::to_string))
         .collect();
     inside.sort();
