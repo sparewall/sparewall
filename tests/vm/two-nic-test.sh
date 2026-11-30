@@ -706,6 +706,16 @@ if ns tclient ping -6 -c 2 -W 2 -I "$tmp6" 2001:db8:ffff::1 >/dev/null 2>&1; the
     fail "the device's new address $tmp6 reached the ISP past its rule"
 fi
 dev_set 6 | grep -q "$tmp6" || fail "the device's new address $tmp6 wasn't learned: $(dev_set 6)"
+# What the node reports (#365): the device with what it learned, and
+# what it sees, the client by its MAC, named as the device, from its lease.
+at fw1 'sudo sparewall devices -o json' > devices.json
+jq -e --arg a "$c4" --arg t "$tmp6" '.[] | select(.name == "tablet")
+    | (.learned | index($a)) and (.learned | index($t))' devices.json >/dev/null \
+    || fail "sparewall devices doesn't list what the device learned: $(cat devices.json)"
+at fw1 'sudo sparewall devices --discovered -o json' > discovered.json
+jq -e --arg m "$cmac" '.[] | select(.mac == $m)
+    | .device == "tablet" and (.sources | index("lease")) and .network == "lan"' discovered.json >/dev/null \
+    || fail "sparewall devices --discovered doesn't show the client: $(cat discovered.json)"
 ns tclient ip -6 addr del "$tmp6/64" dev eth0
 jq -n '{devices: null, policy: {"lan->wan": {rules: {"no-tablet": null}}}}' | at fw1 'cat > /tmp/dev.json'
 at fw1 'sudo sparewall merge -f /tmp/dev.json --confirm 0' >/dev/null

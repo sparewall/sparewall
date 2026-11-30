@@ -111,6 +111,8 @@ pub fn needed(method: &str) -> Option<Need> {
         | "org.sparewall.Diagnostics.Hits"
         | "org.sparewall.Diagnostics.FollowHits"
         | "org.sparewall.Diagnostics.Neighbours"
+        | "org.sparewall.Diagnostics.Discovered"
+        | "org.sparewall.Diagnostics.Devices"
         | "org.sparewall.Diagnostics.Routes" => Viewer,
         "org.sparewall.Firewall.Apply"
         | "org.sparewall.Firewall.Merge"

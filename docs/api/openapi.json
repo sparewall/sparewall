@@ -3151,6 +3151,120 @@
         ],
         "type": "object"
       },
+      "org.sparewall.Diagnostics.DeviceState": {
+        "additionalProperties": false,
+        "description": "A device of the document (#365), with the addresses the firewall matches it by now.",
+        "properties": {
+          "error": {
+            "description": "A set of it couldn't be read (not loaded yet, or nft failed): what it learned is then unknown, not empty.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fixed": {
+            "description": "Its fixed addresses, and its reservation's.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "full": {
+            "description": "A set of it is full: addresses it sends from beyond the limit aren't learned, and its rules don't match them.",
+            "type": "boolean"
+          },
+          "learned": {
+            "description": "The addresses learned from its packets, each for an hour after the last.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "macs": {
+            "description": "Lower case: its own and its reservation's.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "macs",
+          "fixed",
+          "learned",
+          "full"
+        ],
+        "type": "object"
+      },
+      "org.sparewall.Diagnostics.DiscoveredDevice": {
+        "additionalProperties": false,
+        "description": "Something the node sees on an inside network (#365), by its MAC, to name as a device: from DHCP leases, reservations and the neighbour table.",
+        "properties": {
+          "device": {
+            "description": "The device that already names this MAC, if one does.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hostname": {
+            "description": "The name it gave in its DHCP request, or its reservation's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ipv4": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ipv6": {
+            "description": "Global addresses only: link-local ones say nothing.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mac": {
+            "description": "Lower case.",
+            "type": "string"
+          },
+          "network": {
+            "description": "The network it was seen on.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reservation": {
+            "description": "Its DHCP reservation, `<network>/<name>`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sources": {
+            "description": "Where it was seen: `lease`, `reservation`, `neighbour`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "mac",
+          "ipv4",
+          "ipv6",
+          "sources"
+        ],
+        "type": "object"
+      },
       "org.sparewall.Diagnostics.LogEntry": {
         "additionalProperties": false,
         "description": "One journal entry of Sparewall's own units.",
@@ -4230,6 +4344,113 @@
           "org.sparewall.Diagnostics"
         ],
         "x-sparewall-role": "admin"
+      }
+    },
+    "/call/org.sparewall.Diagnostics.Devices": {
+      "post": {
+        "description": "The document's devices (#365), with the addresses each is matched by now: fixed, and learned from its packets.",
+        "operationId": "Diagnostics.Devices",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {},
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "devices": {
+                      "items": {
+                        "$ref": "#/components/schemas/org.sparewall.Diagnostics.DeviceState"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "devices"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The reply."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The document's devices (#365), with the addresses each is matched by now: fixed, and learned from its packets.",
+        "tags": [
+          "org.sparewall.Diagnostics"
+        ],
+        "x-sparewall-role": "viewer"
+      }
+    },
+    "/call/org.sparewall.Diagnostics.Discovered": {
+      "post": {
+        "description": "What this node sees on its inside networks, by MAC (#365), to name as devices: from DHCP leases, reservations and the neighbour table, each marked with the device that already names it.",
+        "operationId": "Diagnostics.Discovered",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "network": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "devices": {
+                      "items": {
+                        "$ref": "#/components/schemas/org.sparewall.Diagnostics.DiscoveredDevice"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "devices"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The reply."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "What this node sees on its inside networks, by MAC (#365), to name as devices: from DHCP leases, reservations and the neighbour table, each marked with the device that already names it.",
+        "tags": [
+          "org.sparewall.Diagnostics"
+        ],
+        "x-sparewall-role": "viewer"
       }
     },
     "/call/org.sparewall.Diagnostics.FollowHits": {
