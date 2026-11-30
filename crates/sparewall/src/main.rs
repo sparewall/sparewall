@@ -936,6 +936,12 @@ fn or_dash(v: &Option<String>) -> String {
     v.clone().unwrap_or_else(|| "-".into())
 }
 
+/// Whether a node's sync state is ready for `--strict`: on its own, or in
+/// sync with its peer.
+fn pair_ready(state: &str) -> bool {
+    matches!(state, "standalone" | "in-sync")
+}
+
 /// `sparewall health`'s exit code for a level, if not 0: 1 when failed,
 /// as keepalived's track script needs (a degraded node keeps the gateway
 /// addresses). With `strict`, degraded too, with a code of its own so a
@@ -1665,6 +1671,18 @@ impl App {
                         code,
                         message: String::new(),
                     });
+                }
+                // Ready means a pair in sync, too: a change being applied
+                // is ok for health, but not ready yet (review of #431).
+                if strict {
+                    let s = self.conn().await?.status().await??;
+                    let state = s.sync["state"].as_str().unwrap_or_default().to_string();
+                    if !pair_ready(&state) {
+                        return Err(Fail {
+                            code: 7,
+                            message: format!("the pair is not in sync: {state}"),
+                        });
+                    }
                 }
             }
             Cmd::History { limit } => {
@@ -2886,6 +2904,32 @@ mod tests {
         fingerprint, hash_password, hit_line, neighbour_table, node_only, parse_size, paste_slip,
         query_table, route_table,
     };
+
+    /// `sparewall health`'s exit codes, and what `--strict` calls ready.
+    #[test]
+    fn health_exits_by_level() {
+        use super::{health_exit, pair_ready};
+        // As before: only failed is non-zero (keepalived's track script).
+        assert_eq!(health_exit("ok", false), None);
+        assert_eq!(health_exit("degraded", false), None);
+        assert_eq!(health_exit("failed", false), Some(1));
+        // --strict: degraded too, with its own code.
+        assert_eq!(health_exit("ok", true), None);
+        assert_eq!(health_exit("degraded", true), Some(7));
+        assert_eq!(health_exit("failed", true), Some(1));
+        // Ready: on its own, or in sync; not while a change is applied.
+        assert!(pair_ready("in-sync") && pair_ready("standalone"));
+        for s in [
+            "applying",
+            "peer-behind",
+            "local-behind",
+            "diverged",
+            "peer-unreachable",
+            "",
+        ] {
+            assert!(!pair_ready(s), "{s}");
+        }
+    }
     use clap::Parser;
 
     #[test]

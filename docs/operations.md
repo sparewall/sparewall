@@ -1653,5 +1653,6 @@ health --strict`).
 or degraded: keepalived's track script runs it, and a degraded node
 keeps the gateway addresses. `sparewall health --strict` also exits 7
 when degraded (working, but something needs attention), so a script or
-monitor can wait for a node, or a pair, to be fully ready: on a pair,
-"in sync with the peer" is one of the checks.
+monitor can wait for a node, or a pair, to be fully ready: on a pair, it
+also exits 7 until the pair is in sync, including while a change is
+still being applied.
