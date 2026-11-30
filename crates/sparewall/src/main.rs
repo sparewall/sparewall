@@ -92,7 +92,7 @@ enum Output {
     name = "sparewall",
     version = sparewall_core::VERSION,
     about = "Manage a Sparewall firewall",
-    after_help = "Exit codes: 0 ok, 1 error, 2 usage, 3 validation failed, 4 conflict, 5 unreachable, 6 permission denied\n\nWith SPAREWALL_TOKEN set to an API token, the CLI uses the restricted socket (/run/sparewall-api/org.sparewall.Api) with that token's role, so it needs no root."
+    after_help = "Exit codes: 0 ok, 1 error, 2 usage, 3 validation failed, 4 conflict, 5 unreachable, 6 permission denied, 7 degraded (sparewall health --strict)\n\nWith SPAREWALL_TOKEN set to an API token, the CLI uses the restricted socket (/run/sparewall-api/org.sparewall.Api) with that token's role, so it needs no root."
 )]
 struct Cli {
     /// Coordinator socket (local use) [default: /run/sparewall/org.sparewall.Firewall].
@@ -200,10 +200,16 @@ enum Cmd {
     },
     /// Node, generation, links and health.
     Status,
-    /// Health level and checks.
+    /// Health level and checks. Exits 1 when failed; with --strict, also
+    /// 7 when degraded.
     Health {
         #[arg(short, long)]
         verbose: bool,
+        /// Exit 7 when degraded too, not only 1 when failed: for a script
+        /// or monitor that wants the node fully ready. (keepalived's track
+        /// script doesn't pass it: a degraded node keeps the gateway.)
+        #[arg(long)]
+        strict: bool,
         #[command(subcommand)]
         cmd: Option<HealthCmd>,
     },
@@ -930,6 +936,18 @@ fn or_dash(v: &Option<String>) -> String {
     v.clone().unwrap_or_else(|| "-".into())
 }
 
+/// `sparewall health`'s exit code for a level, if not 0: 1 when failed,
+/// as keepalived's track script needs (a degraded node keeps the gateway
+/// addresses). With `strict`, degraded too, with a code of its own so a
+/// script or monitor can tell it from ok and from failed.
+fn health_exit(level: &str, strict: bool) -> Option<u8> {
+    match level {
+        "failed" => Some(1),
+        "degraded" if strict => Some(7),
+        _ => None,
+    }
+}
+
 fn neighbour_table(ns: &[Neighbour]) -> String {
     let mut rows = vec![vec![
         "NETWORK".to_string(),
@@ -1625,7 +1643,11 @@ impl App {
                 self.conn().await?.ack_health(&check).await??;
                 println!("acknowledged {check}");
             }
-            Cmd::Health { verbose, cmd: None } => {
+            Cmd::Health {
+                verbose,
+                strict,
+                cmd: None,
+            } => {
                 let h = self.conn().await?.health(Some(verbose)).await??;
                 match self.output {
                     Some(Output::Json) | Some(Output::Yaml) => {
@@ -1638,9 +1660,9 @@ impl App {
                         }
                     }
                 }
-                if h.level == "failed" {
+                if let Some(code) = health_exit(&h.level, strict) {
                     return Err(Fail {
-                        code: 1,
+                        code,
                         message: String::new(),
                     });
                 }

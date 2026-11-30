@@ -1646,4 +1646,12 @@ upgrading:
 ## Exit codes
 
 0 ok, 1 error, 2 usage, 3 validation failed, 4 conflict, 5 unreachable
-(including a pair peer), 6 permission denied.
+(including a pair peer), 6 permission denied, 7 degraded (`sparewall
+health --strict`).
+
+`sparewall health` exits 1 when the node has failed, and 0 when it is ok
+or degraded: keepalived's track script runs it, and a degraded node
+keeps the gateway addresses. `sparewall health --strict` also exits 7
+when degraded (working, but something needs attention), so a script or
+monitor can wait for a node, or a pair, to be fully ready: on a pair,
+"in sync with the peer" is one of the checks.
