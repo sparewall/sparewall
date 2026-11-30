@@ -765,17 +765,24 @@ where
         };
         // Not while a change waits for confirmation here (#415): giving it
         // to the peer, or taking the peer's over it, would outlive its
-        // window.
-        if let Some(id) = with_core(&fw.core, &fw.events, |c| {
-            Ok(c.state()?.pending.map(|p| p.id))
-        })
-        .await?
-        {
+        // window. Except the peer's sync-link change, in doubt here: only
+        // the peer can decide it, and sync is the way out when the peer is
+        // gone or replaced (#441). Taking the peer's configuration replaces
+        // it; giving this node's keeps it here first, as this node runs it.
+        let pending = with_core(&fw.core, &fw.events, |c| Ok(c.state()?.pending)).await?;
+        let in_doubt = pending
+            .as_ref()
+            .is_some_and(|p| p.link_change && p.prepared);
+        if let Some(p) = pending.as_ref().filter(|_| !in_doubt) {
             return Err(FirewallError::NotSupported {
                 message: format!(
-                    "generation {id} is waiting for confirmation here: confirm it, or let it revert, then sync"
+                    "generation {} is waiting for confirmation here: confirm it, or let it revert, then sync",
+                    p.id
                 ),
             });
+        }
+        if in_doubt && from_node == node {
+            with_core(&fw.core, &fw.events, |c| c.keep_in_doubt_here()).await?;
         }
         let result = if from_node == peer {
             crate::peer::take_from_peer(&fw.core, &fw.events).await
