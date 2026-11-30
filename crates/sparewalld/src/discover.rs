@@ -179,6 +179,131 @@ pub fn discovered(
     out
 }
 
+/// Every device's state, from its sets as nft lists them now.
+pub async fn device_states(doc: &Document) -> Vec<sparewall_api::DeviceState> {
+    let mut out = Vec::new();
+    for (name, d) in &doc.devices {
+        let (s4, s6) = sparewall_config::devices::set_names(name);
+        let mut sets: Vec<Result<serde_json::Value, String>> = Vec::new();
+        for s in [s4, s6] {
+            let o = tokio::process::Command::new("nft")
+                .args([
+                    "-j",
+                    "list",
+                    "set",
+                    "inet",
+                    sparewall_render::nft::TABLE,
+                    &s,
+                ])
+                .output()
+                .await;
+            sets.push(match o {
+                Err(e) => Err(format!("{s}: {e}")),
+                Ok(o) if !o.status.success() => Err(format!(
+                    "{s}: {}",
+                    String::from_utf8_lossy(&o.stderr)
+                        .lines()
+                        .next()
+                        .unwrap_or("nft failed")
+                )),
+                Ok(o) => serde_json::from_slice(&o.stdout).map_err(|e| format!("{s}: {e}")),
+            });
+        }
+        out.push(device_state(
+            doc,
+            name,
+            d,
+            [
+                sets[0].as_ref().map_err(String::as_str),
+                sets[1].as_ref().map_err(String::as_str),
+            ],
+        ));
+    }
+    out
+}
+
+/// The `devices` health check (#365): degraded while a device's set is
+/// full, as its rules then miss the addresses it couldn't learn. A set
+/// that can't be read is noted, not degraded: it's usually a moment
+/// around an apply. No devices, no check.
+pub fn assess(states: &[sparewall_api::DeviceState]) -> Vec<sparewall_core::health::Check> {
+    use sparewall_core::health::{Check, Level};
+    if states.is_empty() {
+        return vec![];
+    }
+    let full: Vec<&str> = states
+        .iter()
+        .filter(|s| s.full)
+        .map(|s| s.name.as_str())
+        .collect();
+    let unread: Vec<&str> = states
+        .iter()
+        .filter(|s| s.error.is_some())
+        .map(|s| s.name.as_str())
+        .collect();
+    let n = states.len();
+    let mut msg = if full.is_empty() {
+        format!("{n} device{}", if n == 1 { "" } else { "s" })
+    } else {
+        format!(
+            "full, so its rules miss what it sends beyond the limit: {}",
+            full.join(", ")
+        )
+    };
+    if !unread.is_empty() {
+        msg.push_str(&format!("; can't read the sets of {}", unread.join(", ")));
+    }
+    let level = if full.is_empty() {
+        Level::Ok
+    } else {
+        Level::Degraded
+    };
+    vec![Check::new(CHECK, level, msg)]
+}
+
+pub const CHECK: &str = "devices";
+
+/// Keeps the `devices` check current: each minute, and after an apply.
+pub async fn devices_loop(
+    core: crate::Core,
+    events: tokio::sync::broadcast::Sender<serde_json::Value>,
+) {
+    let mut rx = events.subscribe();
+    loop {
+        let doc = crate::service::with_core_raw(&core, &events, |c| c.active_document())
+            .await
+            .ok()
+            .flatten();
+        let states = match &doc {
+            Some(d) => device_states(d).await,
+            None => vec![],
+        };
+        let checks = assess(&states);
+        let _ = crate::service::with_core_raw(&core, &events, move |c| {
+            c.set_named_checks(CHECK, checks);
+            Ok(())
+        })
+        .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                match rx.recv().await {
+                    Ok(v)
+                        if ["applied", "rolled-back"]
+                            .contains(&v["type"].as_str().unwrap_or_default()) =>
+                    {
+                        return;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        std::future::pending::<()>().await
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+    }
+}
+
 /// A device's state from its sets' listings (`nft -j list set`), IPv4
 /// and IPv6: what is learned is what isn't fixed; a set is full at its
 /// learning limit.
@@ -219,6 +344,34 @@ pub fn device_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `devices` check: none without devices, degraded only while a
+    /// set is full, an unreadable set noted.
+    #[test]
+    fn devices_check_degrades_only_when_full() {
+        use sparewall_core::health::Level;
+        let st = |name: &str, full: bool, error: Option<&str>| sparewall_api::DeviceState {
+            name: name.into(),
+            macs: vec![],
+            fixed: vec![],
+            learned: vec![],
+            full,
+            error: error.map(String::from),
+        };
+        assert!(assess(&[]).is_empty());
+        let c = &assess(&[st("tv", false, None)])[0];
+        assert_eq!((c.level, c.message.as_str()), (Level::Ok, "1 device"));
+        let c = &assess(&[st("tv", false, Some("nft failed")), st("nas", false, None)])[0];
+        assert_eq!(c.level, Level::Ok);
+        assert!(
+            c.message.contains("can't read the sets of tv"),
+            "{}",
+            c.message
+        );
+        let c = &assess(&[st("tv", true, None), st("nas", false, None)])[0];
+        assert_eq!(c.level, Level::Degraded);
+        assert!(c.message.ends_with(": tv"), "{}", c.message);
+    }
 
     const CSV: &str = "address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context,pool_id
 192.0.2.100,AA:BB:CC:DD:EE:01,,3600,2000,1,0,0,tablet,0,,0
