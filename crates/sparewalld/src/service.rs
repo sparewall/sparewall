@@ -1673,46 +1673,7 @@ where
         let Some(doc) = doc else {
             return Ok(DevicesReply { devices: vec![] });
         };
-        let mut out = Vec::new();
-        for (name, d) in &doc.devices {
-            let (s4, s6) = sparewall_config::devices::set_names(name);
-            let mut sets: Vec<Result<Value, String>> = Vec::new();
-            for s in [s4, s6] {
-                let o = tokio::process::Command::new("nft")
-                    .args([
-                        "-j",
-                        "list",
-                        "set",
-                        "inet",
-                        sparewall_render::nft::TABLE,
-                        &s,
-                    ])
-                    .output()
-                    .await;
-                sets.push(match o {
-                    Err(e) => Err(format!("{s}: {e}")),
-                    Ok(o) if !o.status.success() => Err(format!(
-                        "{s}: {}",
-                        String::from_utf8_lossy(&o.stderr)
-                            .lines()
-                            .next()
-                            .unwrap_or("nft failed")
-                    )),
-                    Ok(o) => {
-                        serde_json::from_slice::<Value>(&o.stdout).map_err(|e| format!("{s}: {e}"))
-                    }
-                });
-            }
-            out.push(crate::discover::device_state(
-                &doc,
-                name,
-                d,
-                [
-                    sets[0].as_ref().map_err(String::as_str),
-                    sets[1].as_ref().map_err(String::as_str),
-                ],
-            ));
-        }
+        let out = crate::discover::device_states(&doc).await;
         Ok(DevicesReply { devices: out })
     }
 
