@@ -103,6 +103,14 @@ sparewall token list
 sparewall token revoke prometheus
 ```
 
+On a pair, cluster secrets follow the pair: a new version set on either
+node reaches the other. A delete does too: `sparewall secret delete`
+leaves a record at the next version, so the peer deletes its copy rather
+than sending it back, and a secret set again after a delete continues
+from that version, so a rotation done as delete-then-set holds on both
+nodes (#442). Until both nodes run 0.10.0, a delete reaches only the node
+it was made on.
+
 A secret cannot be read back, so `secret set` helps you check what you
 stored. At a prompt it asks twice (`--no-confirm` asks once). It warns
 about a carriage return or whitespace at either end of the value, which
@@ -293,6 +301,18 @@ The UI has these pages:
     firewall itself sends.
   - Selecting a pair edits its policy. Edits to several pairs are
     reviewed and applied together.
+- **Devices:** the document's devices (#365), each with what
+  identifies it and the addresses the firewall matches it by now, as
+  `sparewall devices` lists them, and whether a set is full.
+  - Below them, what the node sees on its inside networks (DHCP leases,
+    reservations, the neighbour table), as `sparewall devices
+    --discovered` lists it. An operator adds one as a device without
+    typing anything: the name comes from its hostname, and it is matched
+    by its reservation, or else its MAC.
+  - A MAC no device names, whose hostname is a device's name, is
+    probably that device after its MAC changed (a phone's random MAC
+    reset): one button adds the MAC to it.
+  - Edits are reviewed and applied together, as in the editor.
 - **VPN:** each instance's peers. An admin can read a peer's WireGuard configuration, as `sparewall vpn client-config` prints it, on any of the instance's ports: shown only when asked (each read is logged with who asked), offered as a `.conf` file and, for a remote-access peer, a QR code drawn in the browser.
 - **Users, API tokens and Secrets:** for admins. Secrets lists each secret's name, version and the settings that reference it, never its value. It adds, replaces and deletes secrets (a delete names the settings still using one), and sets and checks the backup password, as `sparewall backup --check-password` does. A value is typed twice, hidden. Credentials of several `KEY=value` lines go in a textarea, shown as you type (Shift+Enter in the hidden value switches to it), or are read from a file, unseen. The dialog says which lines a setting expects.
   - A new password is hashed in the browser, as `sparewall user passwd`
@@ -676,6 +696,8 @@ policy:
 - **Learning:** on an inside network the firewall sees the device's frames (a port, a VLAN, a bond), each address the device sends from joins the device's set for an hour after its last packet. The first packet from a new address is learned before any rule looks at it, so a rule matches from the start, both ways: traffic from the device, and replies and downloads to it.
 - **Without a MAC to learn from:** a device on a WireGuard network, or behind another router, is matched by its fixed `addresses` only.
 - **Limits:** a device learns at most 16 IPv4 and 64 IPv6 addresses at a time, on top of its fixed ones. One that sends from more is counted (`device:<name>:full` in the ruleset's counters) and its extra addresses aren't matched.
+- **What it's matched by now:** `sparewall devices` lists each device with its MACs, its fixed addresses, and the addresses it has been seen sending from, and says when a device's set is full.
+- **Finding a device to name:** `sparewall devices --discovered` lists what the node sees on its inside networks, by MAC: from DHCP leases (with the hostname the device gave), reservations, and the neighbour table, which also shows devices with static addresses and their IPv6 addresses. Each entry says which device already names it, if one does. `--network` narrows it to one network.
 - **After a change is applied,** the learned addresses start over, and each device is learned again from its next packet.
 - **Not access control against a hostile device:** another device on the same network can send with a device's MAC or address. A per-device rule is no stronger than an address rule, and a device can't be a `management.sources` entry.
 
@@ -1469,7 +1491,22 @@ previous image.
 If a run stops with one node on the new image (a failure after the
 handover, or a reboot during it), run `sparewall upgrade` again. A master
 that already runs the target upgrades only the standby and keeps the
-gateway addresses: no handover, no reboot of the master. Releases before
+gateway addresses: no handover, no reboot of the master. A standby that
+already runs it (a run that stopped after the standby's reboot) isn't
+staged again: the master checks it and hands over (#439).
+
+The gate waits for the standby to return on this node's configuration as
+it is then, so a change applied during the run doesn't fail it (#440). A
+gate that times out says what it was waiting for: the new image, the
+standby's health, its role, or the configuration. The roles are checked
+again just before the standby is told to reboot, and the standby refuses
+if it has become the master: if a failover happened during the download,
+nothing is rebooted, and the run says the roles moved (#454).
+
+**A held pair** (`cluster.hold`) has no master: neither node holds the
+gateway addresses. `sparewall upgrade` there upgrades the node it is run
+on, alone, with no handover; run it on each node. A scheduled window on a
+held pair is skipped and recorded on both nodes (#453). Releases before
 0.3.2 hand over and reboot the master regardless; with one of those as
 master, run `sudo bootc upgrade && sudo systemctl reboot` on the standby
 instead, which moves no addresses. The containers signature policy
@@ -1646,4 +1683,13 @@ upgrading:
 ## Exit codes
 
 0 ok, 1 error, 2 usage, 3 validation failed, 4 conflict, 5 unreachable
-(including a pair peer), 6 permission denied.
+(including a pair peer), 6 permission denied, 7 degraded (`sparewall
+health --strict`).
+
+`sparewall health` exits 1 when the node has failed, and 0 when it is ok
+or degraded: keepalived's track script runs it, and a degraded node
+keeps the gateway addresses. `sparewall health --strict` also exits 7
+when degraded (working, but something needs attention), so a script or
+monitor can wait for a node, or a pair, to be fully ready: on a pair, it
+also exits 7 until the pair is in sync, including while a change is
+still being applied.

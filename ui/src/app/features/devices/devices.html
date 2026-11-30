@@ -1,0 +1,185 @@
+<header class="page-header">
+  <h1>Devices</h1>
+  @if (current.hasValue()) {
+    <span class="generation">Generation {{ current.value().generation.id }}</span>
+  }
+  <span class="spacer"></span>
+  @if (session.can('operator')) {
+    <button matButton type="button" [disabled]="busy()" (click)="add()">
+      <mat-icon>add</mat-icon>
+      Add device
+    </button>
+    <button matButton type="button" [disabled]="!changed() || busy()" (click)="discard()">
+      Discard changes
+    </button>
+    <button matButton="filled" type="button" [disabled]="!changed() || busy()" (click)="review()">
+      Review and apply
+    </button>
+  }
+</header>
+<p class="page-intro">
+  A device is matched by the addresses it sends from, learned from its MAC, and by its fixed
+  addresses. Rules, and the zone policy, name it as &#64;name.
+</p>
+
+@if (problems().length) {
+  <ul class="problems" role="alert">
+    @for (p of problems(); track $index) {
+      <li>{{ p }}</li>
+    }
+  </ul>
+}
+@if (current.error() || description.error()) {
+  <p class="problem" role="alert">The configuration could not be read.</p>
+}
+@if (problem(); as p) {
+  <p class="problem" role="alert">{{ p }}</p>
+}
+
+<section>
+  <h2>Devices</h2>
+  @if (devices().length || removed().length) {
+    <div class="table">
+      <table data-testid="devices">
+        <thead>
+          <tr>
+            <th scope="col">Name</th>
+            <th scope="col">Identified by</th>
+            <th scope="col">Matched by now</th>
+            <th scope="col"><span class="visually-hidden">Actions</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (r of devices(); track r.name) {
+            <tr [class.edited]="r.edited">
+              <th scope="row">{{ r.name }}</th>
+              <td class="mono">
+                @for (b of r.by; track b) {
+                  <div>{{ b }}</div>
+                }
+              </td>
+              <td class="mono">
+                @if (r.edited) {
+                  <span class="note">changed, not yet applied</span>
+                } @else if (r.state; as s) {
+                  @if (s.error) {
+                    <span class="bad" [matTooltip]="s.error">unknown: its sets can't be read</span>
+                  } @else {
+                    @for (a of s.fixed; track a) {
+                      <div>{{ a }} <span class="tag">fixed</span></div>
+                    }
+                    @for (a of s.learned; track a) {
+                      <div>{{ a }}</div>
+                    }
+                    @if (!s.fixed.length && !s.learned.length) {
+                      <span class="note">nothing yet: not seen since the last apply</span>
+                    }
+                    @if (s.full) {
+                      <div class="bad">
+                        full: more addresses than it may learn, and its rules don't match the rest
+                      </div>
+                    }
+                  }
+                } @else {
+                  <span class="note">not applied yet</span>
+                }
+              </td>
+              <td class="actions">
+                <button
+                  matIconButton
+                  type="button"
+                  [attr.aria-label]="(session.can('operator') ? 'Edit ' : 'Show ') + r.name"
+                  (click)="edit(r.name)"
+                >
+                  <mat-icon>{{ session.can('operator') ? 'edit' : 'visibility' }}</mat-icon>
+                </button>
+              </td>
+            </tr>
+          }
+          @for (n of removed(); track n) {
+            <tr class="removed">
+              <th scope="row">{{ n }}</th>
+              <td colspan="3" class="note">removed, not yet applied</td>
+            </tr>
+          }
+        </tbody>
+      </table>
+    </div>
+  } @else if (current.hasValue()) {
+    <p class="note">No devices yet. Add one from what the node sees below, or by hand.</p>
+  }
+</section>
+
+<section>
+  <div class="section-header">
+    <h2>Seen on the inside networks</h2>
+    <button matButton type="button" (click)="load()" [disabled]="loading()">
+      <mat-icon>refresh</mat-icon>
+      Refresh
+    </button>
+  </div>
+  <p class="note">
+    From DHCP leases, reservations and the neighbour table, as this node sees them now (on a pair,
+    the master's view is the useful one).
+  </p>
+  @if (seen().length) {
+    <div class="table" [class.loading]="loading()">
+      <table data-testid="discovered">
+        <thead>
+          <tr>
+            <th scope="col">Hostname</th>
+            <th scope="col">MAC</th>
+            <th scope="col">Network</th>
+            <th scope="col">Addresses</th>
+            <th scope="col">Device</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (x of seen(); track x.mac) {
+            <tr>
+              <td>{{ x.hostname ?? '' }}</td>
+              <td class="mono">{{ x.mac }}</td>
+              <td>{{ x.network ?? '' }}</td>
+              <td class="mono">
+                @for (a of x.ipv4; track a) {
+                  <div>{{ a }}</div>
+                }
+                @for (a of x.ipv6; track a) {
+                  <div>{{ a }}</div>
+                }
+              </td>
+              <td>
+                @if (x.named; as n) {
+                  {{ n }}
+                } @else if (session.can('operator')) {
+                  <button
+                    matButton
+                    type="button"
+                    (click)="add(x)"
+                    [attr.aria-label]="'Add ' + x.mac"
+                  >
+                    Add
+                  </button>
+                  @if (x.was) {
+                    <button
+                      matButton
+                      type="button"
+                      (click)="addMac(x)"
+                      [matTooltip]="'Its hostname is ' + x.was + '\'s name: a changed MAC?'"
+                    >
+                      Add to {{ x.was }}
+                    </button>
+                  }
+                } @else if (x.was) {
+                  <span class="note">{{ x.was }}'s MAC changed?</span>
+                }
+              </td>
+            </tr>
+          }
+        </tbody>
+      </table>
+    </div>
+  } @else if (!loading() && !problem()) {
+    <p class="note">Nothing seen yet.</p>
+  }
+</section>

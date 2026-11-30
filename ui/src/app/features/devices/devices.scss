@@ -1,0 +1,82 @@
+.generation,
+.note {
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.problems,
+.problem,
+.bad {
+  color: var(--mat-sys-error);
+}
+
+.section-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.table {
+  overflow-x: auto;
+  margin: 8px 0 16px;
+  transition: opacity 0.2s;
+
+  &.loading {
+    opacity: 0.6;
+  }
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font: var(--mat-sys-body-small);
+}
+
+th {
+  text-align: left;
+  font-weight: 500;
+}
+
+thead th {
+  color: var(--mat-sys-on-surface-variant);
+}
+
+th,
+td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--mat-sys-outline-variant);
+  vertical-align: top;
+}
+
+.mono {
+  font-family: monospace;
+}
+
+.actions {
+  text-align: right;
+  width: 1%;
+}
+
+tr.edited th,
+tr.removed th {
+  font-style: italic;
+}
+
+tr.removed th {
+  text-decoration: line-through;
+}
+
+.tag {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--mat-sys-surface-container-high);
+  color: var(--mat-sys-on-surface-variant);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}

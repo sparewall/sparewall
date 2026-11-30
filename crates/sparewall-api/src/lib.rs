@@ -371,8 +371,9 @@ pub const PEER_PORT: u16 = 8649;
 /// can be gated on the pusher's `Confirm`. 3: a gated generation that
 /// changes the sync link stays in doubt after `Confirm` until the pusher's
 /// decision shows in its `Hello` (so it can be pushed before it runs on
-/// the pusher).
-pub const PEER_PROTOCOL: i64 = 3;
+/// the pusher). 4: cluster secrets carry tombstones (`PeerSecret.removed`,
+/// #442), which are sent only to a peer that reads them.
+pub const PEER_PROTOCOL: i64 = 4;
 
 /// A generation as it travels between nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, CustomType)]
@@ -612,6 +613,9 @@ pub struct PeerSecret {
     pub version: i64,
     pub updated: String,
     pub value: String,
+    /// A tombstone: deleted at `version` (#442). Protocol 4 and later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -995,6 +999,58 @@ pub struct NeighboursReply {
     pub cut: bool,
 }
 
+/// Something the node sees on an inside network (#365), by its MAC, to
+/// name as a device: from DHCP leases, reservations and the neighbour
+/// table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, CustomType)]
+pub struct DiscoveredDevice {
+    /// Lower case.
+    pub mac: String,
+    /// The name it gave in its DHCP request, or its reservation's.
+    pub hostname: Option<String>,
+    /// The network it was seen on.
+    pub network: Option<String>,
+    pub ipv4: Vec<String>,
+    /// Global addresses only: link-local ones say nothing.
+    pub ipv6: Vec<String>,
+    /// Its DHCP reservation, `<network>/<name>`.
+    pub reservation: Option<String>,
+    /// The device that already names this MAC, if one does.
+    pub device: Option<String>,
+    /// Where it was seen: `lease`, `reservation`, `neighbour`.
+    pub sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct DiscoveredReply {
+    pub devices: Vec<DiscoveredDevice>,
+}
+
+/// A device of the document (#365), with the addresses the firewall
+/// matches it by now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, CustomType)]
+pub struct DeviceState {
+    pub name: String,
+    /// Lower case: its own and its reservation's.
+    pub macs: Vec<String>,
+    /// Its fixed addresses, and its reservation's.
+    pub fixed: Vec<String>,
+    /// The addresses learned from its packets, each for an hour after the
+    /// last.
+    pub learned: Vec<String>,
+    /// A set of it is full: addresses it sends from beyond the limit
+    /// aren't learned, and its rules don't match them.
+    pub full: bool,
+    /// A set of it couldn't be read (not loaded yet, or nft failed): what
+    /// it learned is then unknown, not empty.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct DevicesReply {
+    pub devices: Vec<DeviceState>,
+}
+
 /// A route, from any table but the local one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, CustomType)]
 pub struct Route {
@@ -1063,8 +1119,8 @@ mod diagnostics {
     #![allow(clippy::too_many_arguments)]
 
     use super::{
-        CaptureReply, FirewallError, HitReply, HitsReply, LogReply, LogsReply, NeighboursReply,
-        RoutesReply, ToolReply,
+        CaptureReply, DevicesReply, DiscoveredReply, FirewallError, HitReply, HitsReply, LogReply,
+        LogsReply, NeighboursReply, RoutesReply, ToolReply,
     };
 
     /// Each method takes `node`: this node's name or none for this
@@ -1119,6 +1175,15 @@ mod diagnostics {
         ) -> zlink::Result<
             impl futures_util::Stream<Item = zlink::Result<Result<HitReply, FirewallError>>>,
         >;
+        /// The document's devices (#365), with the addresses each is
+        /// matched by now.
+        async fn devices(&mut self) -> zlink::Result<Result<DevicesReply, FirewallError>>;
+        /// What this node sees on its inside networks, by MAC (#365): one
+        /// network's, or all.
+        async fn discovered(
+            &mut self,
+            network: Option<&str>,
+        ) -> zlink::Result<Result<DiscoveredReply, FirewallError>>;
         /// The neighbour table, of one network or all.
         async fn neighbours(
             &mut self,

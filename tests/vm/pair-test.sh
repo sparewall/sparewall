@@ -193,8 +193,11 @@ check_wan() { # master backup
     # The ISP knows the gateway address by the virtual MAC only.
     mac=$(isp_mac)
     [ "$mac" = "$VMAC" ] || fail "the ISP has 203.0.113.1 at ${mac:-no MAC}, not the virtual MAC $VMAC"
-    ns isp nft list chain arp isp in | grep -q 'packets 0 ' \
-        || fail "a node claimed a gateway address from its own MAC: $(ns isp nft list chain arp isp in)"
+    # Read first, then match: with pipefail, `grep -q` exiting at the match
+    # can leave nft writing to a closed pipe, and SIGPIPE fails the check.
+    claims=$(ns isp nft list chain arp isp in)
+    grep -q 'packets 0 ' <<<"$claims" \
+        || fail "a node claimed a gateway address from its own MAC: $claims"
     # The backup's macvlan sent nothing while its peer's traffic went out.
     [ "$(swwan_tx "$2")" = "$tx" ] || fail "$2 (backup) sent from the virtual MAC ($tx, then $(swwan_tx "$2") packets)"
     check_wan6 "$1" "$2"

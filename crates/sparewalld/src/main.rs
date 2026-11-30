@@ -9,6 +9,7 @@ mod capture;
 mod capture_check;
 mod ddns;
 mod dhcp_ha;
+mod discover;
 mod dns_listen;
 mod dns_tls;
 mod failover;

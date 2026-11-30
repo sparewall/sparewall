@@ -10,9 +10,9 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use futures_util::{StreamExt, pin_mut};
 use serde_json::{Value, json};
 use sparewall_api::{
-    ApplyReply, AuthProxy, ClusterProxy, DiagnosticsProxy, FirewallError, FirewallProxy,
-    Generation, LogEntry, MetricsProxy, Neighbour, QueryReply, Route, RuleHit, SecretsProxy,
-    UpgradeProxy, VpnProxy,
+    ApplyReply, AuthProxy, ClusterProxy, DeviceState, DiagnosticsProxy, DiscoveredDevice,
+    FirewallError, FirewallProxy, Generation, LogEntry, MetricsProxy, Neighbour, QueryReply, Route,
+    RuleHit, SecretsProxy, UpgradeProxy, VpnProxy,
 };
 use sparewall_config::{Format, path};
 
@@ -92,7 +92,7 @@ enum Output {
     name = "sparewall",
     version = sparewall_core::VERSION,
     about = "Manage a Sparewall firewall",
-    after_help = "Exit codes: 0 ok, 1 error, 2 usage, 3 validation failed, 4 conflict, 5 unreachable, 6 permission denied\n\nWith SPAREWALL_TOKEN set to an API token, the CLI uses the restricted socket (/run/sparewall-api/org.sparewall.Api) with that token's role, so it needs no root."
+    after_help = "Exit codes: 0 ok, 1 error, 2 usage, 3 validation failed, 4 conflict, 5 unreachable, 6 permission denied, 7 degraded (sparewall health --strict)\n\nWith SPAREWALL_TOKEN set to an API token, the CLI uses the restricted socket (/run/sparewall-api/org.sparewall.Api) with that token's role, so it needs no root."
 )]
 struct Cli {
     /// Coordinator socket (local use) [default: /run/sparewall/org.sparewall.Firewall].
@@ -200,10 +200,16 @@ enum Cmd {
     },
     /// Node, generation, links and health.
     Status,
-    /// Health level and checks.
+    /// Health level and checks. Exits 1 when failed; with --strict, also
+    /// 7 when degraded.
     Health {
         #[arg(short, long)]
         verbose: bool,
+        /// Exit 7 when degraded too, not only 1 when failed: for a script
+        /// or monitor that wants the node fully ready. (keepalived's track
+        /// script doesn't pass it: a degraded node keeps the gateway.)
+        #[arg(long)]
+        strict: bool,
         #[command(subcommand)]
         cmd: Option<HealthCmd>,
     },
@@ -252,6 +258,17 @@ enum Cmd {
             requires = "check_password"
         )]
         state: PathBuf,
+    },
+    /// Devices (#365): each with the addresses it is matched by now, or
+    /// with --discovered, what the node sees on its inside networks to
+    /// name as one (leases, reservations, the neighbour table).
+    Devices {
+        /// What the node sees, by MAC, rather than the devices named.
+        #[arg(long)]
+        discovered: bool,
+        /// With --discovered: only this network's.
+        #[arg(long, requires = "discovered")]
+        network: Option<String>,
     },
     /// The neighbour table (ARP and NDP), by network.
     #[command(alias = "neighbors")]
@@ -932,6 +949,76 @@ fn columns(rows: &[Vec<String>]) -> String {
 
 fn or_dash(v: &Option<String>) -> String {
     v.clone().unwrap_or_else(|| "-".into())
+}
+
+/// Whether a node's sync state is ready for `--strict`: on its own, or in
+/// sync with its peer.
+fn pair_ready(state: &str) -> bool {
+    matches!(state, "standalone" | "in-sync")
+}
+
+/// `sparewall health`'s exit code for a level, if not 0: 1 when failed,
+/// as keepalived's track script needs (a degraded node keeps the gateway
+/// addresses). With `strict`, degraded too, with a code of its own so a
+/// script or monitor can tell it from ok and from failed.
+fn health_exit(level: &str, strict: bool) -> Option<u8> {
+    match level {
+        "failed" => Some(1),
+        "degraded" if strict => Some(7),
+        _ => None,
+    }
+}
+
+fn device_table(ds: &[DeviceState]) -> String {
+    let mut rows = vec![vec![
+        "DEVICE".to_string(),
+        "MAC".into(),
+        "FIXED".into(),
+        "LEARNED".into(),
+    ]];
+    let list = |v: &[String]| {
+        if v.is_empty() {
+            "-".to_string()
+        } else {
+            v.join(" ")
+        }
+    };
+    for d in ds {
+        rows.push(vec![
+            d.name.clone(),
+            list(&d.macs),
+            list(&d.fixed),
+            list(&d.learned),
+        ]);
+    }
+    columns(&rows)
+}
+
+fn discovered_table(ds: &[DiscoveredDevice]) -> String {
+    let mut rows = vec![vec![
+        "NETWORK".to_string(),
+        "MAC".into(),
+        "HOSTNAME".into(),
+        "ADDRESSES".into(),
+        "DEVICE".into(),
+        "SEEN IN".into(),
+    ]];
+    for d in ds {
+        let addrs: Vec<String> = d.ipv4.iter().chain(&d.ipv6).cloned().collect();
+        rows.push(vec![
+            or_dash(&d.network),
+            d.mac.clone(),
+            or_dash(&d.hostname),
+            if addrs.is_empty() {
+                "-".into()
+            } else {
+                addrs.join(" ")
+            },
+            or_dash(&d.device),
+            d.sources.join(","),
+        ]);
+    }
+    columns(&rows)
 }
 
 fn neighbour_table(ns: &[Neighbour]) -> String {
@@ -1629,7 +1716,11 @@ impl App {
                 self.conn().await?.ack_health(&check).await??;
                 println!("acknowledged {check}");
             }
-            Cmd::Health { verbose, cmd: None } => {
+            Cmd::Health {
+                verbose,
+                strict,
+                cmd: None,
+            } => {
                 let h = self.conn().await?.health(Some(verbose)).await??;
                 match self.output {
                     Some(Output::Json) | Some(Output::Yaml) => {
@@ -1642,11 +1733,23 @@ impl App {
                         }
                     }
                 }
-                if h.level == "failed" {
+                if let Some(code) = health_exit(&h.level, strict) {
                     return Err(Fail {
-                        code: 1,
+                        code,
                         message: String::new(),
                     });
+                }
+                // Ready means a pair in sync, too: a change being applied
+                // is ok for health, but not ready yet (review of #431).
+                if strict {
+                    let s = self.conn().await?.status().await??;
+                    let state = s.sync["state"].as_str().unwrap_or_default().to_string();
+                    if !pair_ready(&state) {
+                        return Err(Fail {
+                            code: 7,
+                            message: format!("the pair is not in sync: {state}"),
+                        });
+                    }
                 }
             }
             Cmd::History { limit } => {
@@ -1729,6 +1832,42 @@ impl App {
                              `sparewall secret set {}`.",
                             sparewall_core::backup::PASSWORD_SECRET
                         );
+                    }
+                }
+            }
+            Cmd::Devices {
+                discovered: true,
+                network,
+            } => {
+                let r = self.conn().await?.discovered(network.as_deref()).await??;
+                match self.output {
+                    Some(Output::Json) | Some(Output::Yaml) => print_value(
+                        &serde_json::to_value(&r.devices).unwrap_or_default(),
+                        self.output,
+                    ),
+                    _ => print!("{}", discovered_table(&r.devices)),
+                }
+            }
+            Cmd::Devices { .. } => {
+                let r = self.conn().await?.devices().await??;
+                match self.output {
+                    Some(Output::Json) | Some(Output::Yaml) => print_value(
+                        &serde_json::to_value(&r.devices).unwrap_or_default(),
+                        self.output,
+                    ),
+                    _ => {
+                        print!("{}", device_table(&r.devices));
+                        for d in &r.devices {
+                            if let Some(e) = &d.error {
+                                eprintln!("{}: what it learned is unknown: {e}", d.name);
+                            }
+                        }
+                        for d in r.devices.iter().filter(|d| d.full) {
+                            eprintln!(
+                                "{}: a set is full, so addresses it sends from beyond the limit aren't matched",
+                                d.name
+                            );
+                        }
                     }
                 }
             }
@@ -2872,6 +3011,32 @@ mod tests {
         fingerprint, hash_password, hit_line, neighbour_table, node_only, parse_size, paste_slip,
         query_table, route_table,
     };
+
+    /// `sparewall health`'s exit codes, and what `--strict` calls ready.
+    #[test]
+    fn health_exits_by_level() {
+        use super::{health_exit, pair_ready};
+        // As before: only failed is non-zero (keepalived's track script).
+        assert_eq!(health_exit("ok", false), None);
+        assert_eq!(health_exit("degraded", false), None);
+        assert_eq!(health_exit("failed", false), Some(1));
+        // --strict: degraded too, with its own code.
+        assert_eq!(health_exit("ok", true), None);
+        assert_eq!(health_exit("degraded", true), Some(7));
+        assert_eq!(health_exit("failed", true), Some(1));
+        // Ready: on its own, or in sync; not while a change is applied.
+        assert!(pair_ready("in-sync") && pair_ready("standalone"));
+        for s in [
+            "applying",
+            "peer-behind",
+            "local-behind",
+            "diverged",
+            "peer-unreachable",
+            "",
+        ] {
+            assert!(!pair_ready(s), "{s}");
+        }
+    }
     use clap::Parser;
 
     #[test]
