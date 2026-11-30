@@ -1631,7 +1631,9 @@ impl<S: System> Coordinator<S> {
         }
         self.store.save(g, &doc, &rendered)?;
         tracing::info!(id = g.id, "stored the peer's generation in history");
-        self.prune_kept();
+        // Not pruned here: a push stores history before the generation it
+        // leads to, and pruning between could remove a base that one
+        // needs (review of #461). The receive that runs it prunes.
         Ok(())
     }
 
