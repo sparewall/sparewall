@@ -20,6 +20,7 @@ use sparewall_core::hostop::HostOp;
 use sparewall_core::pair::SyncState;
 use sparewall_core::secrets::{ADMIN_PASSWORD, SecretClass};
 use sparewall_core::tokens::Role;
+use sparewall_core::tokens::TOKEN_PREFIX;
 use sparewall_core::users::USER_PREFIX;
 use sparewall_core::{ApplyOptions, ApplyResult, Coordinator, Error, Generation, System};
 use tokio::sync::{Notify, broadcast};
@@ -243,6 +244,20 @@ impl Shared {
     }
 
     async fn run_staged(&self, id: u64, window: Option<i64>) -> Result<(), FirewallError> {
+        // Only between nodes in sync (#418): a peer with a change pending,
+        // or a diverged pair, couldn't take it, and the nodes would end up
+        // on different links.
+        let (_, _, state) = crate::peer::reachable(&self.pair);
+        if state != Some(SyncState::InSync) {
+            let _ = with_core(&self.core, &self.events, move |c| c.discard_staged(id)).await;
+            return Err(FirewallError::ApplyFailed {
+                message: format!(
+                    "the change alters the sync link, which needs the pair in sync ({}): \
+                     nothing changed",
+                    state.map_or("state unknown".to_string(), |s| s.name().to_string())
+                ),
+            });
+        }
         match crate::peer::push_first(&self.core, &self.events, id).await {
             Ok(crate::peer::PushFirst::Taken) => {}
             Ok(crate::peer::PushFirst::Unknown(e)) => {
@@ -748,6 +763,20 @@ where
                 message: "this node is not in a pair".into(),
             });
         };
+        // Not while a change waits for confirmation here (#415): giving it
+        // to the peer, or taking the peer's over it, would outlive its
+        // window.
+        if let Some(id) = with_core(&fw.core, &fw.events, |c| {
+            Ok(c.state()?.pending.map(|p| p.id))
+        })
+        .await?
+        {
+            return Err(FirewallError::NotSupported {
+                message: format!(
+                    "generation {id} is waiting for confirmation here: confirm it, or let it revert, then sync"
+                ),
+            });
+        }
         let result = if from_node == peer {
             crate::peer::take_from_peer(&fw.core, &fw.events).await
         } else if from_node == node {
@@ -923,6 +952,19 @@ where
                 message: "users are set with sparewall user".into(),
             });
         }
+        // An ordinary secret may have a name like a token's record (one
+        // made before tokens were shared): only a record is refused, or a
+        // value that would read as one.
+        if name.starts_with(TOKEN_PREFIX)
+            && (sparewall_core::tokens::is_token_record(value.as_bytes()) || {
+                let n = name.clone();
+                with_core(&fw.core, &fw.events, move |c| c.secret_is_token(&n)).await?
+            })
+        {
+            return Err(FirewallError::NotSupported {
+                message: "API tokens are made with sparewall token".into(),
+            });
+        }
         let info = with_core(&fw.core, &fw.events, move |c| {
             let admin_password = name == ADMIN_PASSWORD;
             if admin_password {
@@ -997,6 +1039,14 @@ where
         if name.starts_with(USER_PREFIX) {
             return Err(FirewallError::NotSupported {
                 message: "users are removed with sparewall user remove".into(),
+            });
+        }
+        if name.starts_with(TOKEN_PREFIX) && {
+            let n = name.clone();
+            with_core(&fw.core, &fw.events, move |c| c.secret_is_token(&n)).await?
+        } {
+            return Err(FirewallError::NotSupported {
+                message: "API tokens are revoked with sparewall token revoke".into(),
             });
         }
         // A deletion would neither reach the peer nor lock the account.

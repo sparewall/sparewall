@@ -560,7 +560,18 @@ wait_for 60 "the dns-listen health check on all 3 addresses" listen_ok
 jq -n '{networks: {lab: null}, zones: {lab: null}, dns: {networks: null}}' | at fw1 'cat > /tmp/lab.json'
 at fw1 'sudo sparewall merge -f /tmp/lab.json --confirm 0' >/dev/null
 
-log "IP blocklists: outbound to a listed address, inbound from one, who started it, the kept copy (#379, #392)"
+log "Unbound starts with a root anchor a power loss emptied (#413)"
+# Unbound rewrites root.key as it runs, with no sync: a power loss can
+# leave it empty, and Unbound wouldn't start. Its start repairs it.
+rk=/var/lib/containers/storage/volumes/sparewall-unbound-state/_data/root.key
+at fw1 "sudo truncate -s 0 $rk && sudo systemctl restart sparewall-unbound"
+nas() { at fw1 'sudo sparewall lookup nas.home.arpa A --server 192.168.1.2' | grep -q '192\.168\.1\.50'; }
+wait_for 60 "Unbound to answer again" nas
+at fw1 "sudo test -s $rk" || fail "root.key is still empty"
+at fw1 'sudo journalctl -u sparewall-unbound --no-pager -n 50' | grep -q 'restoring the anchor this image shipped with' \
+    || fail "Unbound's start said nothing of the repair: $(at fw1 'sudo journalctl -u sparewall-unbound --no-pager -n 20')"
+
+log "IP blocklists: outbound to a listed address, inbound from one, who started it, the VPN's port, the kept copy (#379, #392, #393)"
 # The ISP serves the list from its outside address. fw1 fetches it from
 # there, as its own traffic doesn't pass prerouting, while the LAN client
 # can no longer reach 198.18.0.1; pings from a listed ISP address are
@@ -594,6 +605,21 @@ ns tisp ping -c 3 -W 1 -I 203.0.113.3 203.0.113.2 >/dev/null 2>&1 || true
 in1=$(bl_count inbound)
 ns tisp ping -c 3 -W 1 -I 203.0.113.6 203.0.113.2 >/dev/null 2>&1 || true
 [ "$(bl_count inbound)" = "$in1" ] || fail "pings from the gateway, which is exempt, were dropped by the blocklist"
+# A roaming VPN peer on a listed network still reaches the VPN's port
+# (#393), while its datagrams to another port are dropped.
+udp_from_listed() { # port: three datagrams from the listed 203.0.113.3 to fw1
+    ns tisp python3 -c 'import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("203.0.113.3", 0))
+for _ in range(3):
+    s.sendto(b"x" * 32, ("203.0.113.2", int(sys.argv[1])))' "$1"
+    sleep 1
+}
+in1=$(bl_count inbound)
+udp_from_listed 51821
+[ "$(bl_count inbound)" = "$in1" ] || fail "datagrams from the listed 203.0.113.3 to the VPN's port 51821 were dropped by the blocklist"
+udp_from_listed 51999
+[ "$(bl_count inbound)" -gt "$in1" ] || fail "datagrams from the listed 203.0.113.3 to port 51999 weren't dropped by the blocklist"
 jq -e '.health.checks[] | select(.name == "blocklists") | .level == "ok" and (.message | contains("test: 4 entries"))' \
     <<<"$(status fw1)" >/dev/null || fail "the blocklists check: $(status fw1 | jq -c '.health.checks[] | select(.name == "blocklists")')"
 # Each direction is about who starts a connection (#392). With inbound
@@ -646,6 +672,44 @@ jq -n '{blocklists: null}' | at fw1 'cat > /tmp/bl.json'
 at fw1 'sudo sparewall merge -f /tmp/bl.json --confirm 0' >/dev/null
 ns tisp ip addr del 203.0.113.3/29 dev eth0
 seen=$(ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002) || fail "the client cannot reach 198.18.0.1 once the blocklist is gone"
+
+log "a device is matched by the addresses it sends from, a new temporary one too (#365)"
+# The client, named by its MAC: its IPv4 lease, its SLAAC address, and a
+# temporary address it takes now are each learned from its own packets,
+# and a rule for the device stops all of them, while another LAN host
+# still reaches the outside.
+cmac=$(ns tclient cat /sys/class/net/eth0/address)
+jq -n --arg m "$cmac" '{devices: {tablet: {mac: [$m]}},
+    policy: {"lan->wan": {rules: {"no-tablet": {order: 50, src: "@tablet", action: "reject"}}}}}' \
+    | at fw1 'cat > /tmp/dev.json'
+at fw1 'sudo sparewall merge -f /tmp/dev.json --confirm 0' >/dev/null
+if ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null 2>&1; then
+    fail "the device reached the outside over IPv4 past its rule"
+fi
+# (Another LAN host, with a static address: through the node.)
+ns tother ip route replace default via 192.168.1.2
+ns tother python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null || fail "another LAN host lost the outside"
+ns tother ip route del default
+dev_set() { at fw1 "sudo nft list set inet sparewall dev_tablet_$1"; }
+c4=$(ns tclient ip -4 -br addr show dev eth0 | awk '{print $3}' | cut -d/ -f1)
+dev_set 4 | grep -qF "$c4" || fail "the device's IPv4 address $c4 wasn't learned: $(dev_set 4)"
+c6=$(client6 "$(lan_prefix)")
+if ns tclient ping -6 -c 2 -W 2 2001:db8:ffff::1 >/dev/null 2>&1; then
+    fail "the device reached the ISP over IPv6 past its rule"
+fi
+dev_set 6 | grep -q "$c6" || fail "the device's SLAAC address $c6 wasn't learned: $(dev_set 6)"
+# A temporary address, new to the firewall: its first packets match.
+p6=$(lan_prefix)
+tmp6="${p6%::}:abcd:1234:5678:9abc"
+ns tclient ip -6 addr add "$tmp6/64" dev eth0 nodad
+if ns tclient ping -6 -c 2 -W 2 -I "$tmp6" 2001:db8:ffff::1 >/dev/null 2>&1; then
+    fail "the device's new address $tmp6 reached the ISP past its rule"
+fi
+dev_set 6 | grep -q "$tmp6" || fail "the device's new address $tmp6 wasn't learned: $(dev_set 6)"
+ns tclient ip -6 addr del "$tmp6/64" dev eth0
+jq -n '{devices: null, policy: {"lan->wan": {rules: {"no-tablet": null}}}}' | at fw1 'cat > /tmp/dev.json'
+at fw1 'sudo sparewall merge -f /tmp/dev.json --confirm 0' >/dev/null
+ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null || fail "the client can't reach the outside once the device is gone"
 
 log "a rule names a host by its suffix in the delegated prefix (#245)"
 # The client is also a server at ::20 in the LAN's /64, an address it

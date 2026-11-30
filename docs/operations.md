@@ -184,6 +184,29 @@ already bound to it. From another machine, point a context's
 side: `sparewall bridge --socket /run/sparewall-api/org.sparewall.Api`
 runs without `sudo`.
 
+**In a pair,** a token follows the pair, like a user: one made on
+either node works on both, so a scraper or script that uses a gateway
+address keeps working after a fail over, and revoking it on either node
+revokes it on both. Only its hash, name, role and expiry are shared,
+never the token itself. Each node keeps its own last use, so `token
+list` on a node shows when that node last saw it. Browser sessions stay
+with the node that signed the user in.
+
+Tokens made by an earlier release were each node's own. After the
+upgrade, each node shares its tokens with the pair at start. If the
+pair already has another token by the same name, the node keeps its own
+under `<name>-<node>` (or `<name>-<node>-2`, and so on), and logs a
+warning, so both tokens keep working.
+
+- **During a rolling upgrade,** until both nodes run this release, a
+  token made or revoked on one node isn't applied on the other: the
+  older node keeps its own tokens as they were. Revoke a token on both
+  nodes if it can't wait, or make and revoke tokens once both nodes
+  are upgraded.
+- **Secrets named `token.<name>`:** a token's shared record is the
+  cluster secret `token.<name>`. An ordinary secret made with such a
+  name before is left alone, and a token can't take its name.
+
 ### Users
 
 People log in to the web UI as named users, each with one of the roles
@@ -632,6 +655,30 @@ The firewall's input policy is drop, so from the WAN it answers only:
 
 **DNS, DHCP and NTP are never open on the WAN,** whatever the policies say. The firewall doesn't serve them there, and a `wan->self` rule that accepts UDP or TCP 53, UDP 67 or UDP 123 is refused when the document is saved. The ruleset drops them from the WAN ahead of the policies too (`infra:wan-services`), as a second layer. A VPN listening on one of those UDP ports keeps it, and `extra_ports` are redirected to the listen port before this drop: WireGuard on port 53 works either way, for clients on networks that let only DNS out.
 
+## Devices
+
+A device is something on your inside networks that rules can name, whatever its addresses are right now: a tablet, a TV, a laptop. A phone or laptop picks its own IPv6 addresses, several at once, and changes them daily, so a rule by address can't follow it. A device is named by its MAC instead, and the firewall learns the addresses it sends from.
+
+```yaml
+devices:
+  kids-tablet: { mac: ["aa:bb:cc:dd:ee:01"] }
+  printer: { reservation: users/printer }    # its MAC, and its IPv4 address
+  nas: { addresses: [192.0.2.30, "2001:db8::30"] }
+policy:
+  kids->wan:
+    action: accept
+    rules:
+      no-tablet: { order: 100, src: "@kids-tablet", action: reject }
+```
+
+- **Naming it:** a rule names a device as `@kids-tablet`, as it names an object, in `src` or `dst`, for IPv4 and IPv6 alike. A device and an object can't share a name.
+- **What identifies it:** one or more `mac`s, a DHCP `reservation` (`<network>/<name>`: its MAC and its IPv4 address), and fixed `addresses`. A MAC belongs to one device.
+- **Learning:** on an inside network the firewall sees the device's frames (a port, a VLAN, a bond), each address the device sends from joins the device's set for an hour after its last packet. The first packet from a new address is learned before any rule looks at it, so a rule matches from the start, both ways: traffic from the device, and replies and downloads to it.
+- **Without a MAC to learn from:** a device on a WireGuard network, or behind another router, is matched by its fixed `addresses` only.
+- **Limits:** a device learns at most 16 IPv4 and 64 IPv6 addresses at a time, on top of its fixed ones. One that sends from more is counted (`device:<name>:full` in the ruleset's counters) and its extra addresses aren't matched.
+- **After a change is applied,** the learned addresses start over, and each device is learned again from its next packet.
+- **Not access control against a hostile device:** another device on the same network can send with a device's MAC or address. A per-device rule is no stronger than an address rule, and a device can't be a `management.sources` entry.
+
 ## IP blocklists
 
 The firewall can drop traffic from, or to, the addresses on published blocklists, before any policy sees it:
@@ -647,7 +694,8 @@ blocklists:
     url: https://www.spamhaus.org/drop/drop.txt
 ```
 
-- **Lists:** one IPv4 or IPv6 address or prefix per line. The first word of a line counts, so Spamhaus' `prefix ; SBL...` lines read, and `#` and `;` comments are skipped. Each node fetches its lists every `refresh` (default `24h`, at least `15m`), and keeps the last good copy under `/var/lib/sparewall`. A failed fetch keeps that copy and tries again 15 minutes later, and a reboot loads the kept copy at once. Applying a change never waits for a list.
+- **Lists:** one IPv4 or IPv6 address or prefix per line. The first word of a line counts, so Spamhaus' `prefix ; SBL...` lines read, and `#` and `;` comments are skipped. A node fetches its lists every `refresh` (default `24h`, at least `15m`), and keeps the last good copy under `/var/lib/sparewall`. A failed fetch keeps that copy and tries again 15 minutes later, and a reboot loads the kept copy at once. Applying a change never waits for a list.
+- **In a pair,** each list is fetched once: by the master. The backup takes the master's copy over the sync link, within a minute of each fetch, and its `blocklists` check says so ("fetched 3 min ago by fw1"). A publisher that limits requests per integration, as CrowdSec does, sees one client, and a failover finds the new master's sets already current. A node fetches for itself when it is the master, while it can't reach its peer, or while its peer runs a release that can't hand a copy over (before 0.9.1).
 - **Direction:** each direction is about who starts a connection.
   - `inbound` (the default) drops connections a listed address starts from the WAN, whether to the firewall or through a port forward.
   - `outbound` drops connections that inside networks start to a listed address, and counts them, which shows a host calling out to one.
@@ -659,9 +707,8 @@ blocklists:
   - the WAN's static gateways, every node's WAN addresses, and the gateway addresses;
   - what a WAN learns its addresses and routes with, whoever sends it: DHCP and DHCPv6 replies, VRRP, and link-local IPv6 (router advertisements, neighbour discovery), so a list can't take a DHCP-learned gateway away;
   - the endpoints of VPN peers and VPN providers given as addresses;
+  - each remote-access VPN's own ports on the firewall (`listen_port`, and over IPv4 `extra_ports`), from anywhere, so a laptop or phone on a listed network, such as a hotel's or a shared mobile address, still brings its tunnel up. WireGuard answers only its peers' keys, so a listed address gains nothing there. A UDP port forward from the WAN on the same port keeps the port under the lists;
   - each list's own `allow` entries.
-
-  A remote-access VPN client that roams (a laptop or phone, with no fixed `endpoint`) isn't exempt. On a listed network, such as a hotel's or a shared mobile address, its tunnel won't come up with an `inbound` list (#393). Until that's fixed, if you rely on the VPN while travelling, either use `direction: [outbound]` only, or add the network's address to the list's `allow` once you know it.
 
   `outbound` applies to traffic from the inside networks only: not to the node's own, or a pair's sync link.
 
@@ -688,6 +735,8 @@ CrowdSec publishes its blocklists for firewalls as a "Raw IP List" integration, 
 In the web UI, step 3 is the Secrets page: add `crowdsec-blocklist` with **Multi-line** on, as `USERNAME=…` and `PASSWORD=…`. Then add the list under Configuration, Firewall, with the secret as its credentials.
 
 The credentials are sent only over HTTPS, and only to the list's own host: a redirect elsewhere goes without them.
+
+The integration's request limit applies to the whole site. A pair fetches the list once, from the master, so it counts as one client. Two standalone firewalls using the same integration would each fetch it: give each its own integration.
 
 ## Remote-access VPN
 
@@ -978,7 +1027,7 @@ running system, each repeated on every health request:
 | `ntp-nts` | With `ntp.nts`, at least one server is sending authenticated time: its last response authenticated, and it has sent valid ones (`chronyc ntpdata`). Asked every 5 minutes and after each change. Degraded, never failed | That the server's time is right |
 | `blocklists` | With `blocklists`, each list has been fetched within three times its `refresh` (once a fetch has been tried), and none was cut at the limit of 250,000 entries. Degraded, never failed: the last copy, or none, still applies | That a list holds what its publisher means |
 | `dns-tls` | With `dns.tls_forwarders`, at least one forwarder address answers a query over TLS, its certificate verified against its name, as the resolver asks it; each that doesn't is named, with why. Asked every 5 minutes and after each change. Degraded, never failed | That the forwarder's answers are right |
-| `dns-listen` | With the default resolver, it answers on each IPv4 address it listens on that the node holds: each served network's gateway address, VPN addresses it serves, and loopback. Each is asked, from that address, for `localhost.`, which the resolver answers itself. A pair's standby holds no gateway addresses, so it asks loopback alone. Asked every 5 minutes (every 30 seconds while an address is deaf) and after each change, with a few tries over 15 seconds while the resolver restarts. Degraded, never failed | IPv6, and that names resolve upstream |
+| `dns-listen` | With the default resolver, it answers on each IPv4 address it listens on that the node holds: each served network's gateway address, VPN addresses it serves, and loopback. Each is asked, from that address, for `localhost.`, which the resolver answers itself. A pair's standby holds no gateway addresses, so it asks loopback alone. Asked every 5 minutes (every 30 seconds while an address is deaf), after each change, and when the node becomes master or backup, with a few tries over 15 seconds while the resolver restarts. Degraded, never failed | IPv6, and that names resolve upstream |
 | `ddns` | On the node that updates them (standalone, or the master), each dynamic DNS entry's last update succeeded, its address is public, and its names resolve to it. Degraded, never failed | That resolvers elsewhere have the new address yet |
 | `selinux` | SELinux is enforcing, and no denial by the coordinator's domain or on its types has been logged since the last acknowledgement. Degraded, never failed; it stays degraded, across reboots, until `sparewall health ack selinux`, or Acknowledge on the web UI's status page (which records who acknowledged). `sparewall_selinux_denials_total` on `/metrics` counts every denial, for alerting | Denials before sparewalld started, or of other domains on other types |
 

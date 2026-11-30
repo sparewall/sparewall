@@ -45,6 +45,7 @@ cleanup() {
     selinux_reports
     sudo pkill -f "$HERE/echo.py" 2>/dev/null || true
     pkill -f "$HERE/ddns-stub.py" 2>/dev/null || true
+    [ -n "${BL_PID:-}" ] && kill "$BL_PID" 2>/dev/null || true
     sudo pkill -f "ping -D -i 0.2" 2>/dev/null || true
     [ -n "${REGISTRY:-}" ] && sudo podman rm -f "$REGISTRY" >/dev/null 2>&1 || true
     stop_pair
@@ -387,6 +388,14 @@ out=$(at fw1 "SPAREWALL_TOKEN=$OP sparewall capture users -w /dev/null 2>&1" || 
 grep -qi 'permission' <<<"$out" || fail "an operator's capture was not refused: $out"
 at fw1 'sudo sparewall token revoke ci-capture' >/dev/null
 
+log "an API token made on one node works on the other (#398)"
+# For a scraper or script that uses the gateway address, whichever node
+# holds it. Checked again after the failover, and revoked on the other
+# node once fw1 is back.
+FOLLOW=$(at fw1 'sudo sparewall token create follows-the-pair --role viewer -q')
+token_works() { at "$1" "SPAREWALL_TOKEN=$FOLLOW sparewall status -o json" | jq -e .role >/dev/null; }
+wait_for 120 "the token made on fw1 to work on fw2" token_works fw2
+
 log "the LAN cannot reach the peer API, even with a permissive policy"
 # A client on users routes to the sync-tunnel addresses through fw1 (issue #3).
 ns users ip route replace 169.254.77.0/24 via 192.0.2.2
@@ -518,12 +527,83 @@ status fw1 | jq -e '.dynamic_dns.test.updated > 0 and .dynamic_dns.test.active' 
 status fw2 | jq -e '.dynamic_dns.test.active == false' >/dev/null \
     || fail "fw2 (backup) says it updates dynamic DNS: $(status fw2 | jq -c .dynamic_dns)"
 
+log "the resolver on the pair, for the failover (#402)"
+echo '{"dns": {"enabled": true, "domain": "home.arpa", "records": {"printer": "192.0.2.9"}}}' \
+    | at fw1 'cat > /tmp/dns.json'
+at fw1 'sudo sparewall merge -f /tmp/dns.json --confirm 0' >/dev/null
+wait_for 120 "fw2 in sync with the resolver on" in_sync fw2
+printer() { [ "$(ns users dig +short +time=2 +tries=1 @192.0.2.1 printer.home.arpa A)" = 192.0.2.9 ]; }
+wait_for 60 "the resolver at 192.0.2.1 to answer for printer.home.arpa" printer
+listen_ok() {
+    status "$1" | jq -e '.health.checks[] | select(.name == "dns-listen") | .level == "ok"' >/dev/null
+}
+wait_for 60 "fw2's (backup) dns-listen check" listen_ok fw2
+
+log "a blocklist is fetched once for the pair, and the backup takes the master's copy (#410)"
+# A publisher may refuse a second fetch of the same list (CrowdSec's
+# answers 429): only the master fetches. The list is served from the
+# host, which QEMU's user network shows the nodes at 10.0.2.2.
+BL=$WORK/bl
+mkdir -p "$BL"
+printf '198.18.0.77\n2001:db8:dead::/48\n' > "$BL/list.txt"
+python3 -m http.server 8099 --bind 127.0.0.1 --directory "$BL" 2> "$BL/http.log" &
+BL_PID=$!
+echo '{"blocklists": {"test": {"url": "http://10.0.2.2:8099/list.txt", "refresh": "15m"}}}' \
+    | at fw1 'cat > /tmp/bl.json'
+at fw1 'sudo sparewall merge -f /tmp/bl.json --confirm 0' >/dev/null
+bl_holds() { at "$1" 'sudo nft list set inet sparewall bl_test_4' | grep -q '198\.18\.0\.77'; }
+wait_for 120 "fw1 (master) to load the blocklist" bl_holds fw1
+wait_for 120 "fw2 (backup) to load the master's copy" bl_holds fw2
+bl_from_master() {
+    status fw2 | jq -e '.health.checks[] | select(.name == "blocklists")
+        | .level == "ok" and (.message | contains("by fw1"))' >/dev/null
+}
+wait_for 60 "fw2's blocklists check to say it has fw1's copy" bl_from_master
+# More than a round of each node's loop: still one fetch.
+sleep 75
+fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
+[ "$fetches" = 1 ] || fail "the list was fetched $fetches times, not once: $(cat "$BL/http.log")"
+# A cold start of both coordinators at once, with nothing kept: still one
+# fetch, as neither knows its role at first (#410).
+# (Each wait names its jobs: the list server and the dynamic DNS stub
+# run in the background too.)
+pids=()
+for n in fw1 fw2; do
+    at "$n" 'sudo rm -f /var/lib/sparewall/blocklists/*.list && sudo nft flush set inet sparewall bl_test_4' &
+    pids+=($!)
+done
+wait "${pids[@]}"
+pids=()
+for n in fw1 fw2; do
+    at "$n" 'sudo systemctl restart sparewalld' &
+    pids+=($!)
+done
+wait "${pids[@]}"
+wait_for 300 "fw1 to load the blocklist again" bl_holds fw1
+wait_for 300 "fw2 to load it again" bl_holds fw2
+wait_for 120 "fw1 in sync after the restart" in_sync fw1
+wait_for 120 "fw2 in sync after the restart" in_sync fw2
+sleep 75
+fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
+[ "$fetches" = 2 ] || fail "after a cold start the list was fetched $((fetches - 1)) times, not once: $(cat "$BL/http.log")"
+
 vpn_before_loss
 log "failover"
 sudo kill "$(sudo cat fw1.pid)"; rm -f fw1.pid
 vpn_moved "master loss"
 wait_for 60 "fw2 master" is_master fw2
 ns users ping -c 3 -W 2 192.0.2.1 >/dev/null || fail "gateway address unreachable after failover"
+# DNS at the gateway address answers at once: the standby's resolver
+# already listened there (ip-freebind). And its dns-listen check asks
+# every IPv4 address it listens on, now that it holds them (#402).
+seen=$(ns users dig +short +time=2 +tries=3 @192.0.2.1 printer.home.arpa A || true)
+[ "$seen" = 192.0.2.9 ] || fail "the resolver at 192.0.2.1 answered '$seen' after the failover (fw2 is the master)"
+v4_listeners=$(at fw2 'sudo grep -cE "^ *interface: [0-9.]+$" /run/sparewall/dns/unbound.conf')
+listen_all() {
+    status fw2 | jq -e --arg n "$v4_listeners addresses" '.health.checks[]
+        | select(.name == "dns-listen") | .level == "ok" and (.message | endswith($n))' >/dev/null
+}
+wait_for 30 "fw2's dns-listen to ask all $v4_listeners of its IPv4 listen addresses" listen_all
 # The same connection keeps going through fw2.
 sleep 10
 grep -q broken flow.log && fail "the connection broke in the failover: $(tail -5 flow.log)"
@@ -548,6 +628,9 @@ vip6 fw2 || fail "fw2 does not hold 2001:db8:10::1 after the failover"
 ns users ping -6 -c 2 -W 2 2001:db8:10::fffe >/dev/null || fail "the client cannot reach the ISP over IPv6 after the failover"
 [ "$(isp_mac6)" = "$VMAC" ] || fail "after the failover the ISP has 2001:db8:10::1 at $(isp_mac6), not $VMAC"
 wait_for 60 "fw2 reports the peer down" unreachable fw2
+token_works fw2 || fail "the token made on fw1 stopped working on fw2 after the failover"
+# The new master kept the copy it took from fw1 (#410).
+bl_holds fw2 || fail "fw2 lost the blocklist in the failover"
 # The client keeps its address, now from fw2. (Without flushing it first:
 # the connection above runs from it.)
 wait_for 120 "a DHCP lease from fw2" got_lease
@@ -569,6 +652,11 @@ fw1_locked() { [ "$(shadow_hash fw1)" = '!' ]; }
 wait_for 60 "fw1 follows the lock made while it was down" fw1_locked
 wait_for 60 "fw1 backup" is_backup fw1
 is_master fw2 || fail "fw2 gave up the gateway when fw1 returned (nopreempt)"
+# Revoked on fw2, the token it learned from fw1: revoked on fw1 too.
+at fw2 'sudo sparewall token revoke follows-the-pair' >/dev/null
+token_refused() { ! token_works "$1"; }
+token_refused fw2 || fail "the revoked token still works on fw2"
+wait_for 120 "the token revoked on fw2 to be refused on fw1" token_refused fw1
 check_wan fw2 fw1
 
 log "failback on request: sparewall failover (#122)"

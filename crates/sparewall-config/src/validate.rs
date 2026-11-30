@@ -57,6 +57,7 @@ fn run(doc: &Document, activation: bool) -> Vec<Issue> {
     v.management();
     v.zones();
     v.objects();
+    v.devices();
     v.policy();
     v.forwards();
     v.held_addresses();
@@ -1159,6 +1160,25 @@ impl Validator<'_> {
         }
         if let Some(src) = &m.sources {
             self.check_addr_match_any("management.sources", src);
+            // Not a device (#365): its addresses are learned from frames a
+            // host on the same link could forge, and these guard the
+            // node's own SSH and HTTPS.
+            let named_device = match src {
+                Match::Text(s) => s
+                    .strip_prefix('@')
+                    .is_some_and(|d| self.doc.devices.contains_key(d)),
+                Match::List(l) => l.iter().any(|i| {
+                    matches!(i, MatchItem::Text(s)
+                    if s.strip_prefix('@').is_some_and(|d| self.doc.devices.contains_key(d)))
+                }),
+                Match::Number(_) => false,
+            };
+            if named_device {
+                self.err(
+                    "management.sources",
+                    "a device can't be a management source: its addresses are learned from its frames, which another host on its network could forge",
+                );
+            }
             // IPv6 sources reach the node only where the management
             // network has IPv6 (#246): elsewhere they match nothing, and
             // with no IPv4 ones beside them nothing reaches SSH and HTTPS.
@@ -1340,9 +1360,25 @@ impl Validator<'_> {
         }
     }
 
-    /// An IPv4-only address match: a forward's.
+    /// An IPv4-only address match: a forward's. A device (#365) is its
+    /// IPv4 addresses here.
     fn check_addr_match(&mut self, p: &str, m: &Match) {
-        let f = self.check_addr_match_any(p, m);
+        let is_device = |i: &MatchItem| {
+            matches!(i, MatchItem::Text(s)
+                if s.strip_prefix('@').is_some_and(|d| self.doc.devices.contains_key(d)))
+        };
+        let rest = match m {
+            Match::List(l) if l.iter().any(is_device) => {
+                let rest: Vec<MatchItem> = l.iter().filter(|i| !is_device(i)).cloned().collect();
+                if rest.is_empty() {
+                    return;
+                }
+                Match::List(rest)
+            }
+            Match::Text(s) if is_device(&MatchItem::Text(s.clone())) => return,
+            other => other.clone(),
+        };
+        let f = self.check_addr_match_any(p, &rest);
         if f.v6 {
             self.err(p, "IPv4 only: forwards and NAT are IPv4's");
         }
@@ -1364,7 +1400,12 @@ impl Validator<'_> {
                 MatchItem::Text(s) if s.starts_with('@') => {
                     let name = &s[1..];
                     match self.doc.objects.get(name).map(|o| o.kind) {
-                        None => self.err(p, format!("no object named {name:?}")),
+                        // A device (#365): both families.
+                        None if self.doc.devices.contains_key(name) => {
+                            fam.v4 = true;
+                            fam.v6 = true;
+                        }
+                        None => self.err(p, format!("no object or device named {name:?}")),
                         Some(ObjectKind::Ipv4) => fam.v4 = true,
                         Some(ObjectKind::Ipv6) => fam.v6 = true,
                         Some(ObjectKind::Port) => {
@@ -1395,6 +1436,7 @@ impl Validator<'_> {
         for it in items {
             if let MatchItem::Text(s) = it {
                 let f = match s.strip_prefix('@') {
+                    Some(n) if self.doc.devices.contains_key(n) => Families { v4: true, v6: true },
                     Some(n) => match self.doc.objects.get(n).map(|o| o.kind) {
                         Some(ObjectKind::Ipv4) => Families {
                             v4: true,
@@ -2020,6 +2062,88 @@ impl Validator<'_> {
     }
 
     /// `blocklists` (#379).
+    /// Devices (#365): named like a blocklist (their sets' names follow),
+    /// never like an object, which rules name the same way; identified by
+    /// something; each MAC one device's.
+    fn devices(&mut self) {
+        use crate::devices::{MAX_FIXED, macs, name_ok, reservation};
+        let doc = self.doc;
+        let mut owner: BTreeMap<String, String> = BTreeMap::new();
+        for (n, d) in &doc.devices {
+            let p = format!("devices.{}", seg(n));
+            if !name_ok(n) {
+                self.err(
+                    &p,
+                    "a device's name is up to 32 lower-case letters, digits and -, starting with a letter",
+                );
+            }
+            if doc.objects.contains_key(n) {
+                self.err(
+                    &p,
+                    format!("an object is named {n:?} too: rules couldn't tell them apart"),
+                );
+            }
+            // Its sets' and chain's names are the ruleset's too.
+            let (s4, s6) = crate::devices::set_names(n);
+            for taken in [s4, s6, crate::devices::chain_name(n)] {
+                if doc.objects.contains_key(&taken) {
+                    self.err(
+                        &p,
+                        format!(
+                            "object {taken:?} has the name of this device's set in the ruleset"
+                        ),
+                    );
+                }
+            }
+            if d.mac.is_empty() && d.reservation.is_none() && d.addresses.is_empty() {
+                self.err(&p, "a device needs a mac, a reservation or addresses");
+            }
+            for (i, m) in d.mac.iter().enumerate() {
+                if !mac_ok(m) {
+                    self.err(
+                        format!("{p}.mac[{i}]"),
+                        "not a MAC address (aa:bb:cc:dd:ee:ff)",
+                    );
+                }
+            }
+            if let Some(r) = &d.reservation {
+                match r.split_once('/') {
+                    None => self.err(
+                        format!("{p}.reservation"),
+                        "expected <network>/<reservation>",
+                    ),
+                    Some(_) if reservation(doc, d).is_none() => self.err(
+                        format!("{p}.reservation"),
+                        format!("no DHCP reservation {r:?}"),
+                    ),
+                    Some(_) => {}
+                }
+            }
+            let (mut v4, mut v6) = (0, 0);
+            for (i, a) in d.addresses.iter().enumerate() {
+                match a.parse::<std::net::IpAddr>() {
+                    Ok(std::net::IpAddr::V4(_)) => v4 += 1,
+                    Ok(std::net::IpAddr::V6(_)) => v6 += 1,
+                    Err(_) => self.err(
+                        format!("{p}.addresses[{i}]"),
+                        "expected an IPv4 or IPv6 address (one host, not a prefix)",
+                    ),
+                }
+            }
+            if v4 > MAX_FIXED || v6 > MAX_FIXED {
+                self.err(
+                    format!("{p}.addresses"),
+                    format!("at most {MAX_FIXED} addresses of each family"),
+                );
+            }
+            for m in macs(doc, d) {
+                if let Some(other) = owner.insert(m.clone(), n.clone()) {
+                    self.err(&p, format!("MAC {m} is device {other:?}'s too"));
+                }
+            }
+        }
+    }
+
     fn blocklists(&mut self) {
         use crate::blocklists::{MIN_REFRESH_SECS, entry, name_ok};
         let doc = self.doc;
@@ -3166,6 +3290,19 @@ impl Validator<'_> {
     }
 }
 
+/// The forward that takes UDP `port` from a zone with a WAN network, if
+/// any.
+pub fn wan_udp_forward(doc: &Document, port: u16) -> Option<&str> {
+    doc.forwards
+        .iter()
+        .find(|(_, f)| {
+            f.proto == "udp"
+                && wan_zone(doc, f.from.as_deref().unwrap_or("wan"))
+                && match_has_port(doc, &f.dport, port)
+        })
+        .map(|(n, _)| n.as_str())
+}
+
 /// Whether a zone holds a WAN network.
 fn wan_zone(doc: &Document, zone: &str) -> bool {
     doc.networks_with_role(NetworkRole::Wan)
@@ -3179,13 +3316,8 @@ fn wan_udp_user(doc: &Document, port: u16) -> Option<String> {
         .networks_with_role(NetworkRole::Wan)
         .map(|(n, _)| n)
         .collect();
-    for (name, f) in &doc.forwards {
-        if f.proto == "udp"
-            && wan_zone(doc, f.from.as_deref().unwrap_or("wan"))
-            && match_has_port(doc, &f.dport, port)
-        {
-            return Some(format!("forwards.{}", seg(name)));
-        }
+    if let Some(name) = wan_udp_forward(doc, port) {
+        return Some(format!("forwards.{}", seg(name)));
     }
     if port == 53
         && let Some(d) = &doc.dns

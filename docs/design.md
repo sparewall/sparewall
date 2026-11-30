@@ -218,7 +218,8 @@ If a step fails, the coordinator **compensates**: it activates the previous gene
 What happens next depends on what failed:
 
 - **A failed new change** is not retried. The admin applies a fix or rolls back.
-- **A failed revert** of an expired pending change is retried every second until it succeeds. The pending change stays recorded, and health stays *failed*, until it does.
+- **A failed revert** of an expired pending change is retried every second until it succeeds. The pending change stays recorded, and health stays *failed*, until it does. It can't be confirmed any more once its window has closed (#417): a confirm would stop the retries with the mixture running.
+- **The next activation after a failure** applies every layer, as at boot, not only what differs from the recorded generation (#416). The recorded generation doesn't describe a mixture, and a diff against it would leave whatever the failure left in place. Once an activation succeeds, they are incremental again.
 
 Recording the change (step 5) can fail too, after activation succeeded, if `state.json` cannot be written. The node must then run whatever the readable record names:
 
@@ -269,6 +270,11 @@ Until it is confirmed the peer does not report it as applied, so the pair shows 
 A peer that never prepared the change cannot have been counted on, so it reverts at its own deadline as usual.
 
 If the peer cannot take the change first (it is unreachable or an older release), nothing changes on either node. With the peer unreachable, `--allow-diverge` applies the change locally as before, and the other node needs the same change.
+
+- **Only a pair in sync** changes its sync link (#418). The peer makes the checks it would make before running a pushed change (no change pending there, it follows what runs, not one it rejected) before it says it has taken it, so a refusal is the reply and nothing changes on either node.
+- **A push gets the same checks** whether or not the generation is already stored on the receiving node (#415). Stored isn't proof that it ran there, or was confirmed.
+- **`sparewall sync`** refuses while a change waits for confirmation on the node, and a node offers its peer only what it has confirmed. So a change that expires never comes back from the peer.
+- **A peer's change pending here** keeps its gate when the admin confirms it locally: it is confirmed only if it made nothing fail that worked before (#421). A local change can't go on top of it while it waits.
 
 OS upgrades are a separate order: the BACKUP is upgraded first, then the MASTER after it fails over (see [Releases, upgrades and versioning](#releases-upgrades-and-versioning)).
 
@@ -505,6 +511,49 @@ The coordinator renders the nftables ruleset from the document: a zone-based pol
 - **Objects** are named address and port sets rendered as nft named sets, of type `ipv4`, `ipv6` or `port`. Sets that networkd fills via `NFTSet=` (the WAN address, for example) appear as dynamic objects, so rules never hold literal addresses that DHCP can change. An `ipv6` object can also name hosts by their suffix in a network's prefix (`suffixes`), so a rule follows a delegated prefix the ISP renumbers.
 - **Both families:** a policy applies to IPv4 and IPv6 alike. A rule applies to the families its addresses and protocol allow (see [IPv6](#ipv6)).
 - **NAT** attaches to zone pairs (masquerade or SNAT outbound); **forwards** define inbound DNAT. A forward's `hairpin` zones may also use it by its outside address (NAT reflection); clients on the server's own network are then source-NATed to the firewall's address there, so replies return through it.
+
+### Devices (#365)
+
+A **device** is something on an inside network that rules, per-device caps (#330) and schedules (#331) can name, whatever its addresses are now. IPv4 is easy (a DHCP reservation fixes a device's address), but IPv6 isn't: inside networks use SLAAC, so a device picks its own addresses, several at once, and its temporary ones change daily or sooner. Sparewall hands none of them out, and a MAC only matches traffic *from* a device on its own link, never traffic *to* it after routing. So a device is a name with its MACs, and is matched by address, through sets the ruleset fills from the device's own packets.
+
+```yaml
+devices:
+  kids-tablet: { mac: ["aa:bb:cc:dd:ee:01"] }
+  tv: { reservation: lan/tv }              # its MAC and IPv4 address from the reservation
+  printer: { addresses: [192.0.2.9] }      # fixed addresses only: no MAC to learn from
+  laptop: { mac: ["aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"], addresses: ["2001:db8:1::20"] }
+
+policy:
+  kids->wan:
+    action: accept
+    rules:
+      no-tablet: { order: 100, src: "@kids-tablet", action: reject }
+```
+
+- **Where it lives:** a top-level `devices` map, not a kind of object. A device spans both families, which an `ipv4` or `ipv6` object can't, and it has fields no object has. Rules name it as `@<device>`, as they name an object, so the two share one namespace and validation refuses a name used for both.
+- **What identifies it:** one or more `mac`s, a DHCP `reservation` (`<network>/<name>`: its MAC, and its IPv4 address as a fixed one), and fixed `addresses` of either family. At least one of them. A MAC belongs to one device.
+- **Learning its addresses from its packets:** each device has an `ipv4_addr` and an `ipv6_addr` set, `dev_<device>_4` and `_6`, with `flags dynamic,timeout`. In prerouting, from the inside networks' interfaces, `ether saddr vmap { <mac> : jump dev_<device> }` sends a device's packets to its chain, which adds the source address to its set (`update @dev_<device>_6 { ip6 saddr timeout 1h }`, link-local addresses aside), refreshing it on every packet. Fixed addresses are elements without a timeout. So:
+  - **The first packet** from a new temporary address is learned before it reaches the forward chain, where the same packet already matches. Nothing waits on neighbour discovery or on sparewalld.
+  - **Both directions:** a rule matches `ip saddr @dev_<device>_4` going out and `ip daddr` coming back, and #330's caps classify downloads by `daddr` and uploads by `saddr` the same way.
+  - **Nothing reloads** when a device's addresses change. An apply does reload the ruleset, and the sets start over then: a device is learned again from its next packet, and a fixed address taken out of the document goes with the reload instead of staying as a permanent element.
+  - **A pair** needs nothing synced: each node learns from the packets it routes, so after a fail over the new master learns a device from its first packet through it. Until then, replies to it that arrive first can miss a rule for a few packets.
+  - **Cost:** one vmap lookup per packet from an inside network's Ethernet interfaces, and an update for a device's packets only.
+- **Stale addresses:** an address leaves the set an hour after the device last sent from it. A temporary IPv6 address is 64 random bits, so it isn't reused. An IPv4 address that DHCP hands to another device within the hour is in both devices' sets until then: sparewalld removes it from the old device's set when the lease moves (it watches leases already).
+- **Ethernet links only:** learning needs a frame's Ethernet header, so it runs on inside networks whose interfaces carry one: a port, a VLAN on a trunk, a bond. A network on a WireGuard tunnel (remote-access or site-to-site), or anything else without one, learns nothing: devices there, and devices behind another router, are matched by their fixed `addresses` only, and validation warns of a device with a `mac` and no inside network it could be learned on.
+- **Bounded:** each device's sets learn at most 16 IPv4 and 64 IPv6 addresses. Its fixed addresses are elements of the same sets, so each set's nft `size` is that bound plus the device's fixed addresses of its family, and they never take a learned address's room (validation refuses more than 64 fixed addresses a family, which no single device needs). A device's chain is `update … return`, then a counted rule that only packets whose address couldn't be learned reach, because the set is full: nft adds nothing to a full set, and the packet goes on unmatched, as from an unknown device (checked: a full set's `update` ends its rule and the packet passes). So a device sending from many forged addresses fills only its own sets, never another device's, and the counter (`/metrics`, `sparewall devices`, and the `devices` health check, degraded while one is full) says so. Its learned addresses expire as usual.
+- **Not access control against a hostile device on the same link:** a device can claim another's MAC or address. That is no worse than an address-based rule today, and the docs say so.
+- **Discovered devices:** the node lists what it can see on its inside networks, so a device is picked, not typed. One entry per MAC, merged from:
+  - **DHCP leases:** the MAC, the current IPv4 address, and the hostname the client sent;
+  - **reservations:** the MAC, the address and the reservation's name;
+  - **the neighbour table:** each network's MACs with their IPv4 and IPv6 addresses, which also finds devices with static addresses that never ask for a lease.
+
+  Each entry has its network and when it was last seen, and says whether a device already names that MAC, and which. It's read-only, for viewers and up: `Network.Discovered` in the API, `sparewall devices --discovered`, and in the web UI an **Add device** list on the Devices page that fills in the name (from the hostname), the MAC and, with a reservation, the reservation. Nothing is stored: it's what the node sees now, and on a pair, the master's view.
+- **Random MACs:** phones use a random MAC per network. It's usually stable for that network, but a user can reset it, and a device whose MAC changed is just not that device any more until its entry is updated. The discovered list shows the new MAC under the same hostname, beside the device that no longer matches, so it's easy to see and fix.
+- **Visibility:** `sparewall devices` and the Network page list each device with the addresses in its sets, so a rule that doesn't match can be explained.
+- **What #330 and #331 build on:** both only add rules that match a device's sets, so expiry and a lease moving apply to them as to any rule.
+  - **Schedules (#331)** are nft time matches on the same rules.
+  - **Caps (#330):** tc doesn't read nft sets, so nft classifies for it. A rule matching a device's sets sets `meta priority` to the device's HTB class (`1:<n>`), which HTB takes as the class without any `tc filter`. Downloads are classified on the inside network's egress by `daddr`. Uploads are classified on the WAN's by `saddr`, in a postrouting chain before source NAT (mangle priority), and the priority stays with the packet through NAT. An address that leaves a device's sets falls back to the network's default class on its next packet.
+- **Schema:** revision 9. Policies, forwards' `allow`, #330's caps and #331's schedules all take `@<device>` where they take an object.
 
 ### Raw rules
 

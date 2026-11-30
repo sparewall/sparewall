@@ -40,6 +40,10 @@ pub struct Generation {
     pub summary: Vec<String>,
 }
 
+/// The name a pruned generation's directory takes while it is deleted
+/// (#420), with its id.
+const PRUNING: &str = ".prune-";
+
 /// A change waiting for `Confirm`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
@@ -84,6 +88,10 @@ pub struct Pending {
     /// link) to look for it there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trying_old: bool,
+    /// Its window closed and the revert to `revert_to` started (#417): a
+    /// failed revert is retried, and it can't be confirmed any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reverting: bool,
 }
 
 /// A generation from the peer that failed to activate, or was reverted
@@ -205,7 +213,20 @@ fn to_json<T: Serialize>(v: &T) -> Vec<u8> {
 impl Store {
     pub fn open(root: impl Into<PathBuf>) -> Result<Store, Error> {
         let root = root.into();
-        fs::create_dir_all(root.join("generations")).map_err(|e| Error::io(&root, e))?;
+        let gens = root.join("generations");
+        fs::create_dir_all(&gens).map_err(|e| Error::io(&root, e))?;
+        // A prune a crash cut short (#420): finish it.
+        for e in fs::read_dir(&gens).into_iter().flatten().flatten() {
+            if e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(PRUNING))
+            {
+                let p = e.path();
+                if let Err(err) = fs::remove_dir_all(&p) {
+                    tracing::warn!(path = %p.display(), error = %err, "cannot finish pruning a generation");
+                }
+            }
+        }
         Ok(Store {
             root,
             sync_faults: Mutex::new(None),
@@ -413,8 +434,15 @@ impl Store {
             if protect.contains(id) {
                 continue;
             }
+            // Renamed aside first (#420), so a crash while it's deleted
+            // never leaves a generation that lists but can't be read: the
+            // aside name isn't a generation's, and `open` finishes it.
             let d = self.gen_dir(*id);
-            fs::remove_dir_all(&d).map_err(|e| Error::io(&d, e))?;
+            let gens = self.root.join("generations");
+            let aside = gens.join(format!("{PRUNING}{id}"));
+            fs::rename(&d, &aside).map_err(|e| Error::io(&d, e))?;
+            self.sync(&gens).map_err(|e| Error::io(&gens, e))?;
+            fs::remove_dir_all(&aside).map_err(|e| Error::io(&aside, e))?;
             removed.push(*id);
         }
         Ok(removed)

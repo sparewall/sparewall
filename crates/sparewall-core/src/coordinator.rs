@@ -247,6 +247,15 @@ fn link_change(old: &Value, new: &Value) -> bool {
     paired(old) && sync_link(old) != sync_link(new)
 }
 
+/// Whether a pending change's window has closed (#417): its revert
+/// started, or its deadline passed. No confirmation, the admin's or the
+/// peer's, takes it then: one would stop the retries of a failed revert
+/// with a mixture running. A prepared sync-link change has no deadline
+/// of its own.
+fn window_closed(p: &Pending) -> bool {
+    !p.prepared && (p.reverting || now_unix() >= p.deadline)
+}
+
 fn now_unix() -> i64 {
     jiff::Timestamp::now().as_second()
 }
@@ -681,6 +690,15 @@ impl<S: System> Coordinator<S> {
     pub fn apply(&mut self, value: Value, opts: &ApplyOptions) -> Result<ApplyResult, Error> {
         let state = self.check_base(opts.base)?;
         self.link_change_in_progress(&state)?;
+        // Not on top of a peer's change still waiting for its gate (#421):
+        // this would confirm it without one. The peer confirms it, or it
+        // reverts, within a minute or two.
+        if let Some(p) = state.pending.as_ref().filter(|p| p.from_peer) {
+            return Err(Error::invalid(format!(
+                "generation {} from the peer is waiting for the peer's confirmation: change it once that is done, or it reverts",
+                p.id
+            )));
+        }
         let (mut doc, warnings, rendered) = self.check(value)?;
         let mut warnings: Vec<String> = warnings.iter().map(ToString::to_string).collect();
         // Record the oldest schema revision that reads it (#168). Only a
@@ -998,6 +1016,13 @@ impl<S: System> Coordinator<S> {
         else {
             return Ok(());
         };
+        if window_closed(p) {
+            tracing::warn!(
+                id,
+                "ignored the peer's confirmation after the window closed"
+            );
+            return Ok(());
+        }
         if !p.peer_gate && p.needs_admin {
             return Ok(());
         }
@@ -1203,6 +1228,18 @@ impl<S: System> Coordinator<S> {
         if state.pending.as_ref().is_some_and(|p| p.link_change) {
             self.link_change_in_progress(&state)?;
         }
+        if let Some(p) = state
+            .pending
+            .as_ref()
+            .filter(|p| p.id == id && window_closed(p))
+        {
+            tracing::warn!(
+                id,
+                revert_to = p.revert_to,
+                "refused a confirm after the window closed"
+            );
+            return Err(Error::NotPending(id));
+        }
         if let Some(p) = state.pending.as_mut().filter(|p| p.id == id && p.peer_gate) {
             p.needs_admin = false;
             self.store.set_state(&state)?;
@@ -1213,6 +1250,10 @@ impl<S: System> Coordinator<S> {
             return Ok(());
         }
         match &state.pending {
+            // A peer's change keeps its health gate (#421): confirmed here
+            // only if it broke nothing that worked before it, as the
+            // peer's own confirmation is.
+            Some(p) if p.id == id && p.from_peer => self.confirm_received(id),
             Some(p) if p.id == id => self.finish_confirm(state, id),
             None if state.active == id => Ok(()),
             _ => Err(Error::NotPending(id)),
@@ -1238,6 +1279,15 @@ impl<S: System> Coordinator<S> {
             revert_to = p.revert_to,
             "confirm window expired; reverting"
         );
+        // Recorded before the revert, so that while a failed one is
+        // retried the change can't be confirmed (#417).
+        if !p.reverting {
+            let mut st = state.clone();
+            if let Some(q) = st.pending.as_mut() {
+                q.reverting = true;
+            }
+            self.store.set_state(&st)?;
+        }
         let from = state.active;
         let reason = if p.from_peer || p.peer_gate {
             "the peer did not confirm it in time"
@@ -1506,7 +1556,10 @@ impl<S: System> Coordinator<S> {
     /// [`Self::receive_history`], so a push never overwrites a change this
     /// node has not seen. A generation rejected here before is refused
     /// until something newer replaces it.
-    pub fn receive(&mut self, g: &Generation, value: Value, gate: PeerGate) -> Result<(), Error> {
+    /// Whether a push of `g` would be taken here (#418): the refusals
+    /// `receive` makes before it runs anything. `Ok(false)`: it runs here
+    /// already, so there's nothing to do.
+    pub fn can_receive(&mut self, g: &Generation) -> Result<bool, Error> {
         let state = self.store.state()?;
         if let Some(r) = &state.rejected
             && r.id == g.id
@@ -1517,17 +1570,12 @@ impl<S: System> Coordinator<S> {
                 g.id, r.reason
             )));
         }
-        if self.store.exists(g.id) {
-            let have = self.store.meta(g.id)?;
-            if have.hash == g.hash {
-                if state.active != g.id {
-                    self.check(self.document_value(g.id)?)?;
-                    let old = self.rendered_for(state.active)?;
-                    self.run_foreign(g, &old, gate, "peer push")?;
-                }
-                return Ok(());
-            }
+        if state.active == g.id && self.store.exists(g.id) && self.store.meta(g.id)?.hash == g.hash
+        {
+            return Ok(false);
         }
+        // Stored here or not (#415): stored isn't proof it ran or was
+        // confirmed (a local change that expired, an older one, history).
         // A local generation with this id and other content never ran here
         // (a failed apply, a crash before `state.json` named it, history or
         // a rejected push from the peer), so `install_foreign` sets it
@@ -1536,6 +1584,19 @@ impl<S: System> Coordinator<S> {
             return Err(Error::Conflict {
                 current: state.active,
             });
+        }
+        Ok(true)
+    }
+
+    pub fn receive(&mut self, g: &Generation, value: Value, gate: PeerGate) -> Result<(), Error> {
+        if !self.can_receive(g)? {
+            return Ok(());
+        }
+        if self.store.exists(g.id) && self.store.meta(g.id)?.hash == g.hash {
+            let active = self.store.state()?.active;
+            self.check(self.document_value(g.id)?)?;
+            let old = self.rendered_for(active)?;
+            return self.run_foreign(g, &old, gate, "peer push");
         }
         self.install_foreign(g, value, gate, "peer push")
     }
@@ -1807,6 +1868,13 @@ impl<S: System> Coordinator<S> {
             }
             return Err(Error::NotPending(id));
         };
+        if window_closed(&p) {
+            tracing::warn!(
+                id,
+                "refused the peer's confirmation after the window closed"
+            );
+            return Err(Error::NotPending(id));
+        }
         let newly: Vec<String> = self
             .failures()?
             .into_iter()
@@ -1851,6 +1919,11 @@ impl<S: System> Coordinator<S> {
     /// Install a generation's rendered files and reload what changed.
     fn activate(&mut self, id: u64, old: Option<&Rendered>, early: bool) -> Result<(), Error> {
         let t0 = Instant::now();
+        // After an activation failed (#416), what runs is a mixture the
+        // recorded generation doesn't describe: diffing against it would
+        // leave whatever the failure left. So every layer is applied, as
+        // at boot, until one succeeds.
+        let old = old.filter(|_| self.applied_hash.is_some());
         let r = self.rendered_for(id)?;
         let files = subsystem_files;
         let changed = |s: Subsystem| old.is_none_or(|o| o.subsystem(s) != r.subsystem(s));

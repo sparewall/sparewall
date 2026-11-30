@@ -340,6 +340,12 @@ fn run(args: Args) -> Result<(), String> {
         tracing::error!(error = %e, "cannot set the admin password");
     }
 
+    // API tokens follow the pair (#398): this node's in line with the
+    // shared ones, and any made by an older release shared.
+    if let Err(e) = coordinator.tokens_from_secrets(None) {
+        tracing::error!(error = %e, "cannot share the API tokens with the pair");
+    }
+
     let core: Core = Arc::new(Mutex::new(coordinator));
     let (tx, _) = broadcast::channel::<Value>(256);
     let pair: peer::Pair = Default::default();
@@ -537,7 +543,8 @@ fn run(args: Args) -> Result<(), String> {
                 if args.fake_system {
                     std::future::pending::<()>().await
                 }
-                blocklists::blocklist_loop(core.clone(), tx.clone(), args.state.clone()).await
+                blocklists::blocklist_loop(core.clone(), tx.clone(), args.state.clone(), pair.clone())
+                    .await
             } => Ok(()),
             () = async {
                 // A fake system has no resolver to forward for.

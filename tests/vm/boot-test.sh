@@ -646,6 +646,7 @@ done
 vm 'systemctl list-timers --all --no-legend sparewall-backup.timer'
 vm 'sudo sparewall status -o json' > before.json
 vm 'sudo sparewall secret list -o json' > secrets-before.json
+vm 'sudo sparewall token list -o json' > tokens-before.json
 vm 'sudo sparewall export' > export-before.yaml
 
 log "restore drill: the node is lost and reinstalled"
@@ -661,7 +662,10 @@ vm 'sudo sparewall status -o json' > status.json
 vm 'sudo systemctl stop sparewalld.socket sparewalld.service'
 vm "printf '%s\n' '$PASSWORD' > /tmp/pw"
 vm "sudo sparewall restore --repository $REPO --password-file /tmp/pw" 2>&1 | tee restore.txt
-grep -q '3 secrets' restore.txt || fail "the secrets were not restored"
+# Every cluster secret: the backup password, the admin's, log-token, and
+# each API token's record (#398), so tokens survive a reinstall.
+want=$(jq '[.[] | select(.class == "cluster")] | length' secrets-before.json)
+grep -q "$want secrets" restore.txt || fail "the secrets were not restored (want $want): $(cat restore.txt)"
 vm 'sudo test -s /var/lib/containers/storage/volumes/sparewall-kea-leases/_data/kea-leases4.csv' \
     || fail "the DHCP leases were not restored"
 vm 'sudo systemctl start sparewalld.socket sparewalld.service' || true
@@ -675,6 +679,12 @@ diff -u export-before.yaml export-after.yaml || fail "the restored document diff
 vm 'sudo sparewall secret list -o json' > secrets-after.json
 [ "$(jq -c '[.[].name]' secrets-after.json)" = "$(jq -c '[.[].name]' secrets-before.json)" ] \
     || fail "secrets differ: $(jq -c '[.[].name]' secrets-after.json)"
+# The API tokens come back with their records (#398): the same ones as
+# before (a revoked one's record is a tombstone, and stays revoked).
+vm 'sudo sparewall token list -o json' > tokens-after.json
+api_tokens() { jq -c '[.[] | select(.name | startswith("session-") | not) | .name] | sort' "$1"; }
+[ "$(api_tokens tokens-after.json)" = "$(api_tokens tokens-before.json)" ] \
+    || fail "the API tokens differ after the restore: $(api_tokens tokens-after.json), not $(api_tokens tokens-before.json)"
 vm 'ip -br link' | grep -q '^uplink ' || fail "port not named uplink after the restore"
 deadline=$((SECONDS + 180))
 until vm 'sudo sparewall health' >/dev/null 2>&1; do

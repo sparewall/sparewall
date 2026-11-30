@@ -264,10 +264,11 @@ pub async fn failover(
             let node = with_core_raw(core, events, |c| Ok(c.node().to_string()))
                 .await
                 .map_err(|e| e.to_string())?;
-            connect(link)
-                .await?
-                .failover(&node)
+            let mut conn = connect(link).await?;
+            // Bounded (#419): a stuck master would hold this up forever.
+            tokio::time::timeout(crate::peer::CALL_TIMEOUT, conn.failover(&node))
                 .await
+                .map_err(|_| format!("{master} timed out"))?
                 .map_err(|e| e.to_string())?
                 .map_err(|e| format!("{master} refused: {e}"))?;
             // The master yields; this node sees its own role change.
