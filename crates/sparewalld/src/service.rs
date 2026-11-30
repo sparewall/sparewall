@@ -1055,7 +1055,7 @@ where
                 message: format!("{ADMIN_PASSWORD} is removed with sparewall passwd --lock"),
             });
         }
-        let existed = with_core(&fw.core, &fw.events, move |c| c.secret_delete(&name)).await?;
+        let existed = with_core(&fw.core, &fw.events, move |c| c.secret_remove(&name)).await?;
         if !existed {
             return Err(FirewallError::NotSupported {
                 message: "no such secret".into(),
