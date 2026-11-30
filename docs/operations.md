@@ -698,7 +698,8 @@ policy:
 - **Limits:** a device learns at most 16 IPv4 and 64 IPv6 addresses at a time, on top of its fixed ones. One that sends from more is counted (`device:<name>:full` in the ruleset's counters) and its extra addresses aren't matched.
 - **What it's matched by now:** `sparewall devices` lists each device with its MACs, its fixed addresses, and the addresses it has been seen sending from, and says when a device's set is full.
 - **Finding a device to name:** `sparewall devices --discovered` lists what the node sees on its inside networks, by MAC: from DHCP leases (with the hostname the device gave), reservations, and the neighbour table, which also shows devices with static addresses and their IPv6 addresses. Each entry says which device already names it, if one does. `--network` narrows it to one network.
-- **After a change is applied,** the learned addresses start over, and each device is learned again from its next packet.
+- **After a change is applied, or a failover,** the learned addresses start over (on a pair, each node learns from the packets it routes), and each device is learned again from its next packet. Until then, a `dst` rule for it doesn't match traffic that reaches it first: an allow rule fails closed, and a deny rule fails open, for those few packets.
+- **An address that moves:** when DHCP leases an IPv4 address the device was learned from to another device, it leaves the device's set within a minute, so the old device's rules don't follow the address (#456).
 - **Not access control against a hostile device:** another device on the same network can send with a device's MAC or address. A per-device rule is no stronger than an address rule, and a device can't be a `management.sources` entry.
 
 ## IP blocklists
