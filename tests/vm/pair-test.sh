@@ -686,6 +686,21 @@ is_master fw2 || fail "fw2 is $(role fw2) after asking for the addresses, not MA
 wait_for 30 "fw1 back to BACKUP" is_backup fw1
 check_wan fw2 fw1
 
+log "a cut sync VLAN after a role swap: the standby, now master, doesn't take over DHCP (#438)"
+# fw2 is the master and Kea's standby; fw1, the primary, still answers on
+# the client networks, so its Kea goes on serving and fw2 must not too.
+t0=$(at fw2 'date +%s')
+for t in swtap1s swtap2s; do sudo bridge vlan del dev "$t" vid 4000; done
+wait_for 120 "fw2 reports the peer down" unreachable fw2
+sleep 30   # past the takeover's grace time
+if at fw2 "sudo journalctl -u sparewalld --since @$t0 --no-pager" | grep -q 'serving all DHCP clients'; then
+    fail "fw2 took over DHCP while fw1, the primary, still answered on the client networks"
+fi
+got_lease || fail "no DHCP lease with only the sync VLAN cut after the swap"
+for t in swtap1s swtap2s; do sudo bridge vlan add dev "$t" vid 4000; done
+wait_for 120 "fw1 in sync after the sync VLAN returned" in_sync fw1
+wait_for 60 "fw2 in sync after the sync VLAN returned" in_sync fw2
+
 log "a derived image in a local registry"
 # QEMU user networking reaches the host at 10.0.2.2.
 REGISTRY=sw-registry

@@ -667,6 +667,8 @@ FTFW mode, active/backup, bound to the tunnel addresses. Connection tracking is 
 
 With the Kea provider: hot-standby mode, with the HA hook and `lease_cmds`, both open source since Kea 3.0. Each Kea binds to its node's own addresses, not the gateway address; clients receive the gateway address as their router, so it does not matter if the VRRP master and the active Kea briefly differ. HA traffic uses the peer's tunnel address.
 
+Kea's standby declares its partner down only after enough unanswered clients, which a small network may never have, so the VRRP master has Kea serve the primary's scope too (`ha-scopes`) when the peer is gone: unreachable over the sync tunnel, and answering ARP on none of the client networks (`reach`). Both are needed (#438): the Kea roles follow `cluster.nodes`, VRRP doesn't fail back, so after a failover the master is often Kea's standby, and a cut sync path alone (which carries Kea's HA too) would otherwise make both nodes serve the whole pool, unreplicated. When the peer returns and both servers are in hot-standby again, the master serves its own scopes again. A `dhcp` health check reads Kea's HA state: degraded while this node serves the whole pool, after Kea's HA terminated, or while it has waited or synced for five minutes.
+
 ### Failover sequence
 
 1. The standby's keepalived stops seeing adverts and becomes MASTER, adding every gateway address and announcing it with gratuitous ARP.
