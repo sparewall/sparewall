@@ -59,6 +59,7 @@ export class Shell implements OnInit, OnDestroy {
   private readonly allPages = [
     { path: '/status', icon: 'monitor_heart', label: 'Status', role: 'viewer' as Role },
     { path: '/policy', icon: 'grid_view', label: 'Zone policy', role: 'viewer' as Role },
+    { path: '/devices', icon: 'devices', label: 'Devices', role: 'viewer' as Role },
     { path: '/config', icon: 'tune', label: 'Configuration', role: 'viewer' as Role },
     { path: '/history', icon: 'history', label: 'History', role: 'viewer' as Role },
     { path: '/logs', icon: 'receipt_long', label: 'Logs', role: 'viewer' as Role },
