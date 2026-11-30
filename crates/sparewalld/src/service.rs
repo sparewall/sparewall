@@ -8,13 +8,13 @@ use std::sync::{Arc, Mutex};
 use futures_util::Stream;
 use serde_json::{Value, json};
 use sparewall_api::{
-    ApplyReply, BackupReply, BindReply, CaptureReply, CheckBackupPasswordReply, ConfigReply, Empty,
-    EventReply, ExportReply, FailoverReply, FirewallError, GenerationReply, HealthCheck,
-    HealthReply, HistoryReply, HitReply, HitsReply, LogEntry, LogReply, LoginReply, LogsReply,
-    Neighbour, NeighboursReply, QueryReply, Route, RoutesReply, RuleHit, SecretInfo,
-    SecretListReply, SecretSetReply, StatusReply, TokenCreateReply, TokenInfo, TokenListReply,
-    ToolReply, UpgradeCheckReply, UpgradeStartReply, UserInfo, UserListReply, ValidateReply,
-    ValidationIssue, VpnConfigReply,
+    ApplyReply, BackupReply, BindReply, CaptureReply, CheckBackupPasswordReply, ConfigReply,
+    DeviceState, DevicesReply, DiscoveredDevice, DiscoveredReply, Empty, EventReply, ExportReply,
+    FailoverReply, FirewallError, GenerationReply, HealthCheck, HealthReply, HistoryReply,
+    HitReply, HitsReply, LogEntry, LogReply, LoginReply, LogsReply, Neighbour, NeighboursReply,
+    QueryReply, Route, RoutesReply, RuleHit, SecretInfo, SecretListReply, SecretSetReply,
+    StatusReply, TokenCreateReply, TokenInfo, TokenListReply, ToolReply, UpgradeCheckReply,
+    UpgradeStartReply, UserInfo, UserListReply, ValidateReply, ValidationIssue, VpnConfigReply,
 };
 use sparewall_core::hostop::HostOp;
 use sparewall_core::pair::SyncState;
@@ -1660,6 +1660,88 @@ where
             }
         };
         s
+    }
+
+    /// The document's devices (#365), with the addresses each is matched
+    /// by now: fixed, and learned from its packets.
+    #[zlink(rename = "Devices", types = [DeviceState])]
+    async fn diagnostics_devices(
+        &mut self,
+        #[zlink(state)] fw: &mut Shared,
+    ) -> Result<DevicesReply, FirewallError> {
+        let doc = with_core(&fw.core, &fw.events, |c| c.active_document()).await?;
+        let Some(doc) = doc else {
+            return Ok(DevicesReply { devices: vec![] });
+        };
+        let mut out = Vec::new();
+        for (name, d) in &doc.devices {
+            let (s4, s6) = sparewall_config::devices::set_names(name);
+            let mut sets = Vec::new();
+            for s in [s4, s6] {
+                let o = tokio::process::Command::new("nft")
+                    .args([
+                        "-j",
+                        "list",
+                        "set",
+                        "inet",
+                        sparewall_render::nft::TABLE,
+                        &s,
+                    ])
+                    .output()
+                    .await
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
+                sets.push(o);
+            }
+            out.push(crate::discover::device_state(
+                &doc,
+                name,
+                d,
+                [sets[0].as_ref(), sets[1].as_ref()],
+            ));
+        }
+        Ok(DevicesReply { devices: out })
+    }
+
+    /// What this node sees on its inside networks, by MAC (#365), to
+    /// name as devices: from DHCP leases, reservations and the neighbour
+    /// table, each marked with the device that already names it.
+    #[zlink(rename = "Discovered", types = [DiscoveredDevice])]
+    async fn diagnostics_discovered(
+        &mut self,
+        network: Option<String>,
+        #[zlink(state)] fw: &mut Shared,
+    ) -> Result<DiscoveredReply, FirewallError> {
+        let (doc, node) = with_core(&fw.core, &fw.events, |c| {
+            Ok((c.active_document()?, c.node().to_string()))
+        })
+        .await?;
+        let Some(doc) = doc else {
+            return Ok(DiscoveredReply { devices: vec![] });
+        };
+        if let Some(n) = &network
+            && !doc.networks.contains_key(n)
+        {
+            return Err(FirewallError::NotSupported {
+                message: format!("no network named {n}"),
+            });
+        }
+        let csv = tokio::task::spawn_blocking(|| {
+            std::fs::read_to_string(sparewall_config::providers::KEA_LEASES).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        let leases = crate::discover::leases(&csv, jiff::Timestamp::now().as_second());
+        let (map, _) = fw.network_filter(None).await?;
+        let mut neigh = Vec::new();
+        for fam in ["4", "6"] {
+            let j = crate::network::ip_json(&[&format!("-{fam}"), "neigh", "show"]).await?;
+            neigh.extend(crate::network::neighbours(&j, fam, &map));
+        }
+        Ok(DiscoveredReply {
+            devices: crate::discover::discovered(&doc, &node, &leases, &neigh, network.as_deref()),
+        })
     }
 
     /// The neighbour table (ARP and NDP), of one network or all, each

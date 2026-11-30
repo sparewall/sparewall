@@ -676,6 +676,8 @@ policy:
 - **Learning:** on an inside network the firewall sees the device's frames (a port, a VLAN, a bond), each address the device sends from joins the device's set for an hour after its last packet. The first packet from a new address is learned before any rule looks at it, so a rule matches from the start, both ways: traffic from the device, and replies and downloads to it.
 - **Without a MAC to learn from:** a device on a WireGuard network, or behind another router, is matched by its fixed `addresses` only.
 - **Limits:** a device learns at most 16 IPv4 and 64 IPv6 addresses at a time, on top of its fixed ones. One that sends from more is counted (`device:<name>:full` in the ruleset's counters) and its extra addresses aren't matched.
+- **What it's matched by now:** `sparewall devices` lists each device with its MACs, its fixed addresses, and the addresses it has been seen sending from, and says when a device's set is full.
+- **Finding a device to name:** `sparewall devices --discovered` lists what the node sees on its inside networks, by MAC: from DHCP leases (with the hostname the device gave), reservations, and the neighbour table, which also shows devices with static addresses and their IPv6 addresses. Each entry says which device already names it, if one does. `--network` narrows it to one network.
 - **After a change is applied,** the learned addresses start over, and each device is learned again from its next packet.
 - **Not access control against a hostile device:** another device on the same network can send with a device's MAC or address. A per-device rule is no stronger than an address rule, and a device can't be a `management.sources` entry.
 
