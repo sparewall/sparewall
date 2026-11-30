@@ -159,6 +159,21 @@ describe('Devices', () => {
     ]);
   });
 
+  it('offers Add again for a device removed in the draft', async () => {
+    const t = setup();
+    await t.serve();
+    expect(t.button('Add aa:bb:cc:dd:ee:01')).toBeUndefined();
+    t.button('Edit tv')!.click();
+    await t.fixture.whenStable();
+    t.closed.next({ remove: true });
+    t.closed.complete();
+    for (let i = 0; i < 3; i++) {
+      await t.fixture.whenStable();
+      t.fixture.detectChanges();
+    }
+    expect(t.button('Add aa:bb:cc:dd:ee:01')).toBeTruthy();
+  });
+
   it('offers no edits to a viewer', async () => {
     const t = setup(false);
     await t.serve();

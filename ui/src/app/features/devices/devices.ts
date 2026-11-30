@@ -16,6 +16,7 @@ import {
   deviceFor,
   identifiedBy,
   maybeWas,
+  namedBy,
   suggestName,
   withDevice,
   withMac,
@@ -62,14 +63,22 @@ export class Devices extends DraftPage implements OnInit {
     const was = this.current.hasValue() ? (this.current.value().config.devices ?? {}) : {};
     return Object.keys(was).filter((n) => !(n in now));
   });
-  /** What the node sees: those no device names first, then the rest. */
+  /**
+   * What the node sees, each with the device that names it in the draft,
+   * which may differ from the node's (review of #434): those no device
+   * names first, then the rest.
+   */
   protected readonly seen = computed(() => {
     const d = this.draft();
     return this.discovered()
-      .map((x) => ({ ...x, was: d ? maybeWas(x, d) : undefined }))
+      .map((x) => ({
+        ...x,
+        was: d ? maybeWas(x, d) : undefined,
+        named: d ? namedBy(d, x.mac, x.reservation) : (x.device ?? undefined),
+      }))
       .sort(
         (a, b) =>
-          Number(!!a.device) - Number(!!b.device) ||
+          Number(!!a.named) - Number(!!b.named) ||
           (a.hostname ?? '~').localeCompare(b.hostname ?? '~') ||
           a.mac.localeCompare(b.mac),
       );
@@ -94,13 +103,6 @@ export class Devices extends DraftPage implements OnInit {
     } finally {
       this.loading.set(false);
     }
-  }
-
-  /** A MAC's device in the draft (which may differ from the node's). */
-  protected named(x: Discovered): string | undefined {
-    const all = this.draft()?.devices ?? {};
-    for (const [n, d] of Object.entries(all)) if (d.mac?.includes(x.mac)) return n;
-    return x.device ?? undefined;
   }
 
   protected add(x?: Discovered): Promise<void> {

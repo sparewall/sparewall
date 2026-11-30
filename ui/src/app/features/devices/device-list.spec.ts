@@ -4,6 +4,7 @@ import {
   deviceFor,
   identifiedBy,
   maybeWas,
+  namedBy,
   suggestName,
   withDevice,
   withMac,
@@ -45,7 +46,7 @@ describe('device list', () => {
 
   it('notices an unnamed MAC under an existing device name', () => {
     expect(maybeWas(seen({ hostname: 'TV.lan' }), doc())).toBe('tv');
-    expect(maybeWas(seen({ hostname: 'TV', device: 'tv' }), doc())).toBeUndefined();
+    expect(maybeWas(seen({ hostname: 'TV', mac: 'aa:bb:cc:dd:ee:01' }), doc())).toBeUndefined();
     expect(maybeWas(seen({ hostname: 'other' }), doc())).toBeUndefined();
   });
 
@@ -63,6 +64,22 @@ describe('device list', () => {
     ]);
     expect(withMac(d, 'tv', 'aa:bb:cc:dd:ee:01').devices!['tv'].mac).toHaveLength(1);
     expect(d.devices).toEqual({ tv: { mac: ['aa:bb:cc:dd:ee:01'] } });
+  });
+
+  it('names a MAC from the draft: its MACs, any case, or its reservation', () => {
+    const d = {
+      ...doc(),
+      dhcp: {
+        lan: { reservations: { printer: { mac: 'AA:BB:CC:DD:EE:07', address: '192.0.2.7' } } },
+      },
+      devices: { tv: { mac: ['AA:BB:CC:DD:EE:01'] }, printer: { reservation: 'lan/printer' } },
+    } as unknown as Document;
+    expect(namedBy(d, 'aa:bb:cc:dd:ee:01')).toBe('tv');
+    expect(namedBy(d, 'aa:bb:cc:dd:ee:07')).toBe('printer');
+    expect(namedBy(d, 'aa:bb:cc:dd:ee:99', 'lan/printer')).toBe('printer');
+    expect(namedBy(d, 'aa:bb:cc:dd:ee:99')).toBeUndefined();
+    // Removed in the draft: no longer named, whatever the node says.
+    expect(namedBy(withDevice(d, 'tv', undefined), 'aa:bb:cc:dd:ee:01')).toBeUndefined();
   });
 
   it('says what identifies a device', () => {

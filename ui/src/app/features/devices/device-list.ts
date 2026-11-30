@@ -43,7 +43,7 @@ export function deviceFor(d: Discovered): Device {
  * device's name.
  */
 export function maybeWas(d: Discovered, doc: Document): string | undefined {
-  if (d.device || !d.hostname) return undefined;
+  if (!d.hostname || namedBy(doc, d.mac, d.reservation)) return undefined;
   const name = d.hostname.toLowerCase().split('.')[0];
   return doc.devices && name in doc.devices ? name : undefined;
 }
@@ -71,6 +71,35 @@ export function withMac(doc: Document, name: string, mac: string): Document {
   const macs = [...(d.mac ?? [])];
   if (!macs.includes(mac)) macs.push(mac);
   return withDevice(doc, name, { ...d, mac: macs });
+}
+
+/** A reservation's MAC (`<network>/<name>`), lower case, from the document. */
+export function reservationMac(doc: Document, reservation: string): string | undefined {
+  const [net, name] = reservation.split('/');
+  const n = doc.dhcp?.[net] as Schemas['Document.DhcpNetwork'] | undefined;
+  return n?.reservations?.[name]?.mac?.toLowerCase();
+}
+
+/**
+ * The device that names a MAC in `doc` (the draft, not the node's
+ * configuration): by one of its MACs, or its reservation's.
+ */
+export function namedBy(
+  doc: Document,
+  mac: string,
+  reservation?: string | null,
+): string | undefined {
+  const m = mac.toLowerCase();
+  for (const [name, d] of Object.entries(doc.devices ?? {})) {
+    if (d.mac?.some((x) => x.toLowerCase() === m)) return name;
+    if (
+      d.reservation &&
+      (d.reservation === reservation || reservationMac(doc, d.reservation) === m)
+    ) {
+      return name;
+    }
+  }
+  return undefined;
 }
 
 /** What identifies a device, in words. */

@@ -149,7 +149,7 @@
                 }
               </td>
               <td>
-                @if (named(x); as n) {
+                @if (x.named; as n) {
                   {{ n }}
                 } @else if (session.can('operator')) {
                   <button
