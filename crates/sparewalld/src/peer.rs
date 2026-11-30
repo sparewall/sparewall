@@ -362,18 +362,21 @@ impl PeerInterface {
 
     async fn upgrade(&mut self, image: String) -> Result<UpgradeReply, PeerError> {
         use sparewall_core::host::{HostUpgrade, UpgradeHost};
-        // The master is upgraded last, by itself: never reboot the node
-        // holding the gateway addresses on the peer's word (#454).
-        if self
+        // Only the standby, known to be: never reboot the node holding the
+        // gateway addresses, or one whose role isn't known yet, on the
+        // peer's word (#454, review of #458).
+        let role = self
             .pair
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .role
-            .as_deref()
-            == Some("MASTER")
-        {
+            .clone();
+        if role.as_deref() != Some("BACKUP") {
             return Err(PeerError::Rejected {
-                message: "this node is the master: the roles moved during the run".into(),
+                message: format!(
+                    "this node is {}, not BACKUP: the roles moved during the run",
+                    role.as_deref().unwrap_or("of unknown role")
+                ),
             });
         }
         let staged = tokio::task::spawn_blocking(move || HostUpgrade.stage(&image))

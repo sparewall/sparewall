@@ -468,16 +468,10 @@ pub async fn plan(
         own,
         peer: peer_addr,
     };
-    let p = pair.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    if p.state.as_ref().map(|s| s.name()) != Some("in-sync") {
-        return Err(format!(
-            "the pair is not in sync ({:?}); upgrade only an in-sync pair",
-            p.state.map(|s| s.name())
-        ));
-    }
     // A held pair (#453): neither node holds the gateway addresses, so
-    // there is nothing to hand over. This node is upgraded on its own; the
-    // peer is upgraded by running it there.
+    // there is nothing to hand over, and nothing asked of the peer: its
+    // sync state doesn't matter (review of #458). This node is upgraded
+    // on its own; the peer is upgraded by running it there.
     if doc.as_ref().is_some_and(|d| d.cluster.hold) {
         refuse_older(&target, allow_downgrade).await?;
         return Ok(Planned::Run {
@@ -489,6 +483,13 @@ pub async fn plan(
                 format!("reboot {node}; then run sparewall upgrade on {peer} too"),
             ],
         });
+    }
+    let p = pair.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if p.state.as_ref().map(|s| s.name()) != Some("in-sync") {
+        return Err(format!(
+            "the pair is not in sync ({:?}); upgrade only an in-sync pair",
+            p.state.map(|s| s.name())
+        ));
     }
     match p.role.as_deref() {
         Some("MASTER") => {}
