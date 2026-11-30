@@ -365,20 +365,14 @@ impl PeerInterface {
         // Only the standby, known to be: never reboot the node holding the
         // gateway addresses, or one whose role isn't known yet, on the
         // peer's word (#454, review of #458).
-        let role = self
-            .pair
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .role
-            .clone();
-        if role.as_deref() != Some("BACKUP") {
-            return Err(PeerError::Rejected {
-                message: format!(
-                    "this node is {}, not BACKUP: the roles moved during the run",
-                    role.as_deref().unwrap_or("of unknown role")
-                ),
-            });
-        }
+        let role = || {
+            self.pair
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .role
+                .clone()
+        };
+        standby_only(role().as_deref(), None).map_err(|message| PeerError::Rejected { message })?;
         let staged = tokio::task::spawn_blocking(move || HostUpgrade.stage(&image))
             .await
             .map_err(|e| PeerError::Rejected {
@@ -390,6 +384,10 @@ impl PeerInterface {
                 message: "already running the newest image".into(),
             });
         };
+        // Again before the reboot: staging can take minutes, and the node
+        // may have become the master meanwhile (review of #458).
+        standby_only(role().as_deref(), Some(&staged))
+            .map_err(|message| PeerError::Rejected { message })?;
         HostUpgrade
             .reboot_soon()
             .map_err(|message| PeerError::Rejected { message })?;
@@ -1252,9 +1250,42 @@ pub fn reachable(pair: &Pair) -> (bool, bool, Option<SyncState>) {
     (p.paired, p.reachable, p.state.clone())
 }
 
+/// Whether this node may stage, or (with what it `staged`) reboot, on the
+/// peer's word: only as the standby, known to be (#454). Never the node
+/// holding the gateway addresses, or one whose role isn't known yet.
+fn standby_only(role: Option<&str>, staged: Option<&str>) -> Result<(), String> {
+    if role == Some("BACKUP") {
+        return Ok(());
+    }
+    let role = role.unwrap_or("of unknown role");
+    Err(match staged {
+        None => format!("this node is {role}, not BACKUP: the roles moved during the run"),
+        Some(s) => format!(
+            "staged {s}, but this node became {role} meanwhile: not rebooting it; it boots the new image at its next reboot"
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #454, review of #458: the peer stages and reboots only as BACKUP,
+    /// and checks again after staging.
+    #[test]
+    fn only_the_standby_stages_and_reboots() {
+        assert!(standby_only(Some("BACKUP"), None).is_ok());
+        assert!(standby_only(Some("BACKUP"), Some("img@sha256:new")).is_ok());
+        for role in [Some("MASTER"), Some("FAULT"), None] {
+            let e = standby_only(role, None).unwrap_err();
+            assert!(e.contains("roles moved"), "{e}");
+            let e = standby_only(role, Some("img@sha256:new")).unwrap_err();
+            assert!(
+                e.contains("not rebooting") && e.contains("img@sha256:new"),
+                "{e}"
+            );
+        }
+    }
 
     /// #419: a call the peer never answers ends, as unreachable.
     #[tokio::test]
