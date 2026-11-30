@@ -1483,7 +1483,22 @@ previous image.
 If a run stops with one node on the new image (a failure after the
 handover, or a reboot during it), run `sparewall upgrade` again. A master
 that already runs the target upgrades only the standby and keeps the
-gateway addresses: no handover, no reboot of the master. Releases before
+gateway addresses: no handover, no reboot of the master. A standby that
+already runs it (a run that stopped after the standby's reboot) isn't
+staged again: the master checks it and hands over (#439).
+
+The gate waits for the standby to return on this node's configuration as
+it is then, so a change applied during the run doesn't fail it (#440). A
+gate that times out says what it was waiting for: the new image, the
+standby's health, its role, or the configuration. The roles are checked
+again just before the standby is told to reboot, and the standby refuses
+if it has become the master: if a failover happened during the download,
+nothing is rebooted, and the run says the roles moved (#454).
+
+**A held pair** (`cluster.hold`) has no master: neither node holds the
+gateway addresses. `sparewall upgrade` there upgrades the node it is run
+on, alone, with no handover; run it on each node. A scheduled window on a
+held pair is skipped and recorded on both nodes (#453). Releases before
 0.3.2 hand over and reboot the master regardless; with one of those as
 master, run `sudo bootc upgrade && sudo systemctl reboot` on the standby
 instead, which moves no addresses. The containers signature policy

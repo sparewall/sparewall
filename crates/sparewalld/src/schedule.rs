@@ -174,6 +174,13 @@ pub struct Facts {
 /// Why this window is skipped, or `None` to go ahead. `Err` means this
 /// node is not the one to run it (a backup): nothing worth recording.
 pub fn precondition(f: &Facts, blocking: Option<&Attempt>) -> Result<Option<String>, ()> {
+    // Before the role: a held pair's nodes are both in FAULT, and the skip
+    // should be recorded, not silent (#453).
+    if f.held {
+        return Ok(Some(
+            "the pair is held (cluster.hold): run sparewall upgrade on each node".into(),
+        ));
+    }
     if f.role != "standalone" && f.role != "MASTER" {
         return Err(());
     }
@@ -184,8 +191,6 @@ pub fn precondition(f: &Facts, blocking: Option<&Attempt>) -> Result<Option<Stri
         ))
     } else if f.pending {
         Some("a change waits for confirmation".into())
-    } else if f.held {
-        Some("the pair is held (cluster.hold)".into())
     } else if f.role == "MASTER" && f.sync != "in-sync" {
         Some(format!("the pair is not in sync ({})", f.sync))
     } else if f.health != "ok" {
@@ -657,13 +662,16 @@ mod tests {
             }),
             "a change waits for confirmation"
         );
-        assert_eq!(
-            why(Facts {
-                held: true,
-                ..facts("MASTER")
-            }),
-            "the pair is held (cluster.hold)"
-        );
+        // A held pair's nodes are both in FAULT: the skip is recorded (#453).
+        for role in ["MASTER", "FAULT"] {
+            assert_eq!(
+                why(Facts {
+                    held: true,
+                    ..facts(role)
+                }),
+                "the pair is held (cluster.hold): run sparewall upgrade on each node"
+            );
+        }
         assert_eq!(
             why(Facts {
                 sync: "peer-unreachable".into(),
