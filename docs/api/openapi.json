@@ -3155,6 +3155,13 @@
         "additionalProperties": false,
         "description": "A device of the document (#365), with the addresses the firewall matches it by now.",
         "properties": {
+          "error": {
+            "description": "A set of it couldn't be read (not loaded yet, or nft failed): what it learned is then unknown, not empty.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "fixed": {
             "description": "Its fixed addresses, and its reservation's.",
             "items": {

@@ -1813,6 +1813,11 @@ impl App {
                     ),
                     _ => {
                         print!("{}", device_table(&r.devices));
+                        for d in &r.devices {
+                            if let Some(e) = &d.error {
+                                eprintln!("{}: what it learned is unknown: {e}", d.name);
+                            }
+                        }
                         for d in r.devices.iter().filter(|d| d.full) {
                             eprintln!(
                                 "{}: a set is full, so addresses it sends from beyond the limit aren't matched",

@@ -186,14 +186,22 @@ pub fn device_state(
     doc: &Document,
     name: &str,
     d: &sparewall_config::model::Device,
-    sets: [Option<&serde_json::Value>; 2],
+    sets: [Result<&serde_json::Value, &str>; 2],
 ) -> sparewall_api::DeviceState {
     use sparewall_config::devices::{LEARN_V4, LEARN_V6, fixed, macs};
     let (f4, f6) = fixed(doc, d);
     let mut learned = Vec::new();
     let mut full = false;
+    let mut errors = Vec::new();
     for ((set, fx), limit) in sets.into_iter().zip([&f4, &f6]).zip([LEARN_V4, LEARN_V6]) {
-        let els = set.map(crate::lease::set_elements).unwrap_or_default();
+        // Unreadable isn't empty: say so (review of #429).
+        let els = match set {
+            Ok(v) => crate::lease::set_elements(v),
+            Err(e) => {
+                errors.push(e.to_string());
+                continue;
+            }
+        };
         let l: Vec<String> = els.into_iter().filter(|e| !fx.contains(e)).collect();
         full |= l.len() >= limit;
         learned.extend(l);
@@ -204,6 +212,7 @@ pub fn device_state(
         fixed: f4.into_iter().chain(f6).collect(),
         learned,
         full,
+        error: (!errors.is_empty()).then(|| errors.join("; ")),
     }
 }
 
@@ -295,22 +304,27 @@ mod tests {
         let d = &doc.devices["nas"];
         let v4 = listing(&["192.0.2.30"], &["192.0.2.140"]);
         let v6 = listing(&[], &["2001:db8::140"]);
-        let s = device_state(&doc, "nas", d, [Some(&v4), Some(&v6)]);
+        let s = device_state(&doc, "nas", d, [Ok(&v4), Ok(&v6)]);
         assert_eq!(s.fixed, ["192.0.2.30"]);
         assert_eq!(s.learned, ["192.0.2.140", "2001:db8::140"]);
         assert_eq!(s.macs, ["aa:bb:cc:dd:ee:05"]);
         assert!(!s.full);
+        assert_eq!(s.error, None);
         // Sixteen learned IPv4 addresses: full.
         let many: Vec<String> = (0..16).map(|i| format!("192.0.2.{}", 150 + i)).collect();
         let refs: Vec<&str> = many.iter().map(String::as_str).collect();
         let v4 = listing(&["192.0.2.30"], &refs);
-        assert!(device_state(&doc, "nas", d, [Some(&v4), None]).full);
-        // No sets yet (before an apply): nothing learned.
-        assert!(
-            device_state(&doc, "nas", d, [None, None])
-                .learned
-                .is_empty()
+        let empty = listing(&[], &[]);
+        assert!(device_state(&doc, "nas", d, [Ok(&v4), Ok(&empty)]).full);
+        // A set that can't be read: unknown, not empty.
+        let s = device_state(
+            &doc,
+            "nas",
+            d,
+            [Err("No such file or directory"), Ok(&empty)],
         );
+        assert!(s.learned.is_empty());
+        assert_eq!(s.error.as_deref(), Some("No such file or directory"));
     }
 
     #[test]

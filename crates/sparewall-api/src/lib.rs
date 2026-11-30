@@ -1030,6 +1030,9 @@ pub struct DeviceState {
     /// A set of it is full: addresses it sends from beyond the limit
     /// aren't learned, and its rules don't match them.
     pub full: bool,
+    /// A set of it couldn't be read (not loaded yet, or nft failed): what
+    /// it learned is then unknown, not empty.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]

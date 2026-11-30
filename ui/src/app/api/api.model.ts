@@ -946,6 +946,8 @@ export interface Schemas {
   };
   /** A device of the document (#365), with the addresses the firewall matches it by now. */
   "org.sparewall.Diagnostics.DeviceState": {
+    /** A set of it couldn't be read (not loaded yet, or nft failed): what it learned is then unknown, not empty. */
+    "error"?: string | null;
     /** Its fixed addresses, and its reservation's. */
     "fixed": Array<string>;
     /** A set of it is full: addresses it sends from beyond the limit aren't learned, and its rules don't match them. */
