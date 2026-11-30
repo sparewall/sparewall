@@ -206,7 +206,9 @@ async fn fetch(url: &str) -> Result<String, FetchError> {
 /// requests isn't asked again soon (#426).
 const REFUSED_RETRY: Duration = Duration::from_secs(3600);
 /// The longest a `Retry-After` is honoured for.
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
+/// How long a copy no filter names is kept (#444).
+const RETIRE: Duration = Duration::from_secs(24 * 3600);
+pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Why a fetch failed (#426): the reply, with what the publisher said of
 /// its limits, and whether it refused the request.
@@ -419,6 +421,10 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
     let dir = Path::new(DNS_DIR);
     let mut rx = events.subscribe();
     let mut failed: BTreeMap<String, Failure> = BTreeMap::new();
+    // Lists that came back empty once after having names (#447), and
+    // copies no filter names, since when (#444).
+    let mut empty_held: BTreeSet<String> = BTreeSet::new();
+    let mut retired: BTreeMap<PathBuf, Instant> = BTreeMap::new();
     loop {
         let doc = with_core_raw(&core, &events, |c| c.active_document())
             .await
@@ -433,24 +439,42 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
             if !due || waiting {
                 continue;
             }
-            match fetch(u).await {
-                Ok(text) => {
-                    let names = filters::parse_list(&text);
-                    let mut body = names.join("\n");
-                    body.push('\n');
-                    match sparewall_core::store::write_atomic(&p, body.as_bytes()) {
-                        Ok(()) => {
-                            tracing::info!(
-                                list = u,
-                                names = names.len(),
-                                "fetched a DNS filter list"
-                            );
-                            failed.remove(u);
-                        }
-                        Err(e) => {
-                            tracing::warn!(list = u, error = %e, "cannot keep a DNS filter list");
-                        }
-                    }
+            // A body that isn't a list, and a copy that can't be kept, count
+            // as failed fetches: back off (#446, #447).
+            let had = std::fs::read_to_string(&p)
+                .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0);
+            let got = fetch(u).await.and_then(|text| {
+                let names = filters::parse_list(&text);
+                let lines = text
+                    .lines()
+                    .filter(|l| {
+                        let l = l.trim();
+                        !l.is_empty() && !l.starts_with('#') && !l.starts_with('!')
+                    })
+                    .count();
+                if names.is_empty() && lines > 0 {
+                    return Err(FetchError::other(format!(
+                        "nothing usable in the answer: {lines} lines that aren't names (an error page?); kept the last copy"
+                    )));
+                }
+                if names.is_empty() && had > 0 && !empty_held.contains(u) {
+                    empty_held.insert(u.clone());
+                    return Err(FetchError::other(format!(
+                        "the list came back empty after {had} names; kept the last copy (taken if it is empty again)"
+                    )));
+                }
+                let mut body = names.join("\n");
+                body.push('\n');
+                sparewall_core::store::write_atomic(&p, body.as_bytes())
+                    .map(|()| names.len())
+                    .map_err(|e| FetchError::other(format!("cannot keep the copy: {e}")))
+            });
+            match got {
+                Ok(n) => {
+                    tracing::info!(list = u, names = n, "fetched a DNS filter list");
+                    failed.remove(u);
+                    empty_held.remove(u);
                 }
                 Err(e) => {
                     let f = next_failure(
@@ -470,11 +494,21 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
                 }
             }
         }
-        // Lists no filter names any more.
+        // Lists no filter names any more: kept a day, so a change that's
+        // rolled back or not confirmed still has them (#444).
         let keep: BTreeSet<PathBuf> = wanted.keys().map(|u| cached(&cache, u)).collect();
         for e in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
-            if !keep.contains(&e.path()) {
-                let _ = std::fs::remove_file(e.path());
+            let p = e.path();
+            if keep.contains(&p) {
+                retired.remove(&p);
+            } else if retired
+                .entry(p.clone())
+                .or_insert_with(Instant::now)
+                .elapsed()
+                >= RETIRE
+            {
+                let _ = std::fs::remove_file(&p);
+                retired.remove(&p);
             }
         }
         let (changed, full) = sync_views(doc.as_ref(), &cache, dir);
