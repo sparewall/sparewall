@@ -87,7 +87,13 @@ pub fn normalize(live: &Value, preserved: &[String]) -> Components {
                     .as_array()
                     .is_some_and(|f| f.iter().any(|x| x == "dynamic"));
                 if let Some(o) = body.as_object_mut() {
-                    if preserved.contains(&name) || dynamic {
+                    if dynamic && let Some(Value::Array(e)) = o.get_mut("elem") {
+                        // Its learned members have a timeout; its fixed
+                        // ones (the document's) don't, and still count
+                        // (review of #435).
+                        e.retain(|x| x["elem"]["timeout"].is_null());
+                    }
+                    if preserved.contains(&name) {
                         o.remove("elem");
                     } else if let Some(Value::Array(e)) = o.get_mut("elem") {
                         e.sort_by_key(|x| x.to_string());
@@ -183,9 +189,15 @@ mod tests {
                          "size": 16, "elem": elem}},
             ]})
         };
-        let loaded = normalize(&t(json!([])), &[]);
-        let learned = json!([{"elem": {"val": "192.168.1.100", "timeout": 3600, "expires": 3500}}]);
+        let loaded = normalize(&t(json!(["192.0.2.20"])), &[]);
+        let learned = json!([
+            "192.0.2.20",
+            {"elem": {"val": "192.168.1.100", "timeout": 3600, "expires": 3500}}
+        ]);
         assert_eq!(drift(&loaded, &normalize(&t(learned), &[])), None);
+        // A fixed member gone is still drift.
+        let gone = json!([{"elem": {"val": "192.168.1.100", "timeout": 3600, "expires": 3500}}]);
+        assert!(drift(&loaded, &normalize(&t(gone), &[])).is_some());
     }
 
     #[test]
