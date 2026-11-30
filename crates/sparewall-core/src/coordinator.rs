@@ -1165,6 +1165,20 @@ impl<S: System> Coordinator<S> {
         Ok(())
     }
 
+    /// The operator decided an in-doubt sync-link change on this node, by
+    /// giving its configuration to the peer (`sparewall sync --from` this
+    /// node, #441): keep it, as if the peer had. For a node whose peer is
+    /// gone for good, or replaced before its decision was read.
+    pub fn keep_in_doubt_here(&mut self) -> Result<(), Error> {
+        if let Some(p) = self.store.state()?.pending.filter(|p| p.prepared) {
+            tracing::warn!(
+                id = p.id,
+                "the peer's sync-link change, in doubt here, is kept by sparewall sync"
+            );
+        }
+        self.resolve_in_doubt(true)
+    }
+
     /// In doubt and the peer unreachable: run the other link (old or new)
     /// to look for it there. Only the sync link differs between them.
     pub fn alternate_in_doubt(&mut self) -> Result<(), Error> {
@@ -1631,6 +1645,9 @@ impl<S: System> Coordinator<S> {
         }
         self.store.save(g, &doc, &rendered)?;
         tracing::info!(id = g.id, "stored the peer's generation in history");
+        // Not pruned here: a push stores history before the generation it
+        // leads to, and pruning between could remove a base that one
+        // needs (review of #461). The receive that runs it prunes.
         Ok(())
     }
 
@@ -1759,6 +1776,36 @@ impl<S: System> Coordinator<S> {
     /// over and over. With [`PeerGate::PeerConfirms`] it then runs pending
     /// until the peer confirms it (see [`Self::confirm_received`]).
     fn run_foreign(
+        &mut self,
+        g: &Generation,
+        old: &Rendered,
+        gate: PeerGate,
+        why: &str,
+    ) -> Result<(), Error> {
+        self.run_foreign_inner(g, old, gate, why)?;
+        // A node that only receives prunes too (#455), or it keeps every
+        // generation, and its hello grows with them.
+        self.prune_kept();
+        Ok(())
+    }
+
+    /// Prune old generations as an apply does, keeping what the state
+    /// names. A failure is logged: the generation is already in place.
+    fn prune_kept(&mut self) {
+        let r = self.store.state().and_then(|s| {
+            let protect: Vec<u64> = [s.active, s.confirmed]
+                .into_iter()
+                .chain(s.pending.as_ref().map(|p| p.revert_to))
+                .chain(s.pending.as_ref().map(|p| p.id))
+                .collect();
+            self.store.prune(self.keep, &protect)
+        });
+        if let Err(e) = r {
+            tracing::warn!(error = %e, "cannot prune old generations");
+        }
+    }
+
+    fn run_foreign_inner(
         &mut self,
         g: &Generation,
         old: &Rendered,

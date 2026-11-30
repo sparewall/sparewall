@@ -894,6 +894,24 @@ LEASE=$(lease tclient)
 fw2_has_lease() { at fw2 "sudo grep -q '^$LEASE,02:00:00:00:21:30' $LEASES"; }
 wait_for 60 "fw2 holds the lease of $LEASE" fw2_has_lease
 
+log "a device on the pair: its rule, and the address the master learns (#365)"
+# Its rule rejects the client's pings to the gateway address, which
+# nothing else here needs; another LAN host still pings it.
+cmac=$(ns tclient cat /sys/class/net/eth0/address)
+jq -n --arg m "$cmac" '{devices: {tablet: {mac: [$m]}}, policy: {"lan->self": {rules: {"no-tablet-ping":
+        {order: 50, proto: "icmp", icmp_type: ["echo-request"], src: "@tablet", action: "reject"}}}}}' \
+    | at fw1 'cat > /tmp/dev.json'
+at fw1 'sudo sparewall merge -f /tmp/dev.json --confirm 0' >/dev/null
+wait_for 120 "fw2 in sync with the device" in_sync fw2
+if ns tclient ping -c 2 -W 2 192.168.1.1 >/dev/null 2>&1; then
+    fail "the device pinged the gateway address past its rule"
+fi
+ns tother ping -c 2 -W 2 192.168.1.1 >/dev/null || fail "another LAN host cannot ping the gateway address"
+dev_holds() { at "$1" 'sudo nft list set inet sparewall dev_tablet_4' | grep -qF "$LEASE"; }
+dev_holds fw1 || fail "fw1 didn't learn the device's $LEASE: $(at fw1 'sudo nft list set inet sparewall dev_tablet_4')"
+devices_ok() { at "$1" 'sudo sparewall health -v -o json' | jq -e '.checks[] | select(.name == "devices") | .level == "ok"' >/dev/null; }
+wait_for 90 "fw1's devices check" devices_ok fw1
+
 log "the WireGuard client on the master only (#149)"
 wait_for 60 "fw1 connects to the provider" prov_session
 [ "$(at fw2 'cat /sys/class/net/egress/operstate' 2>/dev/null)" != up ] || fail "fw2, the backup, has the provider's tunnel up"
@@ -931,4 +949,13 @@ same_lease() {
     [ "$(ns tclient ip -4 -br addr show dev eth0 | awk '{print $3}' | cut -d/ -f1)" = "$LEASE" ]
 }
 wait_for 180 "the client to renew $LEASE from fw2" same_lease
+
+log "the device after the failover: fw2 learns it from its own packets, and its rule holds (#365)"
+# Nothing is synced: fw2 learns the device from the first packet it
+# routes for it, which its rule already matches.
+if ns tclient ping -c 2 -W 2 192.168.1.1 >/dev/null 2>&1; then
+    fail "the device pinged the gateway address past its rule on fw2"
+fi
+dev_holds fw2 || fail "fw2 didn't learn the device's $LEASE: $(at fw2 'sudo nft list set inet sparewall dev_tablet_4')"
+wait_for 90 "fw2's devices check" devices_ok fw2
 log "two-NIC PASS (standalone, and a pair with management and sync on the LAN)"

@@ -123,6 +123,18 @@ check_lease() { # master backup
 }
 check_lease fw1 fw2
 
+log "restarting sparewalld on the master leaves the lease link alone (#443)"
+# Before keepalived's state is read the role is unknown, which must not
+# read as "not the master".
+t=$(at fw1 'date +%s')
+at fw1 'sudo systemctl restart sparewalld'
+wait_for 60 "sparewalld back on fw1" at fw1 'sudo sparewall status >/dev/null'
+sleep 20
+if at fw1 "sudo journalctl -u sparewalld --since @$t --no-pager" | grep 'a link that follows the master' | grep -q 'verb="\?down'; then
+    fail "restarting sparewalld took a lease link down: $(at fw1 "sudo journalctl -u sparewalld --since @$t --no-pager" | grep 'follows the master')"
+fi
+check_lease fw1 fw2
+
 log "a connection through the pair"
 dhcp_script
 got_lease() { ns users busybox udhcpc -i eth0 -n -q -t 5 -T 3 -s "$WORK/udhcpc.sh" >/dev/null 2>&1; }
