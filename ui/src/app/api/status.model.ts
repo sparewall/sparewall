@@ -15,6 +15,8 @@ export interface SyncState {
   /** This node's booted image and its peer's (`name@digest`). */
   image?: string | null;
   peer_image?: string | null;
+  /** The peer's Sparewall version (#389); absent from a peer that doesn't say. */
+  peer_version?: string | null;
   last_error: string | null;
 }
 

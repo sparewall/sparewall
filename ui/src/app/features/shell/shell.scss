@@ -38,6 +38,13 @@ mat-toolbar {
   background: var(--mat-sys-surface-container-high);
 }
 
+// The release the node runs (#389), quieter than its name.
+.node .version {
+  font: var(--mat-sys-label-small);
+  color: var(--mat-sys-on-surface-variant);
+  margin-left: 4px;
+}
+
 .node {
   display: inline-flex;
   align-items: center;
@@ -138,6 +145,10 @@ mat-sidenav-content {
 
   .node {
     margin-left: 0;
+
+    .version {
+      display: none;
+    }
   }
 
   mat-sidenav {

@@ -1,4 +1,4 @@
-import { DecimalPipe, PercentPipe } from '@angular/common';
+import { DatePipe, DecimalPipe, PercentPipe } from '@angular/common';
 import { httpResource } from '@angular/common/http';
 import { Component, computed, inject, signal } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
@@ -60,6 +60,7 @@ export function withoutHint(message: string): string {
 @Component({
   selector: 'app-status',
   imports: [
+    DatePipe,
     DecimalPipe,
     PercentPipe,
     MatButtonModule,
@@ -128,6 +129,36 @@ export class Status {
   );
   protected readonly conntrack = computed(() => this.value()?.conntrack as Conntrack | undefined);
   protected readonly update = computed(() => this.value()?.update as UpdateState | undefined);
+  /** The Updates card's title (#389): what's offered, or where the check stands. */
+  protected readonly updateTitle = computed(() => {
+    const u = this.update();
+    if (this.notice()) return this.notice()!.title;
+    if (u?.enabled && !u.error && u.available === 'none') return 'Up to date';
+    return 'Updates';
+  });
+  protected readonly checking = signal(false);
+  /** What the last Check now said, until the status reply catches up. */
+  protected readonly checked = signal<string | null>(null);
+
+  /** Check the channel now (#389): a viewer may; the background answer refreshes too. */
+  protected async checkNow(): Promise<void> {
+    this.checking.set(true);
+    this.checked.set(null);
+    try {
+      const r = await this.api.call('org.sparewall.Upgrade.Check', {});
+      this.checked.set(
+        r.available
+          ? `${r.version ?? 'An update'} is available on ${r.target}.`
+          : `Up to date with ${r.target}${r.note ? ` (${r.note})` : ''}.`,
+      );
+    } catch (e) {
+      this.checked.set(
+        e instanceof CallFailed ? `The check failed: ${e.message}` : 'The check failed.',
+      );
+    } finally {
+      this.checking.set(false);
+    }
+  }
   protected readonly notice = computed(() => updateNotice(this.update()));
   protected readonly checkProblem = computed(() => checkProblem(this.update()));
   protected readonly mixed = computed(() => mixedImages(this.sync()));

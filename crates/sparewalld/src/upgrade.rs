@@ -1172,6 +1172,7 @@ mod tests {
             reach: vec![],
             schema: None,
             delegated: vec![],
+            version: None,
         }
     }
 

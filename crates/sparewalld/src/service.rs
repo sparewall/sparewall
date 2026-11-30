@@ -1106,6 +1106,15 @@ where
             doc_channel.as_deref(),
             tracked.as_deref(),
         );
+        // A check of what the background check checks refreshes its
+        // answer too, so the status reply agrees with this one (#389):
+        // the same target as the loop resolves it (the document's
+        // channel, else the one the node tracks).
+        let background =
+            crate::upgrade::target_ref(None, None, doc_channel.as_deref(), tracked.as_deref());
+        if target == background {
+            crate::update::check_now();
+        }
         let t = target.clone();
         let remote = tokio::task::spawn_blocking(move || crate::upgrade::inspect(&t))
             .await
@@ -2182,6 +2191,7 @@ pub fn status(
             "peer_applied_hash": pair.peer_view.as_ref().and_then(|v| v.applied.clone()),
             "image": booted_image_digest(),
             "peer_image": pair.peer_image,
+            "peer_version": pair.peer_version,
             "sync_public_key": sync_key,
             "last_error": pair.last_error,
             "last_apply_ms": c.last_apply_ms(),

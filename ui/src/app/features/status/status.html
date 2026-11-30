@@ -18,21 +18,52 @@
     </section>
   }
   <div class="cards">
-    @if (notice() || checkProblem() || mixed()) {
+    @if (health(); as h) {
+      <mat-card appearance="outlined" class="wide">
+        <mat-card-header>
+          <mat-icon matCardAvatar>fact_check</mat-icon>
+          <mat-card-title>Checks</mat-card-title>
+        </mat-card-header>
+        <mat-card-content>
+          <ul class="checks">
+            @for (c of h.checks; track c.name) {
+              <li>
+                <mat-icon [class]="'level-' + c.level" inline>{{ levelIcon(c.level) }}</mat-icon>
+                <strong>{{ c.name }}</strong>
+                <span>{{ c.message }}</span>
+                @if (ackable(c)) {
+                  <button matButton class="ack" [disabled]="acking()" (click)="ack(c)">
+                    Acknowledge
+                  </button>
+                }
+              </li>
+            }
+          </ul>
+        </mat-card-content>
+      </mat-card>
+    }
+
+    @if (update(); as u) {
       <mat-card appearance="outlined" class="update" data-testid="update">
         <mat-card-header>
           <mat-icon matCardAvatar>system_update_alt</mat-icon>
-          <mat-card-title>{{ notice()?.title ?? 'Updates' }}</mat-card-title>
-          @if (update(); as u) {
-            <mat-card-subtitle>
-              Running {{ u.running }}
-              @if (u.checked) {
-                · checked {{ u.checked }}
-              }
-            </mat-card-subtitle>
-          }
+          <mat-card-title>{{ updateTitle() }}</mat-card-title>
+          <mat-card-subtitle>
+            Running {{ u.running }}
+            @if (u.checked) {
+              · checked {{ u.checked | date: 'medium' }}
+            }
+          </mat-card-subtitle>
         </mat-card-header>
         <mat-card-content>
+          @if (!u.enabled) {
+            <p>Update checks are off (<code>updates.check</code>).</p>
+          } @else if (!u.checked) {
+            <p>Not checked yet.</p>
+          }
+          @if (u.target) {
+            <p class="detail">From {{ u.target }}</p>
+          }
           @if (notice(); as n) {
             @if (n.kind === 'rebuild') {
               <p>The same release, rebuilt with newer base packages.</p>
@@ -59,37 +90,27 @@
               {{ m }}
             </p>
           }
+          @if (checked(); as c) {
+            <p role="status">{{ c }}</p>
+          }
         </mat-card-content>
-      </mat-card>
-    }
-    @if (health(); as h) {
-      <mat-card appearance="outlined" class="wide">
-        <mat-card-header>
-          <mat-icon matCardAvatar>fact_check</mat-icon>
-          <mat-card-title>Checks</mat-card-title>
-        </mat-card-header>
-        <mat-card-content>
-          <ul class="checks">
-            @for (c of h.checks; track c.name) {
-              <li>
-                <mat-icon [class]="'level-' + c.level" inline>{{ levelIcon(c.level) }}</mat-icon>
-                <strong>{{ c.name }}</strong>
-                <span>{{ c.message }}</span>
-                @if (ackable(c)) {
-                  <button matButton class="ack" [disabled]="acking()" (click)="ack(c)">
-                    Acknowledge
-                  </button>
-                }
-              </li>
-            }
-          </ul>
-        </mat-card-content>
+        <mat-card-actions>
+          <button matButton (click)="checkNow()" [disabled]="checking()">
+            <mat-icon>refresh</mat-icon>
+            {{ checking() ? 'Checking…' : 'Check now' }}
+          </button>
+        </mat-card-actions>
       </mat-card>
     }
 
     <app-backup-card [check]="backupCheck()" />
     @if (status.hasValue()) {
-      <app-pair-card [sync]="sync()" [node]="status.value().node" [role]="status.value().role" />
+      <app-pair-card
+        [sync]="sync()"
+        [node]="status.value().node"
+        [role]="status.value().role"
+        [version]="update()?.running"
+      />
     }
 
     @if (sync(); as y) {
