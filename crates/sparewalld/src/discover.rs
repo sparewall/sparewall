@@ -263,6 +263,28 @@ pub fn assess(states: &[sparewall_api::DeviceState]) -> Vec<sparewall_core::heal
 
 pub const CHECK: &str = "devices";
 
+/// Learned IPv4 addresses that DHCP has since leased to another MAC (#456):
+/// `(set, address)` to remove, so a rule for the old device stops
+/// matching the device that has the address now. Fixed addresses are
+/// left alone, and an address with no lease stays until it expires.
+pub fn moved(states: &[sparewall_api::DeviceState], leases: &[Lease]) -> Vec<(String, Ipv4Addr)> {
+    let by_addr: BTreeMap<Ipv4Addr, &str> =
+        leases.iter().map(|l| (l.address, l.mac.as_str())).collect();
+    let mut out = Vec::new();
+    for s in states {
+        let (s4, _) = sparewall_config::devices::set_names(&s.name);
+        for a in s.learned.iter().filter_map(|a| a.parse::<Ipv4Addr>().ok()) {
+            if by_addr
+                .get(&a)
+                .is_some_and(|m| !s.macs.iter().any(|x| x == m))
+            {
+                out.push((s4.clone(), a));
+            }
+        }
+    }
+    out
+}
+
 /// Keeps the `devices` check current: each minute, and after an apply.
 pub async fn devices_loop(
     core: crate::Core,
@@ -278,6 +300,29 @@ pub async fn devices_loop(
             Some(d) => device_states(d).await,
             None => vec![],
         };
+        if !states.is_empty() {
+            let csv = tokio::task::spawn_blocking(|| {
+                std::fs::read_to_string(sparewall_config::providers::KEA_LEASES).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let leases = leases(&csv, jiff::Timestamp::now().as_second());
+            for (set, a) in moved(&states, &leases) {
+                let ok = tokio::process::Command::new("nft")
+                    .args([
+                        "delete",
+                        "element",
+                        "inet",
+                        sparewall_render::nft::TABLE,
+                        &set,
+                        &format!("{{ {a} }}"),
+                    ])
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success());
+                tracing::info!(set, address = %a, ok, "an address leased to another device: removed from the old one's set");
+            }
+        }
         let checks = assess(&states);
         let _ = crate::service::with_core_raw(&core, &events, move |c| {
             c.set_named_checks(CHECK, checks);
@@ -344,6 +389,42 @@ pub fn device_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #456: a learned address leased to another MAC leaves the device's
+    /// set; its own lease, no lease, and fixed addresses stay.
+    #[test]
+    fn an_address_leased_elsewhere_leaves_the_old_device() {
+        let st = sparewall_api::DeviceState {
+            name: "kids-tablet".into(),
+            macs: vec!["aa:bb:cc:dd:ee:01".into()],
+            fixed: vec!["192.0.2.9".into()],
+            learned: vec![
+                "192.0.2.20".into(),
+                "192.0.2.21".into(),
+                "192.0.2.22".into(),
+                "2001:db8::20".into(),
+            ],
+            full: false,
+            error: None,
+        };
+        let lease = |a: &str, m: &str| Lease {
+            mac: m.into(),
+            address: a.parse().unwrap(),
+            hostname: None,
+        };
+        let leases = [
+            lease("192.0.2.20", "aa:bb:cc:dd:ee:01"),
+            lease("192.0.2.21", "aa:bb:cc:dd:ee:99"),
+            lease("192.0.2.9", "aa:bb:cc:dd:ee:99"),
+        ];
+        assert_eq!(
+            moved(&[st], &leases),
+            [(
+                "dev_kids_tablet_4".to_string(),
+                "192.0.2.21".parse().unwrap()
+            )]
+        );
+    }
 
     /// The `devices` check: none without devices, degraded only while a
     /// set is full, an unreadable set noted.
