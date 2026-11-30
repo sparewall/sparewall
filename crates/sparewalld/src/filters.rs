@@ -527,7 +527,7 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
             loop {
                 match rx.recv().await {
                     Ok(v)
-                        if ["applied", "rolled-back"]
+                        if ["applied", "rolled-back", "apply-failed"]
                             .contains(&v["type"].as_str().unwrap_or_default()) =>
                     {
                         break;

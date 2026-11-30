@@ -291,24 +291,24 @@ fn retry_path(copy: &Path) -> PathBuf {
     copy.with_extension("retry")
 }
 
-fn save_retry(copy: &Path, f: &crate::filters::Failure) {
+fn save_retry(copy: &Path, f: &crate::filters::Failure, key: &[u8]) {
     let wait = f.next.saturating_duration_since(Instant::now());
     let at = SystemTime::now() + wait;
     if let Ok(d) = at.duration_since(SystemTime::UNIX_EPOCH) {
-        let _ = sparewall_core::store::write_atomic(
-            &retry_path(copy),
-            d.as_secs().to_string().as_bytes(),
-        );
+        let line = format!("{} {}", d.as_secs(), hex::encode(key));
+        let _ = sparewall_core::store::write_atomic(&retry_path(copy), line.as_bytes());
     }
 }
 
-/// A back-off kept from before a restart, if it hasn't passed.
-fn restored_failure(copy: &Path) -> Option<crate::filters::Failure> {
-    let at: u64 = std::fs::read_to_string(retry_path(copy))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
+/// A back-off kept from before a restart, if it hasn't passed and the
+/// list's settings and credentials are what they were (review of #465).
+fn restored_failure(copy: &Path, key: &[u8]) -> Option<crate::filters::Failure> {
+    let text = std::fs::read_to_string(retry_path(copy)).ok()?;
+    let mut parts = text.split_whitespace();
+    let at: u64 = parts.next()?.parse().ok()?;
+    if parts.next() != Some(hex::encode(key).as_str()) {
+        return None;
+    }
     let left = (SystemTime::UNIX_EPOCH + Duration::from_secs(at))
         .duration_since(SystemTime::now())
         .ok()?;
@@ -476,10 +476,7 @@ pub async fn blocklist_loop(
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for (name, b) in &wanted {
             let path = cached(&dir, &b.url);
-            let st = state.entry(name.clone()).or_insert_with(|| State {
-                failed: restored_failure(&path),
-                ..Default::default()
-            });
+            let st = state.entry(name.clone()).or_default();
             // The URL changed, the name stayed: until the new URL's first
             // fetch, the old copy goes on filtering (#444). It keeps its
             // fetch time, so the new URL is fetched at once.
@@ -504,11 +501,18 @@ pub async fn blocklist_loop(
             h.update(serde_json::to_vec(b).unwrap_or_default());
             h.update(format!("{creds:?}").as_bytes());
             let key = h.finalize().to_vec();
-            if st.key.as_ref().is_some_and(|k| *k != key) {
-                st.failed = None;
-                st.empty_held = false;
-                let _ = std::fs::remove_file(retry_path(&path));
+            match &st.key {
+                // The first round since start: a back-off kept from before,
+                // if the settings are the same (#445, review of #465).
+                None => st.failed = restored_failure(&path, &key),
+                Some(k) if *k != key => {
+                    st.failed = None;
+                    st.empty_held = false;
+                    let _ = std::fs::remove_file(retry_path(&path));
+                }
+                Some(_) => {}
             }
+            let key_now = key.clone();
             st.key = Some(key);
             let mut due = age(&path).is_none_or(|a| a.as_secs() >= b.refresh_secs());
             let waiting = st.failed.as_ref().is_some_and(|f| Instant::now() < f.next);
@@ -530,6 +534,7 @@ pub async fn blocklist_loop(
                             st.failed = None;
                             st.waiting = None;
                             taken = true;
+                            let _ = std::fs::remove_file(retry_path(&path));
                         }
                         // Not fetched there yet: wait for it rather than
                         // fetch too, which a publisher could refuse (429),
@@ -571,6 +576,10 @@ pub async fn blocklist_loop(
                             );
                             st.from = Some(peer.clone());
                             due = age(&path).is_none_or(|a| a.as_secs() >= b.refresh_secs());
+                            // A fresh copy: whatever the publisher refused
+                            // is behind it (review of #465).
+                            st.failed = None;
+                            let _ = std::fs::remove_file(retry_path(&path));
                         }
                         Ok(_) => {}
                         // An older peer, or unreachable: as before.
@@ -652,7 +661,7 @@ pub async fn blocklist_loop(
                             retry_in_min = (f.next - Instant::now()).as_secs() / 60,
                             "cannot fetch a blocklist"
                         );
-                        save_retry(&path, &f);
+                        save_retry(&path, &f, &key_now);
                         st.failed = Some(f);
                     }
                 }
@@ -803,16 +812,18 @@ mod tests {
             count: 2,
             next: Instant::now() + Duration::from_secs(3600),
         };
-        save_retry(&copy, &f);
-        let back = restored_failure(&copy).unwrap();
+        save_retry(&copy, &f, b"k1");
+        // Other settings or credentials since: not restored.
+        assert!(restored_failure(&copy, b"k2").is_none());
+        let back = restored_failure(&copy, b"k1").unwrap();
         let left = back.next.saturating_duration_since(Instant::now());
         assert!(
             left > Duration::from_secs(3500) && left <= Duration::from_secs(3600),
             "{left:?}"
         );
         // One that has passed is forgotten.
-        std::fs::write(retry_path(&copy), "1").unwrap();
-        assert!(restored_failure(&copy).is_none());
+        std::fs::write(retry_path(&copy), format!("1 {}", hex::encode(b"k1"))).unwrap();
+        assert!(restored_failure(&copy, b"k1").is_none());
     }
 
     /// #410: one node of a pair fetches.
