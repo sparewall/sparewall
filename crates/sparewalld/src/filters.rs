@@ -198,8 +198,86 @@ fn remove_dots(path: &str) -> String {
 
 /// The body at `url`, following up to five redirects; at most
 /// [`MAX_LIST_BYTES`].
-async fn fetch(url: &str) -> Result<String, String> {
+async fn fetch(url: &str) -> Result<String, FetchError> {
     fetch_with(url, None).await
+}
+
+/// After a refusal (429, 503), the first wait: a publisher that limits
+/// requests isn't asked again soon (#426).
+const REFUSED_RETRY: Duration = Duration::from_secs(3600);
+/// The longest a `Retry-After` is honoured for.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Why a fetch failed (#426): the reply, with what the publisher said of
+/// its limits, and whether it refused the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FetchError {
+    pub why: String,
+    /// The publisher's `Retry-After`.
+    pub retry_after: Option<Duration>,
+    /// It refused the request (429 Too Many Requests, 503 Service
+    /// Unavailable), rather than the network failing.
+    pub refused: bool,
+}
+
+impl FetchError {
+    pub(crate) fn other(why: impl Into<String>) -> FetchError {
+        FetchError {
+            why: why.into(),
+            retry_after: None,
+            refused: false,
+        }
+    }
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+/// A `Retry-After` value: seconds, or an HTTP date (RFC 9110), from `now`.
+fn retry_after(v: &str, now: jiff::Timestamp) -> Option<Duration> {
+    let v = v.trim();
+    if let Ok(s) = v.parse::<u64>() {
+        return Some(Duration::from_secs(s).min(MAX_RETRY_AFTER));
+    }
+    let at = jiff::fmt::rfc2822::parse(v).ok()?.timestamp();
+    let secs = at.as_second() - now.as_second();
+    Some(Duration::from_secs(secs.max(0) as u64).min(MAX_RETRY_AFTER))
+}
+
+/// A list that keeps failing (#426): how many times in a row, why, and
+/// when to try again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Failure {
+    pub why: String,
+    pub count: u32,
+    pub next: Instant,
+}
+
+/// The failure after `prev` (if the list failed before too): the wait
+/// doubles with each failure in a row, from 15 minutes (an hour after a
+/// refusal) up to the list's `refresh`, so a list that can't be fetched
+/// settles at about its normal schedule, and never comes before what
+/// the publisher asked (`Retry-After`).
+pub(crate) fn next_failure(
+    prev: Option<&Failure>,
+    e: &FetchError,
+    refresh: Duration,
+    now: Instant,
+) -> Failure {
+    let count = prev.map_or(1, |p| p.count.saturating_add(1));
+    let base = if e.refused { REFUSED_RETRY } else { RETRY };
+    let backoff = base
+        .saturating_mul(1 << (count - 1).min(16))
+        .min(refresh.max(base));
+    let wait = e.retry_after.map_or(backoff, |r| r.max(backoff));
+    Failure {
+        why: e.why.clone(),
+        count,
+        next: now + wait,
+    }
 }
 
 /// The authority (`host[:port]`) of a URL.
@@ -210,10 +288,10 @@ fn authority(url: &str) -> &str {
 
 /// [`fetch`], sending `auth` (an `Authorization` value) to `url`'s host
 /// only: a redirect elsewhere goes without it (#379).
-pub(crate) async fn fetch_with(url: &str, auth: Option<&str>) -> Result<String, String> {
+pub(crate) async fn fetch_with(url: &str, auth: Option<&str>) -> Result<String, FetchError> {
     let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_native_roots()
-        .map_err(|e| format!("no trusted certificates: {e}"))?
+        .map_err(|e| FetchError::other(format!("no trusted certificates: {e}")))?
         .https_or_http()
         .enable_http1()
         .build();
@@ -227,35 +305,63 @@ pub(crate) async fn fetch_with(url: &str, auth: Option<&str>) -> Result<String, 
         {
             req = req.header(hyper::header::AUTHORIZATION, a);
         }
-        let req = req.body(Empty::new()).map_err(|e| e.to_string())?;
+        let req = req
+            .body(Empty::new())
+            .map_err(|e| FetchError::other(e.to_string()))?;
         let resp = tokio::time::timeout(FETCH_TIMEOUT, client.request(req))
             .await
-            .map_err(|_| "timed out".to_string())?
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| FetchError::other("timed out"))?
+            .map_err(|e| FetchError::other(e.to_string()))?;
         let status = resp.status();
         if status.is_redirection() {
             let loc = resp
                 .headers()
                 .get(hyper::header::LOCATION)
                 .and_then(|l| l.to_str().ok())
-                .ok_or_else(|| format!("{status} with no location"))?;
-            at = redirect(&at, loc).map_err(|e| format!("{status}: {e}"))?;
+                .ok_or_else(|| FetchError::other(format!("{status} with no location")))?;
+            at = redirect(&at, loc).map_err(|e| FetchError::other(format!("{status}: {e}")))?;
             continue;
         }
         if !status.is_success() {
-            return Err(status.to_string());
+            // What the publisher said of its limits, for the journal and
+            // for when to ask again (#426).
+            let said: Vec<String> = resp
+                .headers()
+                .iter()
+                .filter(|(k, _)| {
+                    let k = k.as_str();
+                    k == "retry-after" || k.starts_with("x-ratelimit") || k.starts_with("ratelimit")
+                })
+                .filter_map(|(k, v)| Some(format!("{k}: {}", v.to_str().ok()?)))
+                .collect();
+            let retry = resp
+                .headers()
+                .get(hyper::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| retry_after(v, jiff::Timestamp::now()));
+            let why = if said.is_empty() {
+                status.to_string()
+            } else {
+                format!("{status} ({})", said.join("; "))
+            };
+            return Err(FetchError {
+                why,
+                retry_after: retry,
+                refused: status == hyper::StatusCode::TOO_MANY_REQUESTS
+                    || status == hyper::StatusCode::SERVICE_UNAVAILABLE,
+            });
         }
         let body = tokio::time::timeout(
             FETCH_TIMEOUT,
             Limited::new(resp.into_body(), MAX_LIST_BYTES).collect(),
         )
         .await
-        .map_err(|_| "timed out".to_string())?
-        .map_err(|e| format!("{e} (at most {} MiB)", MAX_LIST_BYTES >> 20))?
+        .map_err(|_| FetchError::other("timed out"))?
+        .map_err(|e| FetchError::other(format!("{e} (at most {} MiB)", MAX_LIST_BYTES >> 20)))?
         .to_bytes();
         return Ok(String::from_utf8_lossy(&body).into_owned());
     }
-    Err("too many redirects".into())
+    Err(FetchError::other("too many redirects"))
 }
 
 async fn reload_resolver() {
@@ -283,14 +389,14 @@ async fn reload_resolver() {
 fn assess(
     wanted: &BTreeMap<String, u64>,
     cache: &Path,
-    failed: &BTreeMap<String, (Instant, String)>,
+    failed: &BTreeMap<String, Failure>,
     full: Vec<String>,
 ) -> Vec<Check> {
     let mut stale = full;
     for (u, refresh) in wanted {
         let why = failed
             .get(u)
-            .map(|(_, e)| format!(" ({e})"))
+            .map(|f| format!(" ({})", f.why))
             .unwrap_or_default();
         match age(&cached(cache, u)) {
             None if failed.contains_key(u) => stale.push(format!("{u}: never fetched{why}")),
@@ -312,7 +418,7 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
     let cache = state.join(CACHE_DIR);
     let dir = Path::new(DNS_DIR);
     let mut rx = events.subscribe();
-    let mut failed: BTreeMap<String, (Instant, String)> = BTreeMap::new();
+    let mut failed: BTreeMap<String, Failure> = BTreeMap::new();
     loop {
         let doc = with_core_raw(&core, &events, |c| c.active_document())
             .await
@@ -323,7 +429,7 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
         for (u, refresh) in &wanted {
             let p = cached(&cache, u);
             let due = age(&p).is_none_or(|a| a.as_secs() >= *refresh);
-            let waiting = failed.get(u).is_some_and(|(t, _)| t.elapsed() < RETRY);
+            let waiting = failed.get(u).is_some_and(|f| Instant::now() < f.next);
             if !due || waiting {
                 continue;
             }
@@ -347,8 +453,20 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(list = u, error = e, "cannot fetch a DNS filter list");
-                    failed.insert(u.clone(), (Instant::now(), e));
+                    let f = next_failure(
+                        failed.get(u),
+                        &e,
+                        Duration::from_secs(*refresh),
+                        Instant::now(),
+                    );
+                    tracing::warn!(
+                        list = u,
+                        error = %e,
+                        failures = f.count,
+                        retry_in_min = (f.next - Instant::now()).as_secs() / 60,
+                        "cannot fetch a DNS filter list"
+                    );
+                    failed.insert(u.clone(), f);
                 }
             }
         }
@@ -392,6 +510,58 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #426: the wait doubles with each failure in a row, from 15 minutes
+    /// (an hour after a refusal) up to the list's refresh, and is never
+    /// shorter than the publisher's Retry-After.
+    #[test]
+    fn failures_back_off() {
+        let now = Instant::now();
+        let refresh = Duration::from_secs(2 * 3600);
+        let net = FetchError::other("timed out");
+        let mut f = None;
+        let mut waits = vec![];
+        for _ in 0..5 {
+            let n = next_failure(f.as_ref(), &net, refresh, now);
+            waits.push((n.next - now).as_secs() / 60);
+            f = Some(n);
+        }
+        assert_eq!(waits, [15, 30, 60, 120, 120]);
+        assert_eq!(f.unwrap().count, 5);
+        let refused = FetchError {
+            why: "429 Too Many Requests".into(),
+            retry_after: None,
+            refused: true,
+        };
+        let n = next_failure(None, &refused, refresh, now);
+        assert_eq!((n.next - now).as_secs() / 60, 60);
+        // Retry-After longer than the backoff, even past the refresh.
+        let later = FetchError {
+            retry_after: Some(Duration::from_secs(6 * 3600)),
+            ..refused.clone()
+        };
+        let n = next_failure(None, &later, refresh, now);
+        assert_eq!((n.next - now).as_secs() / 3600, 6);
+        // A refresh shorter than the first wait doesn't shorten it.
+        let n = next_failure(None, &refused, Duration::from_secs(900), now);
+        assert_eq!((n.next - now).as_secs() / 60, 60);
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_and_dates() {
+        let now: jiff::Timestamp = "2026-11-29T12:00:00Z".parse().unwrap();
+        assert_eq!(retry_after("120", now), Some(Duration::from_secs(120)));
+        assert_eq!(
+            retry_after("Sun, 29 Nov 2026 14:00:00 GMT", now),
+            Some(Duration::from_secs(7200))
+        );
+        assert_eq!(
+            retry_after("Sun, 29 Nov 2026 11:00:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(retry_after("99999999", now), Some(MAX_RETRY_AFTER));
+        assert_eq!(retry_after("soon", now), None);
+    }
 
     fn doc(filters: Value) -> Document {
         let text = include_str!("../../../examples/standalone.yaml");
@@ -454,7 +624,11 @@ mod tests {
         let mut failed = BTreeMap::new();
         failed.insert(
             "https://l.example/a".to_string(),
-            (Instant::now(), "404 Not Found".to_string()),
+            Failure {
+                why: "404 Not Found".to_string(),
+                count: 1,
+                next: Instant::now(),
+            },
         );
         let c = assess(&wanted, &tmp, &failed, vec![]);
         assert_eq!(c.len(), 1);
