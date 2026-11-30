@@ -530,6 +530,10 @@ enum Cmd {
         /// priority.
         #[arg(long, value_name = "NODE")]
         to: Option<String>,
+        /// Hand over to a peer whose health is degraded (a stale
+        /// blocklist, say), not only ok. A failed peer is never taken.
+        #[arg(long)]
+        allow_degraded: bool,
     },
     /// Rolling, health-gated OS upgrade (the master of a pair runs it).
     Upgrade {
@@ -2410,8 +2414,12 @@ impl App {
                     sparewall_config::SCHEMA_VERSION
                 )));
             }
-            Cmd::Failover { to } => {
-                let r = self.conn().await?.failover(to.as_deref()).await??;
+            Cmd::Failover { to, allow_degraded } => {
+                let r = self
+                    .conn()
+                    .await?
+                    .failover(to.as_deref(), allow_degraded.then_some(true))
+                    .await??;
                 self.say(&r.message);
             }
             Cmd::Upgrade {

@@ -781,7 +781,12 @@ pub trait PeerFailoverProxy {
     /// Hand the gateway addresses to `to`, the caller, if the callee is
     /// the master and `to` is fit to take them. Returns once the handover
     /// has started; the caller watches its own VRRP role for the end.
-    async fn failover(&mut self, to: &str) -> zlink::Result<Result<FailoverReply, PeerError>>;
+    async fn failover(
+        &mut self,
+        to: &str,
+        // Hand over to a degraded peer too (#432). Older nodes ignore it.
+        allow_degraded: Option<bool>,
+    ) -> zlink::Result<Result<FailoverReply, PeerError>>;
 }
 
 pub const CLUSTER_INTERFACE: &str = "org.sparewall.Cluster";
@@ -794,6 +799,8 @@ pub trait ClusterProxy {
     async fn failover(
         &mut self,
         to: Option<&str>,
+        // Hand over to a degraded peer too (#432); never to a failed one.
+        allow_degraded: Option<bool>,
     ) -> zlink::Result<Result<FailoverReply, FirewallError>>;
 }
 

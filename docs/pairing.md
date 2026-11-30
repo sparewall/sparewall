@@ -265,6 +265,12 @@ It refuses if the target is not the backup, its health is not `ok`
 configuration, or the pair is held or not in sync. If the target does
 not take over within a minute, the addresses stay where they were.
 
+A degraded target is still working, and what degrades it may have
+nothing to do with holding the addresses: a blocklist the publisher has
+refused for a while, say. `sparewall failover --allow-degraded` hands
+over to it anyway, after saying so in the journal. A failed target is
+never taken.
+
 Use it:
 
 - after a planned upgrade or restart of both nodes, when the smaller one
