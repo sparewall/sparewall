@@ -111,6 +111,10 @@ pub fn assess(status: &Value, took_over: bool, waiting_for: Option<Duration>) ->
             "serving the whole pool: the peer looks down on every network".to_string(),
         ),
         "hot-standby" | "load-balancing" | "backup" => (Level::Ok, state.to_string()),
+        "in-maintenance" | "partner-in-maintenance" => (
+            Level::Degraded,
+            format!("Kea is {state}: DHCP may be disabled on one server"),
+        ),
         "partner-down" => (
             Level::Degraded,
             "Kea's partner is down: serving the whole pool".to_string(),
@@ -123,15 +127,39 @@ pub fn assess(status: &Value, took_over: bool, waiting_for: Option<Duration>) ->
             Level::Degraded,
             format!("Kea has been {state} for {} min", waiting_for.unwrap_or_default().as_secs() / 60),
         ),
-        other => (Level::Ok, other.to_string()),
+        "waiting" | "syncing" | "ready" => (Level::Ok, state.to_string()),
+        // Unknown, or unreadable: not healthy (review of #463).
+        other => (
+            Level::Degraded,
+            format!("Kea's HA state is {other}, not one this node knows"),
+        ),
     };
     Check::new("dhcp", level, msg)
 }
 
-/// Both servers in hot-standby, as the local Kea sees them.
+/// Both servers in hot-standby, as the local Kea sees them now: the
+/// partner's state only counts while Kea is in touch with it, as
+/// `last-state` can be from before an outage (review of #463).
 pub fn partners_settled(status: &Value) -> bool {
     let servers = &status["arguments"]["high-availability"][0]["ha-servers"];
-    servers["local"]["state"] == "hot-standby" && servers["remote"]["last-state"] == "hot-standby"
+    let remote = &servers["remote"];
+    servers["local"]["state"] == "hot-standby"
+        && remote["in-touch"] == true
+        && remote["communication-interrupted"] != true
+        && remote["last-state"] == "hot-standby"
+}
+
+/// Whether this node serves the primary's scope while it isn't the
+/// primary, outside partner-down: an `ha-scopes` override, ours (review
+/// of #463: known from Kea itself, so a restart of sparewalld doesn't
+/// forget it).
+pub fn overridden(status: &Value, node: &str, primary: &str) -> bool {
+    let local = &status["arguments"]["high-availability"][0]["ha-servers"]["local"];
+    node != primary
+        && local["state"] != "partner-down"
+        && local["scopes"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|x| x == primary))
 }
 
 /// How long Kea may wait or sync before the check says so.
@@ -192,9 +220,21 @@ pub async fn takeover_loop(core: Core, events: broadcast::Sender<Value>, pair: P
             Ok(s) => s,
             Err(e) => {
                 tracing::debug!(error = %e, "kea status");
+                let check = Check::new(
+                    "dhcp",
+                    Level::Degraded,
+                    format!("cannot read Kea's HA status: {e}"),
+                );
+                let _ = with_core_raw(&core, &events, move |c| {
+                    c.set_named_checks("dhcp", vec![check]);
+                    Ok(())
+                })
+                .await;
                 continue;
             }
         };
+        // Ours from before a restart, too: Kea keeps it (review of #463).
+        took_over = took_over || overridden(&status, &node, &primary);
         let state = status["arguments"]["high-availability"][0]["ha-servers"]["local"]["state"]
             .as_str()
             .unwrap_or_default()
@@ -346,10 +386,39 @@ mod tests {
     fn hand_back_waits_for_both_servers() {
         let st = |local: &str, remote: &str| {
             json!({"result": 0, "arguments": {"high-availability": [{"ha-servers": {
-                "local": {"state": local}, "remote": {"last-state": remote}}}]}})
+                "local": {"state": local}, "remote": {"last-state": remote, "in-touch": true}}}]}})
         };
         assert!(partners_settled(&st("hot-standby", "hot-standby")));
         assert!(!partners_settled(&st("hot-standby", "waiting")));
         assert!(!partners_settled(&st("partner-down", "hot-standby")));
+    }
+
+    /// Review of #463: the partner's state counts only while Kea is in
+    /// touch with it; an override is known from Kea's own scopes; an
+    /// unknown state isn't healthy.
+    #[test]
+    fn fresh_state_overrides_and_unknown_states() {
+        let st = |in_touch: bool, interrupted: bool| {
+            json!({"result": 0, "arguments": {"high-availability": [{"ha-servers": {
+                "local": {"state": "hot-standby", "scopes": ["fw1"]},
+                "remote": {"last-state": "hot-standby", "in-touch": in_touch,
+                           "communication-interrupted": interrupted}}}]}})
+        };
+        assert!(partners_settled(&st(true, false)));
+        assert!(!partners_settled(&st(false, false)), "stale");
+        assert!(!partners_settled(&st(true, true)), "interrupted");
+        // fw2 (the standby) serving fw1's scope in hot-standby: ours.
+        assert!(overridden(&st(true, false), "fw2", "fw1"));
+        assert!(
+            !overridden(&st(true, false), "fw1", "fw1"),
+            "the primary's own"
+        );
+        let odd = json!({"result": 0, "arguments": {"high-availability": [
+            {"ha-servers": {"local": {"state": "in-maintenance"}}}]}});
+        assert_eq!(assess(&odd, false, None).level, Level::Degraded);
+        assert_eq!(
+            assess(&json!({"result": 0}), false, None).level,
+            Level::Degraded
+        );
     }
 }
