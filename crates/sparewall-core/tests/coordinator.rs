@@ -4399,3 +4399,25 @@ fn a_prune_cut_short_is_finished_at_open() {
     assert!(!aside.exists(), "the prune was finished");
     assert_eq!(store.ids().unwrap(), vec![1]);
 }
+
+/// #455: a node that only receives generations prunes them as one that
+/// applies does, keeping what its state names.
+#[test]
+fn a_node_that_only_receives_prunes() {
+    use sparewall_core::coordinator::DEFAULT_KEEP;
+    let mut a = pair_node("fw1");
+    let mut b = pair_node("fw2");
+    let n = DEFAULT_KEEP as u64 + 5;
+    for i in 0..n {
+        let mut v = pair_example();
+        v["networks"]["users"]["mtu"] = json!(1400 + i);
+        let id = a.c.apply(v, &opts(i, None)).unwrap().generation.id;
+        let g = a.c.generation(id).unwrap();
+        b.c.receive(&g, a.c.document_value(id).unwrap(), PeerGate::Immediate)
+            .unwrap();
+    }
+    assert_eq!(b.c.active().unwrap(), n);
+    let kept = b.c.store().ids().unwrap();
+    assert!(kept.len() <= DEFAULT_KEEP, "{} kept", kept.len());
+    assert!(kept.contains(&n));
+}
