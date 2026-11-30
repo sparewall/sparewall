@@ -245,7 +245,7 @@ sparewall history
 ```
 
 Health is `ok`, `degraded` (working, but something needs attention) or
-`failed`. The same model answers `https://<mgmt address>/readyz`.
+`failed`. The same model answers `https://<mgmt address>/readyz`. `sparewall health` exits 1 when failed; `sparewall health --strict` also exits 7 when degraded.
 
 ## 6. Optionally, turn on the web UI
 

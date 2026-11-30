@@ -52,7 +52,7 @@ pub struct PairStatus {
     pub peer_role: Option<String>,
     /// Cluster secret versions last delivered to the peer.
     #[serde(skip)]
-    pub secrets_sent: Vec<(String, u64)>,
+    pub secrets_sent: Vec<(String, u64, bool)>,
     /// While a sync-link change is in doubt: when the peer was last
     /// reached, or this node last switched links to look for it.
     #[serde(skip)]
@@ -338,6 +338,7 @@ impl PeerInterface {
                     updated: s.updated,
                 },
                 value,
+                removed: s.removed.unwrap_or(false),
             });
         }
         let stored = with_core_raw(&self.core, &self.events, move |c| {
@@ -362,6 +363,17 @@ impl PeerInterface {
 
     async fn upgrade(&mut self, image: String) -> Result<UpgradeReply, PeerError> {
         use sparewall_core::host::{HostUpgrade, UpgradeHost};
+        // Only the standby, known to be: never reboot the node holding the
+        // gateway addresses, or one whose role isn't known yet, on the
+        // peer's word (#454, review of #458).
+        let role = || {
+            self.pair
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .role
+                .clone()
+        };
+        standby_only(role().as_deref(), None).map_err(|message| PeerError::Rejected { message })?;
         let staged = tokio::task::spawn_blocking(move || HostUpgrade.stage(&image))
             .await
             .map_err(|e| PeerError::Rejected {
@@ -373,6 +385,10 @@ impl PeerInterface {
                 message: "already running the newest image".into(),
             });
         };
+        // Again before the reboot: staging can take minutes, and the node
+        // may have become the master meanwhile (review of #458).
+        standby_only(role().as_deref(), Some(&staged))
+            .map_err(|message| PeerError::Rejected { message })?;
         HostUpgrade
             .reboot_soon()
             .map_err(|message| PeerError::Rejected { message })?;
@@ -390,10 +406,20 @@ impl PeerInterface {
     /// `sparewall failover` run on the backup, the caller: hand it the
     /// gateway addresses if it is fit to take them. Returns once the
     /// handover has started (`crate::failover::start_for_peer`).
-    async fn failover(&mut self, to: String) -> Result<FailoverReply, PeerError> {
-        crate::failover::start_for_peer(&self.core, &self.events, &self.pair, &to)
-            .await
-            .map_err(|message| PeerError::Rejected { message })
+    async fn failover(
+        &mut self,
+        to: String,
+        allow_degraded: Option<bool>,
+    ) -> Result<FailoverReply, PeerError> {
+        crate::failover::start_for_peer(
+            &self.core,
+            &self.events,
+            &self.pair,
+            &to,
+            allow_degraded.unwrap_or(false),
+        )
+        .await
+        .map_err(|message| PeerError::Rejected { message })
     }
 
     /// An upgrade started on the backup: run it here, the master, and
@@ -837,7 +863,12 @@ async fn sync_once(
                 if !h.delegated.is_empty() {
                     status.peer_delegated = Some((std::time::Instant::now(), h.delegated.clone()));
                 }
-                if let Err(e) = send_secrets(core, events, link, &mut status.secrets_sent).await {
+                // Tombstones only to a peer that reads them (#442): an
+                // older one would store an empty secret.
+                let tombstones = h.protocol >= 4;
+                if let Err(e) =
+                    send_secrets(core, events, link, tombstones, &mut status.secrets_sent).await
+                {
                     tracing::warn!(peer, error = %e, "sending secrets to the peer failed");
                     status.last_error = Some(e);
                 }
@@ -976,22 +1007,27 @@ async fn send_secrets(
     core: &Core,
     events: &broadcast::Sender<Value>,
     link: Link,
-    sent: &mut Vec<(String, u64)>,
+    tombstones: bool,
+    sent: &mut Vec<(String, u64, bool)>,
 ) -> Result<(), String> {
-    let list = with_core_raw(core, events, |c| c.secret_list())
+    let mut now = with_core_raw(core, events, |c| c.cluster_versions())
         .await
         .map_err(|e| e.to_string())?;
-    let now: Vec<(String, u64)> = list
-        .iter()
-        .filter(|i| i.class == SecretClass::Cluster)
-        .map(|i| (i.name.clone(), i.version))
-        .collect();
+    if !tombstones {
+        now.retain(|(_, _, removed)| !removed);
+    }
     if now.is_empty() || now == *sent {
         return Ok(());
     }
-    let shared = with_core_raw(core, events, |c| c.cluster_secrets())
-        .await
-        .map_err(|e| e.to_string())?;
+    let shared = with_core_raw(core, events, move |c| {
+        let mut v = c.cluster_secrets()?;
+        if tombstones {
+            v.extend(c.cluster_tombstones());
+        }
+        Ok(v)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let secrets: Vec<PeerSecret> = shared
         .into_iter()
         .map(|s| PeerSecret {
@@ -999,6 +1035,7 @@ async fn send_secrets(
             version: s.info.version as i64,
             updated: s.info.updated,
             value: hex::encode(s.value),
+            removed: s.removed.then_some(true),
         })
         .collect();
     let mut conn = connect(link).await?;
@@ -1235,9 +1272,42 @@ pub fn reachable(pair: &Pair) -> (bool, bool, Option<SyncState>) {
     (p.paired, p.reachable, p.state.clone())
 }
 
+/// Whether this node may stage, or (with what it `staged`) reboot, on the
+/// peer's word: only as the standby, known to be (#454). Never the node
+/// holding the gateway addresses, or one whose role isn't known yet.
+fn standby_only(role: Option<&str>, staged: Option<&str>) -> Result<(), String> {
+    if role == Some("BACKUP") {
+        return Ok(());
+    }
+    let role = role.unwrap_or("of unknown role");
+    Err(match staged {
+        None => format!("this node is {role}, not BACKUP: the roles moved during the run"),
+        Some(s) => format!(
+            "staged {s}, but this node became {role} meanwhile: not rebooting it; it boots the new image at its next reboot"
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #454, review of #458: the peer stages and reboots only as BACKUP,
+    /// and checks again after staging.
+    #[test]
+    fn only_the_standby_stages_and_reboots() {
+        assert!(standby_only(Some("BACKUP"), None).is_ok());
+        assert!(standby_only(Some("BACKUP"), Some("img@sha256:new")).is_ok());
+        for role in [Some("MASTER"), Some("FAULT"), None] {
+            let e = standby_only(role, None).unwrap_err();
+            assert!(e.contains("roles moved"), "{e}");
+            let e = standby_only(role, Some("img@sha256:new")).unwrap_err();
+            assert!(
+                e.contains("not rebooting") && e.contains("img@sha256:new"),
+                "{e}"
+            );
+        }
+    }
 
     /// #419: a call the peer never answers ends, as unreachable.
     #[tokio::test]

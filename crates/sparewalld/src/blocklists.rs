@@ -395,8 +395,14 @@ pub async fn blocklist_loop(
                 paired,
             )
         };
+        // The fetching node asks its peer too, while it reaches it (#432):
+        // after a role swap the old master may hold a copy the new one
+        // has no other way to get while the publisher refuses it.
+        let reachable = pair.lock().unwrap_or_else(|p| p.into_inner()).reachable;
         let link = match (&from, &doc) {
             (Source::Peer, Some(d)) => crate::peer::tunnel_addrs(d, &node)
+                .map(|(own, peer, _)| crate::peer::Link { own, peer }),
+            (Source::Fetch, Some(d)) if reachable => crate::peer::tunnel_addrs(d, &node)
                 .map(|(own, peer, _)| crate::peer::Link { own, peer }),
             _ => None,
         };
@@ -404,7 +410,7 @@ pub async fn blocklist_loop(
         for (name, b) in &wanted {
             let st = state.entry(name.clone()).or_default();
             let path = cached(&dir, &b.url);
-            let due = age(&path).is_none_or(|a| a.as_secs() >= b.refresh_secs());
+            let mut due = age(&path).is_none_or(|a| a.as_secs() >= b.refresh_secs());
             let waiting = st.failed.as_ref().is_some_and(|f| Instant::now() < f.next);
             // The peer's copy, every round while it has one: cheap, as it's
             // sent only when newer than this node's.
@@ -450,6 +456,35 @@ pub async fn blocklist_loop(
                         }
                     }
                 }
+                // The fetching node takes its peer's copy when it is newer
+                // than its own, or it has none (#432). It still fetches as
+                // its refresh says: this only gives it something to apply
+                // meanwhile.
+                (Source::Fetch, Some(peer), Some(link)) => {
+                    let before = fetched_at(&path);
+                    match from_master(link, &b.url, &path).await {
+                        Ok(true) if fetched_at(&path) != before => {
+                            tracing::info!(
+                                list = name,
+                                peer,
+                                "took the peer's newer copy of a blocklist"
+                            );
+                            st.from = Some(peer.clone());
+                            due = age(&path).is_none_or(|a| a.as_secs() >= b.refresh_secs());
+                        }
+                        Ok(_) => {}
+                        // An older peer, or unreachable: as before.
+                        Err(e) => {
+                            tracing::debug!(
+                                list = name,
+                                peer,
+                                error = e,
+                                "cannot ask the peer for its copy"
+                            );
+                        }
+                    }
+                    st.waiting = None;
+                }
                 _ => {
                     st.from = None;
                     st.waiting = None;
@@ -475,6 +510,7 @@ pub async fn blocklist_loop(
                                     "fetched a blocklist"
                                 );
                                 st.failed = None;
+                                st.from = None;
                             }
                             Err(e) => {
                                 tracing::warn!(list = name, error = %e, "cannot keep a blocklist")

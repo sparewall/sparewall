@@ -103,6 +103,14 @@ sparewall token list
 sparewall token revoke prometheus
 ```
 
+On a pair, cluster secrets follow the pair: a new version set on either
+node reaches the other. A delete does too: `sparewall secret delete`
+leaves a record at the next version, so the peer deletes its copy rather
+than sending it back, and a secret set again after a delete continues
+from that version, so a rotation done as delete-then-set holds on both
+nodes (#442). Until both nodes run 0.10.0, a delete reaches only the node
+it was made on.
+
 A secret cannot be read back, so `secret set` helps you check what you
 stored. At a prompt it asks twice (`--no-confirm` asks once). It warns
 about a carriage return or whitespace at either end of the value, which
@@ -293,6 +301,18 @@ The UI has these pages:
     firewall itself sends.
   - Selecting a pair edits its policy. Edits to several pairs are
     reviewed and applied together.
+- **Devices:** the document's devices (#365), each with what
+  identifies it and the addresses the firewall matches it by now, as
+  `sparewall devices` lists them, and whether a set is full.
+  - Below them, what the node sees on its inside networks (DHCP leases,
+    reservations, the neighbour table), as `sparewall devices
+    --discovered` lists it. An operator adds one as a device without
+    typing anything: the name comes from its hostname, and it is matched
+    by its reservation, or else its MAC.
+  - A MAC no device names, whose hostname is a device's name, is
+    probably that device after its MAC changed (a phone's random MAC
+    reset): one button adds the MAC to it.
+  - Edits are reviewed and applied together, as in the editor.
 - **VPN:** each instance's peers. An admin can read a peer's WireGuard configuration, as `sparewall vpn client-config` prints it, on any of the instance's ports: shown only when asked (each read is logged with who asked), offered as a `.conf` file and, for a remote-access peer, a QR code drawn in the browser.
 - **Users, API tokens and Secrets:** for admins. Secrets lists each secret's name, version and the settings that reference it, never its value. It adds, replaces and deletes secrets (a delete names the settings still using one), and sets and checks the backup password, as `sparewall backup --check-password` does. A value is typed twice, hidden. Credentials of several `KEY=value` lines go in a textarea, shown as you type (Shift+Enter in the hidden value switches to it), or are read from a file, unseen. The dialog says which lines a setting expects.
   - A new password is hashed in the browser, as `sparewall user passwd`
@@ -698,7 +718,7 @@ blocklists:
 
 - **Lists:** one IPv4 or IPv6 address or prefix per line. The first word of a line counts, so Spamhaus' `prefix ; SBL...` lines read, and `#` and `;` comments are skipped. A node fetches its lists every `refresh` (default `24h`, at least `15m`), and keeps the last good copy under `/var/lib/sparewall`. A failed fetch keeps that copy, and a reboot loads the kept copy at once. Applying a change never waits for a list.
 - **After a failed fetch,** the next try waits 15 minutes, doubling with each failure in a row up to the list's `refresh`, so a list that can't be fetched settles at about its normal schedule. A publisher that refuses the request (`429 Too Many Requests`, `503`) isn't asked again for an hour at first, nor before the `Retry-After` it sends (honoured up to a week). The journal shows the publisher's reply with its `Retry-After` and rate-limit headers, and the next try.
-- **In a pair,** each list is fetched once: by the master. The backup takes the master's copy over the sync link, within a minute of each fetch, and its `blocklists` check says so ("fetched 3 min ago by fw1"). A publisher that limits requests per integration, as CrowdSec does, sees one client, and a failover finds the new master's sets already current. A node fetches for itself when it is the master, while it can't reach its peer, or while its peer runs a release that can't hand a copy over (before 0.9.1).
+- **In a pair,** each list is fetched once: by the master. The backup takes the master's copy over the sync link, within a minute of each fetch, and its `blocklists` check says so ("fetched 3 min ago by fw1"). A publisher that limits requests per integration, as CrowdSec does, sees one client, and a failover finds the new master's sets already current. A node fetches for itself when it is the master, while it can't reach its peer, or while its peer runs a release that can't hand a copy over (before 0.9.1). The master also takes its peer's copy when that is newer than its own, or it has none, so after a role swap the new master applies the list the old one held while the publisher still refuses it (#432).
 - **Direction:** each direction is about who starts a connection.
   - `inbound` (the default) drops connections a listed address starts from the WAN, whether to the firewall or through a port forward.
   - `outbound` drops connections that inside networks start to a listed address, and counts them, which shows a host calling out to one.
@@ -1472,7 +1492,22 @@ previous image.
 If a run stops with one node on the new image (a failure after the
 handover, or a reboot during it), run `sparewall upgrade` again. A master
 that already runs the target upgrades only the standby and keeps the
-gateway addresses: no handover, no reboot of the master. Releases before
+gateway addresses: no handover, no reboot of the master. A standby that
+already runs it (a run that stopped after the standby's reboot) isn't
+staged again: the master checks it and hands over (#439).
+
+The gate waits for the standby to return on this node's configuration as
+it is then, so a change applied during the run doesn't fail it (#440). A
+gate that times out says what it was waiting for: the new image, the
+standby's health, its role, or the configuration. The roles are checked
+again just before the standby is told to reboot, and the standby refuses
+if it has become the master: if a failover happened during the download,
+nothing is rebooted, and the run says the roles moved (#454).
+
+**A held pair** (`cluster.hold`) has no master: neither node holds the
+gateway addresses. `sparewall upgrade` there upgrades the node it is run
+on, alone, with no handover; run it on each node. A scheduled window on a
+held pair is skipped and recorded on both nodes (#453). Releases before
 0.3.2 hand over and reboot the master regardless; with one of those as
 master, run `sudo bootc upgrade && sudo systemctl reboot` on the standby
 instead, which moves no addresses. The containers signature policy
@@ -1649,4 +1684,13 @@ upgrading:
 ## Exit codes
 
 0 ok, 1 error, 2 usage, 3 validation failed, 4 conflict, 5 unreachable
-(including a pair peer), 6 permission denied.
+(including a pair peer), 6 permission denied, 7 degraded (`sparewall
+health --strict`).
+
+`sparewall health` exits 1 when the node has failed, and 0 when it is ok
+or degraded: keepalived's track script runs it, and a degraded node
+keeps the gateway addresses. `sparewall health --strict` also exits 7
+when degraded (working, but something needs attention), so a script or
+monitor can wait for a node, or a pair, to be fully ready: on a pair, it
+also exits 7 until the pair is in sync, including while a change is
+still being applied.
