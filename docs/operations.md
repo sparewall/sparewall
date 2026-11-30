@@ -293,6 +293,18 @@ The UI has these pages:
     firewall itself sends.
   - Selecting a pair edits its policy. Edits to several pairs are
     reviewed and applied together.
+- **Devices:** the document's devices (#365), each with what
+  identifies it and the addresses the firewall matches it by now, as
+  `sparewall devices` lists them, and whether a set is full.
+  - Below them, what the node sees on its inside networks (DHCP leases,
+    reservations, the neighbour table), as `sparewall devices
+    --discovered` lists it. An operator adds one as a device without
+    typing anything: the name comes from its hostname, and it is matched
+    by its reservation, or else its MAC.
+  - A MAC no device names, whose hostname is a device's name, is
+    probably that device after its MAC changed (a phone's random MAC
+    reset): one button adds the MAC to it.
+  - Edits are reviewed and applied together, as in the editor.
 - **VPN:** each instance's peers. An admin can read a peer's WireGuard configuration, as `sparewall vpn client-config` prints it, on any of the instance's ports: shown only when asked (each read is logged with who asked), offered as a `.conf` file and, for a remote-access peer, a QR code drawn in the browser.
 - **Users, API tokens and Secrets:** for admins. Secrets lists each secret's name, version and the settings that reference it, never its value. It adds, replaces and deletes secrets (a delete names the settings still using one), and sets and checks the backup password, as `sparewall backup --check-password` does. A value is typed twice, hidden. Credentials of several `KEY=value` lines go in a textarea, shown as you type (Shift+Enter in the hidden value switches to it), or are read from a file, unseen. The dialog says which lines a setting expects.
   - A new password is hashed in the browser, as `sparewall user passwd`
