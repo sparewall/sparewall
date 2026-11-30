@@ -555,6 +555,33 @@ policy:
   - **Caps (#330):** tc doesn't read nft sets, so nft classifies for it. A rule matching a device's sets sets `meta priority` to the device's HTB class (`1:<n>`), which HTB takes as the class without any `tc filter`. Downloads are classified on the inside network's egress by `daddr`. Uploads are classified on the WAN's by `saddr`, in a postrouting chain before source NAT (mangle priority), and the priority stays with the packet through NAT. An address that leaves a device's sets falls back to the network's default class on its next packet.
 - **Schema:** revision 9. Policies, forwards' `allow`, #330's caps and #331's schedules all take `@<device>` where they take an object.
 
+### Schedules (#331)
+
+Status: proposed for 0.10.0, to be agreed before it is built. A rule can be made to apply only at set times, such as no internet for the children's devices after bedtime.
+
+```yaml
+timezone: America/Chicago      # the node's local time; default UTC
+schedules:
+  bedtime:
+    - { days: [sun, mon, tue, wed, thu], from: "21:30", to: "07:00" }   # to the next morning
+    - { days: [fri, sat], from: "23:00", to: "08:00" }
+policy:
+  kids->wan:
+    rules:
+      bedtime: { order: 100, src: "@kids-tablet", schedule: bedtime, action: reject }
+```
+
+- **Named schedules,** a list of spans each, shared by any number of rules and later by #330's caps. A span has `days`, `from` and `to` in local time. A `to` at or before `from` ends the next day: a span starts on the days listed. Validation refuses `to` equal to `from`, a schedule with no span, and an unknown schedule.
+- **Local time:** a top-level `timezone` (an IANA name, validated against the image's tzdata) is applied to the node through timedated, so logs and `updates.window` use it too. Without it, the node stays on UTC, as today. On a pair, both nodes take it from the same document.
+- **Not nft's time matches:** nftables can match `meta day` and `meta hour`, but in the kernel (`net/netfilter/nft_meta.c`) the hour is compared in UTC, while the weekday is computed with the kernel's fixed `sys_tz` offset, which knows nothing of DST. So a rule combining the two is off around midnight wherever the offset isn't zero, and it is an hour off after each DST change, until the ruleset is reloaded.
+- **sparewalld switches them:** it computes each schedule's next start and end in the document's zone (jiff, DST included). At each, it turns the schedule's rules on or off in one small nft transaction: each scheduled rule sits behind a `jump` to its own chain, and only the jump changes. So nothing else in the ruleset is touched, and the change is atomic. On start, and after each apply, it sets every schedule to what the time says, so a restart or a node returning in the middle of a span is right at once. Each switch is logged.
+- **Existing connections:** a schedule's rules go in a chain the forward hook checks before it accepts established traffic, so a call or a game started before bedtime stops at bedtime, not at its next connection. The cost is one jump per packet while a schedule is on, and nothing while it's off.
+- **Pairs:** each node switches by its own clock; both keep time with NTP, so they agree within a second. A failover needs nothing moved.
+- **Health:** while a schedule is in use, the `ntp` check is degraded if the clock isn't synchronised, since the rules then follow a wrong clock. `sparewall status`, and a Schedules card in the web UI, list each schedule, whether it is on, and its next change.
+- **Not in this:** overrides such as "pause until tomorrow" or "30 more minutes", which need state outside the document; time-of-day caps (#330's caps, scheduled, come after both).
+- **Tests:** unit tests for the next start and end across midnight, a week's end and a DST change both ways, in two zones. A VM test with a schedule starting a minute ahead checks that a device's new and established connections stop when it starts, and resume when it ends.
+- **Schema:** revision 10, with #329 and #330 if they land in the same release: `timezone`, `schedules`, and a rule's `schedule`.
+
 ### Raw rules
 
 Raw entries are literal nft statements placed at named hook points, so the zone model never has to grow a feature for every edge case.
