@@ -103,6 +103,14 @@ sparewall token list
 sparewall token revoke prometheus
 ```
 
+On a pair, cluster secrets follow the pair: a new version set on either
+node reaches the other. A delete does too: `sparewall secret delete`
+leaves a record at the next version, so the peer deletes its copy rather
+than sending it back, and a secret set again after a delete continues
+from that version, so a rotation done as delete-then-set holds on both
+nodes (#442). Until both nodes run 0.10.0, a delete reaches only the node
+it was made on.
+
 A secret cannot be read back, so `secret set` helps you check what you
 stored. At a prompt it asks twice (`--no-confirm` asks once). It warns
 about a carriage return or whitespace at either end of the value, which

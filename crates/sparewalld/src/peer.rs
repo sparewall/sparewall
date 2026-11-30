@@ -52,7 +52,7 @@ pub struct PairStatus {
     pub peer_role: Option<String>,
     /// Cluster secret versions last delivered to the peer.
     #[serde(skip)]
-    pub secrets_sent: Vec<(String, u64)>,
+    pub secrets_sent: Vec<(String, u64, bool)>,
     /// While a sync-link change is in doubt: when the peer was last
     /// reached, or this node last switched links to look for it.
     #[serde(skip)]
@@ -338,6 +338,7 @@ impl PeerInterface {
                     updated: s.updated,
                 },
                 value,
+                removed: s.removed.unwrap_or(false),
             });
         }
         let stored = with_core_raw(&self.core, &self.events, move |c| {
@@ -837,7 +838,12 @@ async fn sync_once(
                 if !h.delegated.is_empty() {
                     status.peer_delegated = Some((std::time::Instant::now(), h.delegated.clone()));
                 }
-                if let Err(e) = send_secrets(core, events, link, &mut status.secrets_sent).await {
+                // Tombstones only to a peer that reads them (#442): an
+                // older one would store an empty secret.
+                let tombstones = h.protocol >= 4;
+                if let Err(e) =
+                    send_secrets(core, events, link, tombstones, &mut status.secrets_sent).await
+                {
                     tracing::warn!(peer, error = %e, "sending secrets to the peer failed");
                     status.last_error = Some(e);
                 }
@@ -976,22 +982,27 @@ async fn send_secrets(
     core: &Core,
     events: &broadcast::Sender<Value>,
     link: Link,
-    sent: &mut Vec<(String, u64)>,
+    tombstones: bool,
+    sent: &mut Vec<(String, u64, bool)>,
 ) -> Result<(), String> {
-    let list = with_core_raw(core, events, |c| c.secret_list())
+    let mut now = with_core_raw(core, events, |c| c.cluster_versions())
         .await
         .map_err(|e| e.to_string())?;
-    let now: Vec<(String, u64)> = list
-        .iter()
-        .filter(|i| i.class == SecretClass::Cluster)
-        .map(|i| (i.name.clone(), i.version))
-        .collect();
+    if !tombstones {
+        now.retain(|(_, _, removed)| !removed);
+    }
     if now.is_empty() || now == *sent {
         return Ok(());
     }
-    let shared = with_core_raw(core, events, |c| c.cluster_secrets())
-        .await
-        .map_err(|e| e.to_string())?;
+    let shared = with_core_raw(core, events, move |c| {
+        let mut v = c.cluster_secrets()?;
+        if tombstones {
+            v.extend(c.cluster_tombstones());
+        }
+        Ok(v)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let secrets: Vec<PeerSecret> = shared
         .into_iter()
         .map(|s| PeerSecret {
@@ -999,6 +1010,7 @@ async fn send_secrets(
             version: s.info.version as i64,
             updated: s.info.updated,
             value: hex::encode(s.value),
+            removed: s.removed.then_some(true),
         })
         .collect();
     let mut conn = connect(link).await?;
