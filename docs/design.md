@@ -438,7 +438,7 @@ systemd-networkd owns every link and address except the VRRP gateway addresses. 
 | Addresses in firewall sets | `NFTSet=source:family:table:set` with sources `address`, `prefix`, `ifindex` | networkd only adds and removes elements; the sets must already exist |
 | Reverse-path filtering | `IPv4ReversePathFilter=` per network | Strict on single-homed LANs |
 | LLDP | `LLDP=`, `EmitLLDP=` | Shows which switch port each NIC is on |
-| WAN queue management | `[CAKE]` qdisc | Bandwidth set per WAN in the document |
+| WAN queue management | `[CAKE]` qdisc; HTB trees for caps; an IFB for downloads | Per WAN in the document; one tc filter networkd can't render ([Queue management](#queue-management-and-per-device-caps-329-330)) |
 | DHCP relay | `DHCPRelay=` (261+) | For segments served by another DHCP server |
 | NAT | Not `IPMasquerade=` | nft owns NAT, so there is one rule source |
 
@@ -500,6 +500,61 @@ policy:
     - conntrackd syncs forwarded IPv6 flows and ICMPv6, and ignores the nodes' own link-local addresses.
 - **Older releases:** an IPv6 address in a rule's `src` or `dst` needs revision 5 as the new fields do (`x-since-ipv6` on the match types), so 0.5.x refuses such a document as too new, not as invalid. Hosts by suffix on a delegated network (#245) and IPv6 in `management.sources` (#246), which 0.6 parses but refuses as not built, need revision 6: combinations `schema::revision` names itself, as no one field's revision can say them.
 
+### Queue management and per-device caps (#329, #330)
+
+Status: agreed for 0.11.0 (#436). Today a network's `cake: { bandwidth }` puts CAKE on its egress with CAKE's defaults, so a WAN's uploads are shaped and its downloads are not. This section adds download shaping, link overhead, per-host fairness and priority classes (#329), and bandwidth caps per device and per network (#330), which build on the same queues and on #365's device sets.
+
+```yaml
+networks:
+  wan:
+    cake:
+      upload: 40mbit         # was `bandwidth`, which stays accepted
+      download: 400mbit      # new: downloads, through an IFB on the WAN's ingress
+      overhead: docsis       # how the link frames packets; default ethernet
+      fairness: hosts        # each inside host its share first; default flows
+      diffserv: diffserv4    # priority tins; default besteffort (one tin)
+  guest:
+    device_cap: { down: 10mbit, up: 2mbit }      # every device on the network, each its own
+devices:
+  kids-tablet: { mac: ["aa:bb:cc:dd:ee:01"], cap: { down: 25mbit, up: 5mbit } }
+policy:
+  lan->wan:
+    rules:
+      calls:  { order: 100, proto: udp, dport: ["3478-3481"], priority: voice, action: accept }
+      backup: { order: 110, src: "@nas", priority: bulk, action: accept }
+```
+
+- **Where it lives:** with what it shapes. The shaper's settings stay on the WAN's `cake`; a cap goes on its device, or on the network for all of its devices; a priority goes on a policy rule, so there is no second classification language. No top-level `qos` section.
+- **What networkd renders, and what it can't:** networkd (262 in the image) renders `[CAKE]` with every setting used here (`Bandwidth=`, `OverheadBytes=`, `MPUBytes=`, `CompensationMode=`, `FlowIsolationMode=`, `NAT=`, `PriorityQueueingPreset=`), HTB trees (`[HierarchyTokenBucket]`, `[HierarchyTokenBucketClass]` with `Rate=` and `CeilRate=`) with a leaf qdisc per class, IFB netdevs (`Kind=ifb`), and the ingress or clsact qdisc (`[QDisc]`). It can't add a tc filter, which redirecting the WAN's ingress to an IFB takes, and its `[CAKE]` has no setting for CAKE's `ingress` mode. So sparewalld sets those two with `tc` (in the image already, with `sch_cake`, `sch_htb`, `ifb`, `act_mirred` and `act_ctinfo`): the redirect, and the IFB's CAKE, on a link networkd creates and leaves without a qdisc of its own. It sets them after networkd configures the WAN's link, and again whenever networkd reconfigures it: it watches links already. The image lists `iproute-tc` itself rather than having it as a dependency.
+- **Downloads:** `download` creates `swifb-<network>` and redirects the WAN's ingress to it (`matchall`, `action ctinfo`, then `action mirred egress redirect`). CAKE on the IFB shapes at `download` with `ingress`, which counts dropped packets against the rate, as a shaper behind the bottleneck must. Ingress runs before netfilter, so CAKE sees the public destination and no conntrack entry is attached to the packet. With `fairness: hosts`, CAKE's `nat` then looks the connection up in conntrack itself, by the reply tuple (`cake_update_flowkeys`: `nf_ct_get_tuplepr`, then `nf_conntrack_find_get`), and takes the inside host from it. That's what sqm-scripts' `ingress nat dual-dsthost` on an IFB relies on. The lookup is for IPv4, and IPv6 has no NAT, so its destination is already the inside host. The VM test checks it.
+- **Overhead:** presets for the common links, rendered as CAKE's keywords would set them: `ethernet` (38 bytes, minimum 84), `docsis` (18, minimum 64), `pppoe-ptm` (30, PTM), `bridged-ptm` (22, PTM), `pppoe-vcmux` and `pppoa-llc` (ATM), or a number of bytes. The bandwidth to set is a little under the line rate measured without the shaper. The operations docs say how to choose both.
+- **Fairness:** `flows` (CAKE's default) shares between flows, so a host with many connections takes more. `hosts` shares between inside hosts first, then between each host's flows: `dual-srchost nat` on egress, `dual-dsthost nat` on the IFB. One device's 50 downloads can't starve the others.
+- **Priority:** a rule's `priority` (`voice`, `video`, `best-effort`, `bulk`, diffserv4's tins) marks the connection, not only the packet the rule sees. Zone rules see a connection's first packet, and established traffic is accepted earlier.
+  - The rule sets the class in the top byte of `ct mark`: the DSCP and a set flag. The rest of the mark stays free.
+  - **Uploads:** a postrouting rule per class sets each packet's DSCP from the mark (`ip dscp set`, `ip6 dscp set`), and CAKE's tins act on it.
+  - **Downloads:** they arrive before netfilter runs, so `ctinfo` on the WAN's ingress copies the DSCP from the connection's mark onto each packet before it is redirected, and the IFB's CAKE puts it in the same tin.
+  - A connection no rule prioritised keeps the DSCP its packets carry: what an inside device set on its uploads, and what the ISP left on downloads. `diffserv: besteffort` ignores DSCP entirely, for an ISP whose marking is noise.
+  - conntrackd replicates the mark, so priorities carry on through a failover.
+- **Caps:** an HTB tree, classified by nft with `meta priority set <class>`, which HTB takes as the class without any tc filter (#365).
+  - **Downloads** are capped on each inside network's egress. HTB is the root there, with a default class at the link's speed and a class per capped device (`ceil` its `down`), each with an fq_codel leaf. A postrouting rule per capped device matches `ip daddr @dev_<device>_4` and `ip6 daddr @dev_<device>_6`. With the WAN's `diffserv` set, a capped class's leaf is CAKE instead of fq_codel, unshaped, with the same `diffserv`, so a capped device's prioritised traffic keeps its tin. So downloads pass the WAN's IFB first, which holds the site to `download`, then the device's cap.
+  - **Uploads** are capped on the WAN's egress, by `saddr`, in a postrouting chain at mangle priority, before source NAT; the priority stays with the packet through NAT. With caps, HTB becomes the root there, at `upload`. Each capped device has its class (`ceil` its `up`), and everything else goes to a default class. Every leaf there is CAKE, unshaped itself, keeping its tins and fairness, so a capped device's `voice` traffic is still prioritised within its cap. Without caps, CAKE stays the root, as today.
+  - **A network's `device_cap`** gives each device there its own class. That covers named devices, and IPv4 by address for every address in the network's DHCP pool and reservations: one class each, in an nft map from address to class. An unnamed host's IPv6 addresses take the class of its IPv4 address, by MAC: sparewalld adds them to the map from the neighbour table, as it reads it for discovered devices. A host's new temporary address is capped seconds after its first packet, not from it, as a named device's is; agreed as acceptable (#436), so `device_cap` covers IPv6 from the start. A device's own `cap` takes the place of its network's.
+  - **Rates:** networkd needs each HTB class's `Rate=` (what it is guaranteed under contention) as well as its `CeilRate=` (what it may borrow up to). A tree's root runs at its parent rate: `upload` on the WAN, and on an inside network `download` if it is set, or else 10 Gbit/s, which only sets the HTB root and never limits, as downloads were already held to `download` at the IFB. Each class is guaranteed an equal share, the parent rate over the number of classes (the default class included), but never more than its own cap. Its ceiling is its cap; the default class's ceiling is the parent rate. So the guarantees never add up to more than the parent rate, and a lone active device can use its whole cap. Validation refuses a cap above its parent rate, which could never be reached.
+  - **Bounded:** a link has at most 4096 classes (HTB's minor numbers allow 65535). Validation refuses more: a /20 pool with `device_cap` is too many.
+  - **An apply** that changes a tree reconfigures the link's qdiscs, which drops what is queued at that moment; TCP recovers. An apply that changes nothing here leaves them alone.
+- **Pairs:** both nodes render the same qdiscs and filter, and the backup's carry nothing. Queues hold only a moment's packets, so nothing moves at a failover. With the virtual MAC, the qdiscs go on the WAN's link itself, under `swwan`: a macvlan transmits through its lower link's qdisc, and the lower link's ingress sees `swwan`'s packets.
+- **Health and metrics:** `tc -s -j qdisc` and `class` give, in `/metrics`, each CAKE tin's bytes, drops, ECN marks and delay, and each HTB class's bytes, drops and rate. The web UI shows a capped device's rate against its cap on the Devices page, and the WAN's queue delay beside its throughput. A `shaping` health check is degraded while the redirect or the IFB's CAKE is missing; without them, downloads are unshaped.
+- **CPU:** CAKE costs CPU, and download shaping doubles it. The benchmarks measure both directions on each hardware profile, with and without caps, and the operations docs give the rates each profile shapes at.
+- **Not in this:** caps by time of day (#331's schedules come after); burst allowances (HTB's `burst` and `cburst`); variable-rate links such as LTE (CAKE's `autorate-ingress`, or cake-autorate); caps on traffic into a VPN client tunnel, which leaves the WAN encrypted and shaped as one flow.
+- **Tests:** a VM suite with the WAN rate-limited by the harness, showing that:
+  - latency under load stays bounded with download and upload shaping on;
+  - a `voice` rule's traffic lands in CAKE's voice tin, in both directions;
+  - a capped device is held to its rates within a tolerance, an uncapped one runs at full rate alongside it, and a capped device's `voice` traffic still lands in the voice tin;
+  - with `fairness: hosts`, two inside hosts share the downloads equally, one with many flows and one with one;
+  - a network's `device_cap` applies to a new DHCP client, and to its IPv6, without an apply.
+- **Schema:** revision 10. `cake`'s new fields, `cap`, `device_cap` and a rule's `priority` are new; `upload` is `bandwidth`'s new name: `bandwidth` stays accepted, at its old revision, so a document for an older release still applies as it is, and a `cake` can't set both. The docs, the examples and the web UI use `upload`.
+- **Order of work:** first CAKE's options, download shaping and priority, each with its VM test. Then caps, then the metrics and the web UI. All of it is in 0.11.0, caps included.
+
 ## Firewall: zones plus raw rules
 
 The coordinator renders the nftables ruleset from the document: a zone-based policy for the common case, with raw nft statements allowed at defined hook points for anything the zone model cannot express.
@@ -554,6 +609,33 @@ policy:
   - **Schedules (#331)** are nft time matches on the same rules.
   - **Caps (#330):** tc doesn't read nft sets, so nft classifies for it. A rule matching a device's sets sets `meta priority` to the device's HTB class (`1:<n>`), which HTB takes as the class without any `tc filter`. Downloads are classified on the inside network's egress by `daddr`. Uploads are classified on the WAN's by `saddr`, in a postrouting chain before source NAT (mangle priority), and the priority stays with the packet through NAT. An address that leaves a device's sets falls back to the network's default class on its next packet.
 - **Schema:** revision 9. Policies, forwards' `allow`, #330's caps and #331's schedules all take `@<device>` where they take an object.
+
+### Schedules (#331)
+
+Status: agreed for 0.11.0 (#437): one `timezone` for the node (on a pair, both take it from the document), and no overrides in this first version. A rule can be made to apply only at set times, such as no internet for the children's devices after bedtime.
+
+```yaml
+timezone: America/Chicago      # the node's local time; default UTC
+schedules:
+  bedtime:
+    - { days: [sun, mon, tue, wed, thu], from: "21:30", to: "07:00" }   # to the next morning
+    - { days: [fri, sat], from: "23:00", to: "08:00" }
+policy:
+  kids->wan:
+    rules:
+      bedtime: { order: 100, src: "@kids-tablet", schedule: bedtime, action: reject }
+```
+
+- **Named schedules,** a list of spans each, shared by any number of rules and later by #330's caps. A span has `days`, `from` and `to` in local time. A `to` at or before `from` ends the next day: a span starts on the days listed. Validation refuses `to` equal to `from`, a schedule with no span, and an unknown schedule.
+- **Local time:** a top-level `timezone` (an IANA name, validated against the image's tzdata) is applied to the node through timedated, so logs and `updates.window` use it too. Without it, the node stays on UTC, as today. On a pair, both nodes take it from the same document.
+- **Not nft's time matches:** nftables can match `meta day` and `meta hour`, but in the kernel (`net/netfilter/nft_meta.c`) the hour is compared in UTC, while the weekday is computed with the kernel's fixed `sys_tz` offset, which knows nothing of DST. So a rule combining the two is off around midnight wherever the offset isn't zero, and it is an hour off after each DST change, until the ruleset is reloaded.
+- **sparewalld switches them:** it computes each schedule's next start and end in the document's zone (jiff, DST included). At each, it turns the schedule's rules on or off in one small nft transaction: each scheduled rule sits behind a `jump` to its own chain, and only the jump changes. So nothing else in the ruleset is touched, and the change is atomic. On start, and after each apply, it sets every schedule to what the time says, so a restart or a node returning in the middle of a span is right at once. Each switch is logged.
+- **Existing connections:** a schedule's rules go in a chain the forward hook checks before it accepts established traffic, so a call or a game started before bedtime stops at bedtime, not at its next connection. The cost is one jump per packet while a schedule is on, and nothing while it's off.
+- **Pairs:** each node switches by its own clock; both keep time with NTP, so they agree within a second. A failover needs nothing moved.
+- **Health:** while a schedule is in use, the `ntp` check is degraded if the clock isn't synchronised, since the rules then follow a wrong clock. `sparewall status`, and a Schedules card in the web UI, list each schedule, whether it is on, and its next change.
+- **Not in this:** overrides such as "pause until tomorrow" or "30 more minutes", which need state outside the document; time-of-day caps (#330's caps, scheduled, come after both).
+- **Tests:** unit tests for the next start and end across midnight, a week's end and a DST change both ways, in two zones. A VM test with a schedule starting a minute ahead checks that a device's new and established connections stop when it starts, and resume when it ends.
+- **Schema:** revision 10, with #329 and #330 (0.11.0): `timezone`, `schedules`, and a rule's `schedule`.
 
 ### Raw rules
 
