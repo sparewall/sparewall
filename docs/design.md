@@ -557,7 +557,7 @@ policy:
 
 ### Schedules (#331)
 
-Status: proposed for 0.10.0, to be agreed before it is built. A rule can be made to apply only at set times, such as no internet for the children's devices after bedtime.
+Status: agreed for 0.11.0 (#437): one `timezone` for the node (on a pair, both take it from the document), and no overrides in this first version. A rule can be made to apply only at set times, such as no internet for the children's devices after bedtime.
 
 ```yaml
 timezone: America/Chicago      # the node's local time; default UTC
@@ -580,7 +580,7 @@ policy:
 - **Health:** while a schedule is in use, the `ntp` check is degraded if the clock isn't synchronised, since the rules then follow a wrong clock. `sparewall status`, and a Schedules card in the web UI, list each schedule, whether it is on, and its next change.
 - **Not in this:** overrides such as "pause until tomorrow" or "30 more minutes", which need state outside the document; time-of-day caps (#330's caps, scheduled, come after both).
 - **Tests:** unit tests for the next start and end across midnight, a week's end and a DST change both ways, in two zones. A VM test with a schedule starting a minute ahead checks that a device's new and established connections stop when it starts, and resume when it ends.
-- **Schema:** revision 10, with #329 and #330 if they land in the same release: `timezone`, `schedules`, and a rule's `schedule`.
+- **Schema:** revision 10, with #329 and #330 (0.11.0): `timezone`, `schedules`, and a rule's `schedule`.
 
 ### Raw rules
 
