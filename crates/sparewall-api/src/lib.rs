@@ -371,8 +371,9 @@ pub const PEER_PORT: u16 = 8649;
 /// can be gated on the pusher's `Confirm`. 3: a gated generation that
 /// changes the sync link stays in doubt after `Confirm` until the pusher's
 /// decision shows in its `Hello` (so it can be pushed before it runs on
-/// the pusher).
-pub const PEER_PROTOCOL: i64 = 3;
+/// the pusher). 4: cluster secrets carry tombstones (`PeerSecret.removed`,
+/// #442), which are sent only to a peer that reads them.
+pub const PEER_PROTOCOL: i64 = 4;
 
 /// A generation as it travels between nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, CustomType)]
@@ -417,6 +418,11 @@ pub struct HelloReply {
     pub image: Option<String>,
     /// The callee's health level (`ok`, `degraded`, `failed`).
     pub health: Option<String>,
+    /// Its level as the gates read it (#452): `health` without the
+    /// degraded checks that don't bear on holding the gateway addresses.
+    /// Older nodes don't send it; `health` stands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_health: Option<String>,
     /// The callee's VRRP role, if known.
     pub role: Option<String>,
     /// How the callee decided its last sync-link change (protocol 3),
@@ -612,6 +618,9 @@ pub struct PeerSecret {
     pub version: i64,
     pub updated: String,
     pub value: String,
+    /// A tombstone: deleted at `version` (#442). Protocol 4 and later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -781,7 +790,12 @@ pub trait PeerFailoverProxy {
     /// Hand the gateway addresses to `to`, the caller, if the callee is
     /// the master and `to` is fit to take them. Returns once the handover
     /// has started; the caller watches its own VRRP role for the end.
-    async fn failover(&mut self, to: &str) -> zlink::Result<Result<FailoverReply, PeerError>>;
+    async fn failover(
+        &mut self,
+        to: &str,
+        // Hand over to a degraded peer too (#432). Older nodes ignore it.
+        allow_degraded: Option<bool>,
+    ) -> zlink::Result<Result<FailoverReply, PeerError>>;
 }
 
 pub const CLUSTER_INTERFACE: &str = "org.sparewall.Cluster";
@@ -794,6 +808,8 @@ pub trait ClusterProxy {
     async fn failover(
         &mut self,
         to: Option<&str>,
+        // Hand over to a degraded peer too (#432); never to a failed one.
+        allow_degraded: Option<bool>,
     ) -> zlink::Result<Result<FailoverReply, FirewallError>>;
 }
 

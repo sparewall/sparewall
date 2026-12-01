@@ -367,6 +367,16 @@ impl UpgradePeer for LinkPeer {
     }
 }
 
+/// What a run reads of this node as it goes, not once at its start: the
+/// configuration hash the peer must come back on (an apply during the run
+/// changes it, #440), and the role, checked again before the peer is told
+/// to reboot (#454).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Local {
+    pub desired: String,
+    pub role: Option<String>,
+}
+
 /// How long each gate waits.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
@@ -458,6 +468,22 @@ pub async fn plan(
         own,
         peer: peer_addr,
     };
+    // A held pair (#453): neither node holds the gateway addresses, so
+    // there is nothing to hand over, and nothing asked of the peer: its
+    // sync state doesn't matter (review of #458). This node is upgraded
+    // on its own; the peer is upgraded by running it there.
+    if doc.as_ref().is_some_and(|d| d.cluster.hold) {
+        refuse_older(&target, allow_downgrade).await?;
+        return Ok(Planned::Run {
+            target: target.clone(),
+            peer: None,
+            steps: vec![
+                format!("the pair is held (cluster.hold): upgrade {node} alone, with no handover"),
+                format!("stage {target} on {node}"),
+                format!("reboot {node}; then run sparewall upgrade on {peer} too"),
+            ],
+        });
+    }
     let p = pair.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if p.state.as_ref().map(|s| s.name()) != Some("in-sync") {
         return Err(format!(
@@ -523,10 +549,10 @@ pub async fn start(
             steps,
         } => {
             let running = claim_run()?;
-            let (core, events) = (core.clone(), events.clone());
+            let (core, events, pair) = (core.clone(), events.clone(), pair.clone());
             tokio::spawn(async move {
                 let _running = running;
-                run(core, events, target, peer).await;
+                run(core, events, target, peer, pair).await;
             });
             Ok(steps)
         }
@@ -670,12 +696,14 @@ async fn relay(
 }
 
 /// Carry out a planned upgrade.
-pub async fn run(core: Core, events: broadcast::Sender<Value>, target: String, peer: Option<Link>) {
-    let ids = with_core_raw(&core, &events, |c| {
-        Ok((c.node().to_string(), c.view()?.desired))
-    })
-    .await;
-    let (node, ours) = match ids {
+pub async fn run(
+    core: Core,
+    events: broadcast::Sender<Value>,
+    target: String,
+    peer: Option<Link>,
+    pair: Pair,
+) {
+    let node = match with_core_raw(&core, &events, |c| Ok(c.node().to_string())).await {
         Ok(v) => v,
         Err(e) => {
             event(&events, "failed", format!("upgrade stopped: {e}"));
@@ -684,17 +712,28 @@ pub async fn run(core: Core, events: broadcast::Sender<Value>, target: String, p
     };
     let peer = peer.map(|link| LinkPeer { link, node });
     let host: Arc<dyn UpgradeHost> = Arc::new(HostUpgrade);
-    let _ = run_with(&host, peer.as_ref(), &ours, &target, &events, &TIMING).await;
+    // Read under the lock each time: never across an await.
+    let local = move || Local {
+        desired: core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .view()
+            .map(|v| v.desired)
+            .unwrap_or_default(),
+        role: pair.lock().unwrap_or_else(|p| p.into_inner()).role.clone(),
+    };
+    let _ = run_with(&host, peer.as_ref(), &local, &target, &events, &TIMING).await;
 }
 
-/// The upgrade, against any host and peer. `ours` is this node's desired
-/// configuration hash, which the peer must be running when it returns.
+/// The upgrade, against any host and peer. `local` reads this node's
+/// desired configuration hash, which the peer must be running when it
+/// returns, and its role.
 /// Every gate that fails stops the upgrade; if this node had stopped
 /// keepalived, it starts it again to take the addresses back.
 pub async fn run_with<P: UpgradePeer>(
     host: &Arc<dyn UpgradeHost>,
     peer: Option<&P>,
-    ours: &str,
+    local: &(dyn Fn() -> Local + Sync),
     target: &str,
     events: &broadcast::Sender<Value>,
     t: &Timing,
@@ -724,17 +763,38 @@ pub async fn run_with<P: UpgradePeer>(
             // Nothing new here: if the peer runs the same image, so is
             // there. References may differ (a channel, a build tag); the
             // digest says.
-            let digest = |i: &str| i.rsplit_once('@').map_or(i, |(_, d)| d).to_string();
             let booted = blocking(host, |h| Ok(h.booted())).await?;
             let peer_image = p.hello().await?.image;
             if let (Some(b), Some(pi)) = (&booted, &peer_image)
-                && digest(b) == digest(pi)
+                && digest_of(b) == digest_of(pi)
             {
                 event(events, "done", "both nodes already run the newest image");
                 return Ok(());
             }
         }
-        upgrade_peer(p, ours, target, events, t).await?;
+        // The peer already on what this node downloaded (a run that stopped
+        // after the peer's reboot, #439): no staging, straight to the gate.
+        let first = match &ours_new {
+            Some(_) => Some(p.hello().await?),
+            None => None,
+        };
+        let peer_on_it = match (&ours_new, &first) {
+            (Some(d), Some(h)) => h
+                .image
+                .as_deref()
+                .is_some_and(|pi| digest_of(pi) == digest_of(d)),
+            _ => false,
+        };
+        if peer_on_it {
+            event(
+                events,
+                "peer-ready",
+                "the peer already runs the new image; checking it before the handover",
+            );
+            peer_gate(p, None, local, t).await?;
+        } else {
+            upgrade_peer(p, first, local, target, events, t).await?;
+        }
         let Some(downloaded) = ours_new else {
             // Already on the target (a run that stopped after the
             // handover, say): only the peer needed it.
@@ -796,16 +856,37 @@ async fn download(
     }
 }
 
+/// An image reference's digest, or the reference: references may differ
+/// (a channel, a build tag) where the digest is the same.
+fn digest_of(i: &str) -> &str {
+    i.rsplit_once('@').map_or(i, |(_, d)| d)
+}
+
 async fn upgrade_peer<P: UpgradePeer>(
     peer: &P,
-    ours: &str,
+    before: Option<HelloReply>,
+    local: &(dyn Fn() -> Local + Sync),
     target: &str,
     events: &broadcast::Sender<Value>,
     t: &Timing,
 ) -> Result<(), String> {
-    let before = peer.hello().await?;
+    let before = match before {
+        Some(h) => h,
+        None => peer.hello().await?,
+    };
     if before.image.is_none() {
         return Err(format!("{} does not report its image yet", before.node));
+    }
+    // The roles again, now (#454): the download before this can take
+    // minutes, and the node told to reboot must not hold the addresses.
+    let me = local();
+    if me.role.as_deref() != Some("MASTER") || before.role.as_deref() != Some("BACKUP") {
+        return Err(format!(
+            "the roles moved during the run: this node is {}, {} is {}; nothing was rebooted",
+            me.role.as_deref().unwrap_or("unknown"),
+            before.node,
+            before.role.as_deref().unwrap_or("unknown")
+        ));
     }
     event(
         events,
@@ -815,31 +896,65 @@ async fn upgrade_peer<P: UpgradePeer>(
     peer.upgrade(target)
         .await
         .map_err(|e| format!("{} rejected the upgrade: {e}", before.node))?;
-    // Gate: the peer comes back on a different image, healthy, in sync.
-    let t0 = Instant::now();
     tokio::time::sleep(t.peer_settle).await;
+    peer_gate(peer, before.image.as_deref(), local, t).await?;
+    event(
+        events,
+        "peer-ready",
+        format!("{} is back on the new image", before.node),
+    );
+    Ok(())
+}
+
+/// Gate: the peer back (on another image than `old`, if given), the
+/// backup, with a stated health that isn't failed, not applying, and on
+/// this node's configuration as it is now (#440). A timeout says which
+/// of these it wasn't.
+async fn peer_gate<P: UpgradePeer>(
+    peer: &P,
+    old: Option<&str>,
+    local: &(dyn Fn() -> Local + Sync),
+    t: &Timing,
+) -> Result<(), String> {
+    let t0 = Instant::now();
+    let mut why = "it did not answer".to_string();
+    let mut name = "the peer".to_string();
     loop {
         if t0.elapsed() > t.peer_timeout {
             return Err(format!(
-                "{} did not come back healthy within {} minutes; run bootc rollback there",
-                before.node,
+                "{name} was not ready within {} minutes: {why}",
                 t.peer_timeout.as_secs() / 60
             ));
         }
         if let Ok(h) = peer.hello().await {
-            let healthy = h.health.as_deref() != Some("failed");
-            if h.image.is_some()
-                && h.image != before.image
-                && healthy
-                && h.desired == ours
-                && h.applied.as_deref() == Some(ours)
+            name = h.node.clone();
+            let ours = local().desired;
+            let not = if h.image.is_none() {
+                Some("it doesn't report its image yet".to_string())
+            } else if old.is_some() && h.image.as_deref() == old {
+                Some(
+                    "it still runs the old image (if it didn't reboot, run bootc rollback there)"
+                        .into(),
+                )
+            } else if h.health.is_none() || h.health.as_deref() == Some("failed") {
+                Some(format!(
+                    "its health is {}",
+                    h.health.as_deref().unwrap_or("unknown")
+                ))
+            } else if h.role.as_deref() != Some("BACKUP") {
+                Some(format!(
+                    "it is {}, not BACKUP",
+                    h.role.as_deref().unwrap_or("of unknown role")
+                ))
+            } else if h.applying || h.desired != ours || h.applied.as_deref() != Some(ours.as_str())
             {
-                event(
-                    events,
-                    "peer-ready",
-                    format!("{} is back on {}", h.node, h.image.unwrap_or_default()),
-                );
-                return Ok(());
+                Some("it is not running this node's configuration yet".into())
+            } else {
+                None
+            };
+            match not {
+                None => return Ok(()),
+                Some(w) => why = w,
             }
         }
         tokio::time::sleep(t.peer_poll).await;
@@ -1167,6 +1282,7 @@ mod tests {
             pending: false,
             image: (!image.is_empty()).then(|| image.into()),
             health: Some(health.into()),
+            gate_health: None,
             role: Some(role.into()),
             link_decision: None,
             reach: vec![],
@@ -1219,10 +1335,22 @@ mod tests {
     };
 
     async fn upgrade(host: FakeHost, p: Option<&FakePeer>) -> (Result<(), String>, Vec<String>) {
+        upgrade_as(host, p, &|| Local {
+            desired: "cfg".into(),
+            role: Some("MASTER".into()),
+        })
+        .await
+    }
+
+    async fn upgrade_as(
+        host: FakeHost,
+        p: Option<&FakePeer>,
+        local: &(dyn Fn() -> Local + Sync),
+    ) -> (Result<(), String>, Vec<String>) {
         let host = Arc::new(host);
         let h: Arc<dyn UpgradeHost> = host.clone();
         let (tx, _) = broadcast::channel(64);
-        let r = run_with(&h, p, "cfg", "reg/sw:next", &tx, &FAST).await;
+        let r = run_with(&h, p, local, "reg/sw:next", &tx, &FAST).await;
         let log = host.log.lock().unwrap().clone();
         (r, log)
     }
@@ -1281,6 +1409,82 @@ mod tests {
         )
         .await;
         assert_eq!(r, Err("systemd-run failed".into()));
+    }
+
+    /// #439: a run that stopped after the peer upgraded: the peer already
+    /// runs what this node downloaded, so it isn't staged again; the run
+    /// goes on to the gate and the handover.
+    #[tokio::test]
+    async fn a_stopped_run_finishes_when_the_peer_is_already_upgraded() {
+        let on_it = |role: &str| hello("reg/sw:next@sha256:new", "ok", "cfg", role);
+        let p = peer(
+            vec![on_it("BACKUP"), on_it("BACKUP"), on_it("MASTER")],
+            Ok(()),
+        );
+        let (r, log) = upgrade(FakeHost::default(), Some(&p)).await;
+        assert_eq!(r, Ok(()));
+        assert!(p.log.lock().unwrap().is_empty(), "not staged again");
+        assert_eq!(
+            log,
+            [
+                "download reg/sw:next",
+                "stop keepalived",
+                "apply downloaded",
+                "reboot"
+            ]
+        );
+    }
+
+    /// #440: a change applied during the run: the peer comes back on the
+    /// new hash, which the gate reads as it is now, not at the start.
+    #[tokio::test]
+    async fn a_change_during_the_run_doesnt_fail_the_gate() {
+        let p = peer(
+            vec![
+                hello("old", "ok", "cfg", "BACKUP"),
+                hello("new", "ok", "cfg2", "BACKUP"),
+                hello("new", "ok", "cfg2", "MASTER"),
+            ],
+            Ok(()),
+        );
+        let (r, _) = upgrade_as(FakeHost::default(), Some(&p), &|| Local {
+            desired: "cfg2".into(),
+            role: Some("MASTER".into()),
+        })
+        .await;
+        assert_eq!(r, Ok(()));
+    }
+
+    /// #454: the roles moved during the download: nothing is rebooted.
+    #[tokio::test]
+    async fn the_peer_isnt_rebooted_when_the_roles_moved() {
+        for (me, them) in [
+            ("BACKUP", "MASTER"),
+            ("FAULT", "MASTER"),
+            ("MASTER", "MASTER"),
+        ] {
+            let p = peer(vec![hello("old", "ok", "cfg", them)], Ok(()));
+            let (r, log) = upgrade_as(FakeHost::default(), Some(&p), &|| Local {
+                desired: "cfg".into(),
+                role: Some(me.into()),
+            })
+            .await;
+            let e = r.unwrap_err();
+            assert!(e.contains("the roles moved"), "{me}/{them}: {e}");
+            assert!(p.log.lock().unwrap().is_empty(), "{me}/{them}: staged");
+            assert_eq!(log, ["download reg/sw:next"]);
+        }
+        // A peer with no stated health isn't taken as healthy.
+        let p = peer(
+            vec![hello("old", "ok", "cfg", "BACKUP"), {
+                let mut h = hello("new", "ok", "cfg", "BACKUP");
+                h.health = None;
+                h
+            }],
+            Ok(()),
+        );
+        let e = upgrade(FakeHost::default(), Some(&p)).await.0.unwrap_err();
+        assert!(e.contains("its health is unknown"), "{e}");
     }
 
     /// #12, #175: in a pair, the master downloads its own image first, hands
@@ -1371,7 +1575,12 @@ mod tests {
                     e.contains("fw1 rejected the upgrade: rejected by policy"),
                     "{e}"
                 ),
-                _ => assert!(e.contains("did not come back healthy"), "{case}: {e}"),
+                "never back" => assert!(e.contains("still runs the old image"), "{case}: {e}"),
+                "failed health" => assert!(e.contains("its health is failed"), "{case}: {e}"),
+                _ => assert!(
+                    e.contains("not running this node's configuration"),
+                    "{case}: {e}"
+                ),
             }
         }
 

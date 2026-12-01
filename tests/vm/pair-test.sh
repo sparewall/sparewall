@@ -589,6 +589,20 @@ wait_for 120 "fw2 in sync after the restart" in_sync fw2
 sleep 75
 fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
 [ "$fetches" = 2 ] || fail "after a cold start the list was fetched $((fetches - 1)) times, not once: $(cat "$BL/http.log")"
+# The master with no copy takes its peer's (#432): after a role swap the
+# old master may hold the only one. No fetch for it.
+# (The glob is root's: the directory isn't readable otherwise.) The copy
+# comes back on fw1 with fw2's fetch time, and the list is loaded.
+bl_time() { at "$1" "sudo sh -c 'stat -c %Y /var/lib/sparewall/blocklists/*.list'" 2>/dev/null; }
+t2=$(bl_time fw2)
+[ -n "$t2" ] || fail "fw2 has no copy of the list to give"
+at fw1 "sudo sh -c 'rm -f /var/lib/sparewall/blocklists/*.list'"
+[ -z "$(bl_time fw1)" ] || fail "fw1's copy wasn't removed"
+taken() { [ "$(bl_time fw1)" = "$t2" ]; }
+wait_for 150 "fw1 (master) to take fw2's copy" taken
+wait_for 90 "fw1 to load it" bl_holds fw1
+fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
+[ "$fetches" = 2 ] || fail "the master fetched the list rather than take its peer's copy: $(cat "$BL/http.log")"
 
 vpn_before_loss
 log "failover"
@@ -685,6 +699,21 @@ out=$(at fw2 'sudo sparewall failover --to fw2' 2>&1) || fail "the failover aske
 is_master fw2 || fail "fw2 is $(role fw2) after asking for the addresses, not MASTER"
 wait_for 30 "fw1 back to BACKUP" is_backup fw1
 check_wan fw2 fw1
+
+log "a cut sync VLAN after a role swap: the standby, now master, doesn't take over DHCP (#438)"
+# fw2 is the master and Kea's standby; fw1, the primary, still answers on
+# the client networks, so its Kea goes on serving and fw2 must not too.
+t0=$(at fw2 'date +%s')
+for t in swtap1s swtap2s; do sudo bridge vlan del dev "$t" vid 4000; done
+wait_for 120 "fw2 reports the peer down" unreachable fw2
+sleep 30   # past the takeover's grace time
+if at fw2 "sudo journalctl -u sparewalld --since @$t0 --no-pager" | grep -q 'serving all DHCP clients'; then
+    fail "fw2 took over DHCP while fw1, the primary, still answered on the client networks"
+fi
+got_lease || fail "no DHCP lease with only the sync VLAN cut after the swap"
+for t in swtap1s swtap2s; do sudo bridge vlan add dev "$t" vid 4000; done
+wait_for 120 "fw1 in sync after the sync VLAN returned" in_sync fw1
+wait_for 60 "fw2 in sync after the sync VLAN returned" in_sync fw2
 
 log "a derived image in a local registry"
 # QEMU user networking reaches the host at 10.0.2.2.

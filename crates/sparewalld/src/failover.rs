@@ -171,7 +171,11 @@ pub async fn plan(
 /// Check that the peer is fit to take the addresses: the backup, healthy,
 /// running this node's configuration. The same as becoming eligible to be
 /// master, which health `ok` includes (every required link up).
-async fn gate<P: UpgradePeer>(peer: &P, ours: &str) -> Result<String, String> {
+async fn gate<P: UpgradePeer>(
+    peer: &P,
+    ours: &str,
+    allow_degraded: bool,
+) -> Result<String, String> {
     let h = peer.hello().await?;
     let name = h.node.clone();
     let refuse = |why: String| Err(format!("{name} cannot take over: {why}"));
@@ -181,8 +185,23 @@ async fn gate<P: UpgradePeer>(peer: &P, ours: &str) -> Result<String, String> {
             h.role.as_deref().unwrap_or("of unknown VRRP state")
         ));
     }
-    match h.health.as_deref() {
+    // As the gates read health (#452): without the degraded checks that
+    // don't bear on holding the addresses. An older peer sends only its
+    // overall health.
+    match h.gate_health.as_deref().or(h.health.as_deref()) {
         Some("ok") => {}
+        // Only when asked (#432): degraded is working, and the check that
+        // degrades it (a stale blocklist, say) may not bear on holding the
+        // gateway addresses. Failed is never taken.
+        Some("degraded") if allow_degraded => {
+            tracing::warn!(peer = %name, "failover: handing over to a degraded peer, as asked");
+        }
+        Some("degraded") => {
+            return refuse(
+                "its health is degraded (sparewall failover --allow-degraded hands over anyway)"
+                    .into(),
+            );
+        }
         other => return refuse(format!("its health is {}", other.unwrap_or("unknown"))),
     }
     if h.desired != ours || h.applied.as_deref() != Some(ours) || h.applying {
@@ -197,8 +216,9 @@ pub async fn run_with<P: UpgradePeer>(
     y: &Yield,
     ours: &str,
     t: &Timing,
+    allow_degraded: bool,
 ) -> Result<String, String> {
-    let name = gate(peer, ours).await?;
+    let name = gate(peer, ours, allow_degraded).await?;
     tracing::info!(peer = %name, "failover: yielding the gateway addresses");
     y.set()?;
     let t0 = Instant::now();
@@ -231,13 +251,25 @@ pub async fn run_with<P: UpgradePeer>(
 }
 
 /// The handover from this node, the master, to the peer.
-async fn run(core: &Core, events: &broadcast::Sender<Value>, link: Link) -> Result<String, String> {
+async fn run(
+    core: &Core,
+    events: &broadcast::Sender<Value>,
+    link: Link,
+    allow_degraded: bool,
+) -> Result<String, String> {
     let (node, ours) = with_core_raw(core, events, |c| {
         Ok((c.node().to_string(), c.view()?.desired))
     })
     .await
     .map_err(|e| e.to_string())?;
-    run_with(&LinkPeer { link, node }, &Yield::default(), &ours, &TIMING).await
+    run_with(
+        &LinkPeer { link, node },
+        &Yield::default(),
+        &ours,
+        &TIMING,
+        allow_degraded,
+    )
+    .await
 }
 
 /// `sparewall failover`, on either node: returns once the addresses have
@@ -247,6 +279,7 @@ pub async fn failover(
     events: &broadcast::Sender<Value>,
     pair: &Pair,
     to: Option<&str>,
+    allow_degraded: bool,
 ) -> Result<FailoverReply, String> {
     match plan(core, events, pair, to).await? {
         Planned::Already { master } => Ok(FailoverReply {
@@ -254,7 +287,7 @@ pub async fn failover(
             master,
         }),
         Planned::Run { link, peer } => {
-            let message = run(core, events, link).await?;
+            let message = run(core, events, link, allow_degraded).await?;
             Ok(FailoverReply {
                 master: peer,
                 message,
@@ -266,11 +299,14 @@ pub async fn failover(
                 .map_err(|e| e.to_string())?;
             let mut conn = connect(link).await?;
             // Bounded (#419): a stuck master would hold this up forever.
-            tokio::time::timeout(crate::peer::CALL_TIMEOUT, conn.failover(&node))
-                .await
-                .map_err(|_| format!("{master} timed out"))?
-                .map_err(|e| e.to_string())?
-                .map_err(|e| format!("{master} refused: {e}"))?;
+            tokio::time::timeout(
+                crate::peer::CALL_TIMEOUT,
+                conn.failover(&node, allow_degraded.then_some(true)),
+            )
+            .await
+            .map_err(|_| format!("{master} timed out"))?
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{master} refused: {e}"))?;
             // The master yields; this node sees its own role change.
             let t0 = Instant::now();
             loop {
@@ -299,6 +335,7 @@ pub async fn start_for_peer(
     events: &broadcast::Sender<Value>,
     pair: &Pair,
     to: &str,
+    allow_degraded: bool,
 ) -> Result<FailoverReply, String> {
     match plan(core, events, pair, Some(to)).await? {
         Planned::Already { master } => Ok(FailoverReply {
@@ -313,9 +350,9 @@ pub async fn start_for_peer(
             .map_err(|e| e.to_string())?;
             let lp = LinkPeer { link, node };
             // Refuse now, while the caller waits, rather than after.
-            gate(&lp, &ours).await?;
+            gate(&lp, &ours, allow_degraded).await?;
             tokio::spawn(async move {
-                let _ = run_with(&lp, &Yield::default(), &ours, &TIMING).await;
+                let _ = run_with(&lp, &Yield::default(), &ours, &TIMING, allow_degraded).await;
             });
             Ok(FailoverReply {
                 message: format!("handing the gateway addresses to {peer}"),
@@ -409,6 +446,7 @@ mod tests {
             pending: false,
             image: None,
             health: Some("ok".into()),
+            gate_health: None,
             role: Some("BACKUP".into()),
             link_decision: None,
             reach: vec![],
@@ -435,7 +473,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let y = Yield(dir.path().join("yield"));
         let p = peer(dir.path(), true, |_| {});
-        let m = run_with(&p, &y, "h", &FAST).await.unwrap();
+        let m = run_with(&p, &y, "h", &FAST, false).await.unwrap();
         assert!(m.contains("fw2 holds"), "{m}");
         assert!(!y.0.exists(), "the yield ends once the peer is master");
     }
@@ -445,7 +483,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let y = Yield(dir.path().join("yield"));
         let p = peer(dir.path(), false, |_| {});
-        let e = run_with(&p, &y, "h", &FAST).await.unwrap_err();
+        let e = run_with(&p, &y, "h", &FAST, false).await.unwrap_err();
         assert!(e.contains("stay here"), "{e}");
         assert!(!y.0.exists());
     }
@@ -458,7 +496,7 @@ mod tests {
         for takes_over in [true, false] {
             let mut p = peer(dir.path(), takes_over, |_| {});
             p.stick = true;
-            let e = run_with(&p, &y, "h", &FAST).await.unwrap_err();
+            let e = run_with(&p, &y, "h", &FAST, false).await.unwrap_err();
             assert!(e.contains("cannot end this node's yield"), "{e}");
             if takes_over {
                 assert!(e.starts_with("fw2 holds"), "{e}");
@@ -483,9 +521,62 @@ mod tests {
         ];
         for (change, why) in cases {
             let p = peer(dir.path(), true, change);
-            let e = run_with(&p, &y, "h", &FAST).await.unwrap_err();
+            let e = run_with(&p, &y, "h", &FAST, false).await.unwrap_err();
             assert!(e.contains(why), "{e}");
             assert!(!y.0.exists());
+        }
+    }
+
+    /// #432: a degraded peer (a stale blocklist, say) is taken when asked;
+    /// a failed one never is.
+    #[tokio::test]
+    async fn a_degraded_peer_is_taken_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let y = Yield(dir.path().join("yield"));
+        let degraded = peer(dir.path(), true, |h| h.health = Some("degraded".into()));
+        let e = run_with(&degraded, &y, "h", &FAST, false)
+            .await
+            .unwrap_err();
+        assert!(e.contains("--allow-degraded"), "{e}");
+        let m = run_with(&degraded, &y, "h", &FAST, true).await.unwrap();
+        assert!(m.contains("holds the gateway addresses"), "{m}");
+        let failed = peer(dir.path(), true, |h| h.health = Some("failed".into()));
+        let _ = std::fs::remove_file(&y.0);
+        let e = run_with(&failed, &y, "h", &FAST, true).await.unwrap_err();
+        assert!(e.contains("health is failed"), "{e}");
+    }
+
+    /// #452: a peer degraded only by checks that don't bear on holding the
+    /// gateway addresses is taken; one degraded by a check that does, or
+    /// failed, isn't.
+    #[tokio::test]
+    async fn the_gate_reads_the_health_that_bears_on_the_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let y = Yield(dir.path().join("yield"));
+        let p = peer(dir.path(), true, |h| {
+            h.health = Some("degraded".into());
+            h.gate_health = Some("ok".into());
+        });
+        let m = run_with(&p, &y, "h", &FAST, false).await.unwrap();
+        assert!(m.contains("holds the gateway addresses"), "{m}");
+        for gate in ["degraded", "failed"] {
+            let _ = std::fs::remove_file(&y.0);
+            let p = peer(
+                dir.path(),
+                true,
+                match gate {
+                    "degraded" => |h: &mut HelloReply| {
+                        h.health = Some("degraded".into());
+                        h.gate_health = Some("degraded".into());
+                    },
+                    _ => |h: &mut HelloReply| {
+                        h.health = Some("failed".into());
+                        h.gate_health = Some("failed".into());
+                    },
+                },
+            );
+            let e = run_with(&p, &y, "h", &FAST, false).await.unwrap_err();
+            assert!(e.contains(&format!("health is {gate}")), "{e}");
         }
     }
 }

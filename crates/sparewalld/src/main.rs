@@ -548,6 +548,13 @@ fn run(args: Args) -> Result<(), String> {
                     .await
             } => Ok(()),
             () = async {
+                // A fake system has no ruleset with devices' sets.
+                if args.fake_system {
+                    std::future::pending::<()>().await
+                }
+                discover::devices_loop(core.clone(), tx.clone()).await
+            } => Ok(()),
+            () = async {
                 // A fake system has no resolver to forward for.
                 if args.fake_system {
                     std::future::pending::<()>().await

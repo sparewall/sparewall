@@ -4399,3 +4399,179 @@ fn a_prune_cut_short_is_finished_at_open() {
     assert!(!aside.exists(), "the prune was finished");
     assert_eq!(store.ids().unwrap(), vec![1]);
 }
+
+/// #442: a deleted cluster secret leaves a tombstone that reaches the
+/// peer, so the peer's copy is deleted rather than coming back; and a
+/// secret set again after a delete continues from the tombstone's
+/// version, so the rotation wins over the peer's older copy.
+#[test]
+fn deleted_secrets_stay_deleted_on_a_pair() {
+    use sparewall_core::secrets::SecretClass;
+    let mut a = setup();
+    let mut b = setup();
+    let send = |from: &mut T, to: &mut T| {
+        let mut all = from.c.cluster_secrets().unwrap();
+        all.extend(from.c.cluster_tombstones());
+        to.c.receive_secrets(all).unwrap()
+    };
+    for _ in 0..5 {
+        a.c.secret_set("s", b"old", SecretClass::Cluster).unwrap();
+    }
+    send(&mut a, &mut b);
+    assert_eq!(b.c.secret_info("s").unwrap().unwrap().version, 5);
+
+    // A plain delete on a: b's copy goes too, and doesn't come back.
+    assert!(a.c.secret_remove("s").unwrap());
+    assert_eq!(send(&mut a, &mut b), ["s"]);
+    assert!(b.c.secret_get("s").unwrap().is_none());
+    assert!(send(&mut b, &mut a).is_empty());
+    assert!(a.c.secret_get("s").unwrap().is_none());
+
+    // Delete, then set: version 7, over the tombstone at 6; b takes it,
+    // and b's sending everything again doesn't undo it.
+    a.c.secret_set("t", b"v1", SecretClass::Cluster).unwrap();
+    a.c.secret_set("t", b"v1b", SecretClass::Cluster).unwrap();
+    send(&mut a, &mut b);
+    a.c.secret_remove("t").unwrap();
+    let info = a.c.secret_set("t", b"new", SecretClass::Cluster).unwrap();
+    assert_eq!(info.version, 4);
+    assert!(a.c.secret_tombstone("t").unwrap().is_none());
+    send(&mut a, &mut b);
+    assert_eq!(b.c.secret_get("t").unwrap().as_deref(), Some(&b"new"[..]));
+    assert!(send(&mut b, &mut a).is_empty());
+    assert_eq!(a.c.secret_get("t").unwrap().as_deref(), Some(&b"new"[..]));
+
+    // A tombstone older than a value set on the peer since loses.
+    b.c.secret_set("u", b"b's", SecretClass::Cluster).unwrap();
+    send(&mut b, &mut a);
+    a.c.secret_remove("u").unwrap(); // tombstone at 2
+    b.c.secret_set("u", b"b's again", SecretClass::Cluster)
+        .unwrap(); // 2
+    b.c.secret_set("u", b"b's third", SecretClass::Cluster)
+        .unwrap(); // 3
+    send(&mut a, &mut b);
+    assert_eq!(
+        b.c.secret_get("u").unwrap().as_deref(),
+        Some(&b"b's third"[..])
+    );
+    send(&mut b, &mut a);
+    assert_eq!(
+        a.c.secret_get("u").unwrap().as_deref(),
+        Some(&b"b's third"[..])
+    );
+
+    // Node secrets leave no tombstone.
+    a.c.secret_set("n", b"x", SecretClass::Node).unwrap();
+    a.c.secret_remove("n").unwrap();
+    assert!(a.c.secret_tombstone("n").unwrap().is_none());
+}
+
+/// #442: one secret from the peer that can't be stored doesn't stop the
+/// others in the batch.
+#[test]
+fn one_bad_secret_doesnt_stop_the_rest() {
+    use sparewall_core::secrets::{SecretClass, SecretInfo, SharedSecret};
+    let mut b = setup();
+    let s = |name: &str| SharedSecret {
+        info: SecretInfo {
+            name: name.into(),
+            class: SecretClass::Cluster,
+            version: 1,
+            updated: "2026-11-30T00:00:00Z".into(),
+        },
+        value: b"v".to_vec(),
+        removed: false,
+    };
+    let changed = b.c.receive_secrets(vec![s("bad/name"), s("good")]).unwrap();
+    assert_eq!(changed, ["good"]);
+}
+
+/// #441: the deciding node is gone for good while its sync-link change is
+/// in doubt here. `sparewall sync --from` this node keeps it here, on the
+/// new link, even while the node was looking for its peer on the old one.
+#[test]
+fn an_in_doubt_change_is_kept_here_when_the_peer_is_gone() {
+    for trying_old in [false, true] {
+        let (_a, mut b) = moving_link(0);
+        b.c.confirm_received(2).unwrap();
+        if trying_old {
+            b.c.alternate_in_doubt().unwrap();
+            assert!(b.c.in_doubt().unwrap().is_some_and(|(_, _, old)| old));
+        }
+        b.c.keep_in_doubt_here().unwrap();
+        assert!(b.c.in_doubt().unwrap().is_none(), "{trying_old}");
+        assert_eq!(at(&b), (2, 2, false), "{trying_old}");
+        let net = format!("{:?}", b.c.system().network);
+        assert!(
+            net.contains("10.255.1.2/30"),
+            "on the new link: {trying_old}"
+        );
+    }
+}
+
+/// #455: a node that only receives generations prunes them as one that
+/// applies does, keeping what its state names.
+#[test]
+fn a_node_that_only_receives_prunes() {
+    use sparewall_core::coordinator::DEFAULT_KEEP;
+    let mut a = pair_node("fw1");
+    let mut b = pair_node("fw2");
+    let n = DEFAULT_KEEP as u64 + 5;
+    for i in 0..n {
+        let mut v = pair_example();
+        v["networks"]["users"]["mtu"] = json!(1400 + i);
+        let id = a.c.apply(v, &opts(i, None)).unwrap().generation.id;
+        let g = a.c.generation(id).unwrap();
+        b.c.receive(&g, a.c.document_value(id).unwrap(), PeerGate::Immediate)
+            .unwrap();
+    }
+    assert_eq!(b.c.active().unwrap(), n);
+    let kept = b.c.store().ids().unwrap();
+    assert!(kept.len() <= DEFAULT_KEEP, "{} kept", kept.len());
+    assert!(kept.contains(&n));
+}
+
+/// Review of #461: a node far behind takes the peer's history first, then
+/// the generation it leads to; nothing on the way is pruned before that
+/// receive walks back to the active one.
+#[test]
+fn a_long_push_through_history_isnt_pruned_halfway() {
+    use sparewall_core::coordinator::DEFAULT_KEEP;
+    let mut a = pair_node("fw1");
+    let mut b = pair_node("fw2");
+    let apply = |a: &mut T, i: u64| {
+        let mut v = pair_example();
+        v["networks"]["users"]["mtu"] = json!(1400 + i);
+        a.c.apply(v, &opts(i, None)).unwrap().generation.id
+    };
+    // b follows a for five generations, then falls behind.
+    for i in 0..5 {
+        let id = apply(&mut a, i);
+        let g = a.c.generation(id).unwrap();
+        b.c.receive(&g, a.c.document_value(id).unwrap(), PeerGate::Immediate)
+            .unwrap();
+    }
+    let mut last = 0;
+    for i in 5..(DEFAULT_KEEP as u64 + 4) {
+        last = apply(&mut a, i);
+    }
+    // What a still has after b's active, as a push sends it.
+    let ids: Vec<u64> =
+        a.c.store()
+            .ids()
+            .unwrap()
+            .into_iter()
+            .filter(|&id| id > 5)
+            .collect();
+    assert_eq!(ids.first(), Some(&6), "a still has what b needs");
+    for &id in &ids[..ids.len() - 1] {
+        let g = a.c.generation(id).unwrap();
+        b.c.receive_history(&g, a.c.document_value(id).unwrap())
+            .unwrap();
+    }
+    let g = a.c.generation(last).unwrap();
+    b.c.receive(&g, a.c.document_value(last).unwrap(), PeerGate::Immediate)
+        .unwrap();
+    assert_eq!(b.c.active().unwrap(), last);
+    assert!(b.c.store().ids().unwrap().len() <= DEFAULT_KEEP);
+}
