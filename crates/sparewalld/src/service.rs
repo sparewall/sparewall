@@ -765,17 +765,24 @@ where
         };
         // Not while a change waits for confirmation here (#415): giving it
         // to the peer, or taking the peer's over it, would outlive its
-        // window.
-        if let Some(id) = with_core(&fw.core, &fw.events, |c| {
-            Ok(c.state()?.pending.map(|p| p.id))
-        })
-        .await?
-        {
+        // window. Except the peer's sync-link change, in doubt here: only
+        // the peer can decide it, and sync is the way out when the peer is
+        // gone or replaced (#441). Taking the peer's configuration replaces
+        // it; giving this node's keeps it here first, as this node runs it.
+        let pending = with_core(&fw.core, &fw.events, |c| Ok(c.state()?.pending)).await?;
+        let in_doubt = pending
+            .as_ref()
+            .is_some_and(|p| p.link_change && p.prepared);
+        if let Some(p) = pending.as_ref().filter(|_| !in_doubt) {
             return Err(FirewallError::NotSupported {
                 message: format!(
-                    "generation {id} is waiting for confirmation here: confirm it, or let it revert, then sync"
+                    "generation {} is waiting for confirmation here: confirm it, or let it revert, then sync",
+                    p.id
                 ),
             });
+        }
+        if in_doubt && from_node == node {
+            with_core(&fw.core, &fw.events, |c| c.keep_in_doubt_here()).await?;
         }
         let result = if from_node == peer {
             crate::peer::take_from_peer(&fw.core, &fw.events).await
@@ -1055,7 +1062,7 @@ where
                 message: format!("{ADMIN_PASSWORD} is removed with sparewall passwd --lock"),
             });
         }
-        let existed = with_core(&fw.core, &fw.events, move |c| c.secret_delete(&name)).await?;
+        let existed = with_core(&fw.core, &fw.events, move |c| c.secret_remove(&name)).await?;
         if !existed {
             return Err(FirewallError::NotSupported {
                 message: "no such secret".into(),
@@ -1202,11 +1209,18 @@ where
     async fn failover(
         &mut self,
         to: Option<String>,
+        allow_degraded: Option<bool>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<FailoverReply, FirewallError> {
-        crate::failover::failover(&fw.core, &fw.events, &fw.pair, to.as_deref())
-            .await
-            .map_err(|message| FirewallError::ApplyFailed { message })
+        crate::failover::failover(
+            &fw.core,
+            &fw.events,
+            &fw.pair,
+            to.as_deref(),
+            allow_degraded.unwrap_or(false),
+        )
+        .await
+        .map_err(|message| FirewallError::ApplyFailed { message })
     }
 }
 
@@ -1673,46 +1687,7 @@ where
         let Some(doc) = doc else {
             return Ok(DevicesReply { devices: vec![] });
         };
-        let mut out = Vec::new();
-        for (name, d) in &doc.devices {
-            let (s4, s6) = sparewall_config::devices::set_names(name);
-            let mut sets: Vec<Result<Value, String>> = Vec::new();
-            for s in [s4, s6] {
-                let o = tokio::process::Command::new("nft")
-                    .args([
-                        "-j",
-                        "list",
-                        "set",
-                        "inet",
-                        sparewall_render::nft::TABLE,
-                        &s,
-                    ])
-                    .output()
-                    .await;
-                sets.push(match o {
-                    Err(e) => Err(format!("{s}: {e}")),
-                    Ok(o) if !o.status.success() => Err(format!(
-                        "{s}: {}",
-                        String::from_utf8_lossy(&o.stderr)
-                            .lines()
-                            .next()
-                            .unwrap_or("nft failed")
-                    )),
-                    Ok(o) => {
-                        serde_json::from_slice::<Value>(&o.stdout).map_err(|e| format!("{s}: {e}"))
-                    }
-                });
-            }
-            out.push(crate::discover::device_state(
-                &doc,
-                name,
-                d,
-                [
-                    sets[0].as_ref().map_err(String::as_str),
-                    sets[1].as_ref().map_err(String::as_str),
-                ],
-            ));
-        }
+        let out = crate::discover::device_states(&doc).await;
         Ok(DevicesReply { devices: out })
     }
 

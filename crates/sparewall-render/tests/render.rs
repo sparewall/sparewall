@@ -855,8 +855,18 @@ fn two_nic_without_vlans() {
         ),
     ]
     .into();
+    // A device on the LAN, which is the sync network here too: it is still
+    // learned there (the two-NIC pair's VM test found it wasn't).
+    pair.devices.insert(
+        "tablet".into(),
+        serde_json::from_value(serde_json::json!({"mac": ["aa:bb:cc:dd:ee:01"]})).unwrap(),
+    );
     let r = render(&pair, "fw1").unwrap();
     let nft = &r.files[&format!("{}/{}", Subsystem::Nft.dir(), nft::SCRIPT)];
+    assert!(
+        nft.contains("iifname \"lan0\" ether saddr vmap { aa:bb:cc:dd:ee:01 : jump dev_tablet }"),
+        "the shared sync network learns devices: {nft}"
+    );
     assert!(
         nft.contains("iifname \"lan0\" ip saddr 192.168.1.3 udp dport 51871 accept comment \"infra:sync-tunnel\""),
         "{nft}"

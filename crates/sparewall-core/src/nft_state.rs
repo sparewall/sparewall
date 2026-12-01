@@ -4,7 +4,8 @@
 //! the table as the kernel reports it (`nft -j`), normalized into named
 //! components; health compares the live table with that record. What
 //! legitimately changes at runtime is left out: counter values, rule and
-//! set handles, and the elements of the sets networkd fills (`NFTSet=`).
+//! set handles, the elements of the sets networkd fills (`NFTSet=`), and
+//! those of sets the data plane fills (`flags dynamic`: devices', #365).
 //! Everything else (chains, their hooks and policies, every rule, the
 //! static sets' elements) must match, so flushed, altered, added or
 //! removed rules are caught even when the chain names are unchanged.
@@ -79,7 +80,26 @@ pub fn normalize(live: &Value, preserved: &[String]) -> Components {
                 rules.entry(chain).or_default().push(body);
             }
             "set" | "map" => {
+                // A set the data plane fills (`flags dynamic`, as a
+                // device's, #365) changes with every packet that teaches
+                // it an address: its elements are not the policy.
+                let dynamic = body["flags"]
+                    .as_array()
+                    .is_some_and(|f| f.iter().any(|x| x == "dynamic"));
                 if let Some(o) = body.as_object_mut() {
+                    if dynamic && let Some(Value::Array(e)) = o.get_mut("elem") {
+                        // Its learned members have a timeout; its fixed
+                        // ones (the document's) don't, and still count
+                        // (review of #435).
+                        e.retain(|x| x["elem"]["timeout"].is_null());
+                    }
+                    // nft lists no `elem` for an empty set: one emptied by
+                    // that is the same as one never filled.
+                    if o.get("elem")
+                        .is_some_and(|e| e.as_array().is_some_and(Vec::is_empty))
+                    {
+                        o.remove("elem");
+                    }
                     if preserved.contains(&name) {
                         o.remove("elem");
                     } else if let Some(Value::Array(e)) = o.get_mut("elem") {
@@ -162,6 +182,40 @@ mod tests {
         json!({"family": "inet", "table": "sparewall", "chain": "input", "handle": 8,
                "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}},
                         {"accept": null}]})
+    }
+
+    /// #365: a device's set learns addresses from its packets; that isn't
+    /// drift. A static set's elements changing still is.
+    #[test]
+    fn a_dynamic_sets_elements_are_not_drift() {
+        let t = |elem: Value| {
+            json!({"nftables": [
+                {"table": {"family": "inet", "name": "sparewall", "handle": 3}},
+                {"set": {"family": "inet", "name": "dev_tablet_4", "table": "sparewall",
+                         "type": "ipv4_addr", "handle": 9, "flags": ["dynamic", "timeout"],
+                         "size": 16, "elem": elem}},
+            ]})
+        };
+        // Loaded empty (nft lists no `elem`), then learning an address.
+        let bare = json!({"nftables": [
+            {"table": {"family": "inet", "name": "sparewall", "handle": 3}},
+            {"set": {"family": "inet", "name": "dev_tablet_4", "table": "sparewall",
+                     "type": "ipv4_addr", "handle": 9, "flags": ["dynamic", "timeout"], "size": 16}},
+        ]});
+        let one = json!([{"elem": {"val": "192.168.1.100", "timeout": 3600, "expires": 3500}}]);
+        assert_eq!(
+            drift(&normalize(&bare, &[]), &normalize(&t(one), &[])),
+            None
+        );
+        let loaded = normalize(&t(json!(["192.0.2.20"])), &[]);
+        let learned = json!([
+            "192.0.2.20",
+            {"elem": {"val": "192.168.1.100", "timeout": 3600, "expires": 3500}}
+        ]);
+        assert_eq!(drift(&loaded, &normalize(&t(learned), &[])), None);
+        // A fixed member gone is still drift.
+        let gone = json!([{"elem": {"val": "192.168.1.100", "timeout": 3600, "expires": 3500}}]);
+        assert!(drift(&loaded, &normalize(&t(gone), &[])).is_some());
     }
 
     #[test]

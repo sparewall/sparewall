@@ -179,6 +179,176 @@ pub fn discovered(
     out
 }
 
+/// Every device's state, from its sets as nft lists them now.
+pub async fn device_states(doc: &Document) -> Vec<sparewall_api::DeviceState> {
+    let mut out = Vec::new();
+    for (name, d) in &doc.devices {
+        let (s4, s6) = sparewall_config::devices::set_names(name);
+        let mut sets: Vec<Result<serde_json::Value, String>> = Vec::new();
+        for s in [s4, s6] {
+            let o = tokio::process::Command::new("nft")
+                .args([
+                    "-j",
+                    "list",
+                    "set",
+                    "inet",
+                    sparewall_render::nft::TABLE,
+                    &s,
+                ])
+                .output()
+                .await;
+            sets.push(match o {
+                Err(e) => Err(format!("{s}: {e}")),
+                Ok(o) if !o.status.success() => Err(format!(
+                    "{s}: {}",
+                    String::from_utf8_lossy(&o.stderr)
+                        .lines()
+                        .next()
+                        .unwrap_or("nft failed")
+                )),
+                Ok(o) => serde_json::from_slice(&o.stdout).map_err(|e| format!("{s}: {e}")),
+            });
+        }
+        out.push(device_state(
+            doc,
+            name,
+            d,
+            [
+                sets[0].as_ref().map_err(String::as_str),
+                sets[1].as_ref().map_err(String::as_str),
+            ],
+        ));
+    }
+    out
+}
+
+/// The `devices` health check (#365): degraded while a device's set is
+/// full, as its rules then miss the addresses it couldn't learn. A set
+/// that can't be read is noted, not degraded: it's usually a moment
+/// around an apply. No devices, no check.
+pub fn assess(states: &[sparewall_api::DeviceState]) -> Vec<sparewall_core::health::Check> {
+    use sparewall_core::health::{Check, Level};
+    if states.is_empty() {
+        return vec![];
+    }
+    let full: Vec<&str> = states
+        .iter()
+        .filter(|s| s.full)
+        .map(|s| s.name.as_str())
+        .collect();
+    let unread: Vec<&str> = states
+        .iter()
+        .filter(|s| s.error.is_some())
+        .map(|s| s.name.as_str())
+        .collect();
+    let n = states.len();
+    let mut msg = if full.is_empty() {
+        format!("{n} device{}", if n == 1 { "" } else { "s" })
+    } else {
+        format!(
+            "full, so its rules miss what it sends beyond the limit: {}",
+            full.join(", ")
+        )
+    };
+    if !unread.is_empty() {
+        msg.push_str(&format!("; can't read the sets of {}", unread.join(", ")));
+    }
+    let level = if full.is_empty() {
+        Level::Ok
+    } else {
+        Level::Degraded
+    };
+    vec![Check::new(CHECK, level, msg)]
+}
+
+pub const CHECK: &str = "devices";
+
+/// Learned IPv4 addresses that DHCP has since leased to another MAC (#456):
+/// `(set, address)` to remove, so a rule for the old device stops
+/// matching the device that has the address now. Fixed addresses are
+/// left alone, and an address with no lease stays until it expires.
+pub fn moved(states: &[sparewall_api::DeviceState], leases: &[Lease]) -> Vec<(String, Ipv4Addr)> {
+    let by_addr: BTreeMap<Ipv4Addr, &str> =
+        leases.iter().map(|l| (l.address, l.mac.as_str())).collect();
+    let mut out = Vec::new();
+    for s in states {
+        let (s4, _) = sparewall_config::devices::set_names(&s.name);
+        for a in s.learned.iter().filter_map(|a| a.parse::<Ipv4Addr>().ok()) {
+            if by_addr
+                .get(&a)
+                .is_some_and(|m| !s.macs.iter().any(|x| x == m))
+            {
+                out.push((s4.clone(), a));
+            }
+        }
+    }
+    out
+}
+
+/// Keeps the `devices` check current: each minute, and after an apply.
+pub async fn devices_loop(
+    core: crate::Core,
+    events: tokio::sync::broadcast::Sender<serde_json::Value>,
+) {
+    let mut rx = events.subscribe();
+    loop {
+        let doc = crate::service::with_core_raw(&core, &events, |c| c.active_document())
+            .await
+            .ok()
+            .flatten();
+        let states = match &doc {
+            Some(d) => device_states(d).await,
+            None => vec![],
+        };
+        if !states.is_empty() {
+            let csv = tokio::task::spawn_blocking(|| {
+                std::fs::read_to_string(sparewall_config::providers::KEA_LEASES).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let leases = leases(&csv, jiff::Timestamp::now().as_second());
+            for (set, a) in moved(&states, &leases) {
+                let ok = tokio::process::Command::new("nft")
+                    .args([
+                        "delete",
+                        "element",
+                        "inet",
+                        sparewall_render::nft::TABLE,
+                        &set,
+                        &format!("{{ {a} }}"),
+                    ])
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success());
+                tracing::info!(set, address = %a, ok, "an address leased to another device: removed from the old one's set");
+            }
+        }
+        let checks = assess(&states);
+        let _ = crate::service::with_core_raw(&core, &events, move |c| {
+            c.set_named_checks(CHECK, checks);
+            Ok(())
+        })
+        .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                match rx.recv().await {
+                    Ok(v)
+                        if ["applied", "rolled-back"]
+                            .contains(&v["type"].as_str().unwrap_or_default()) =>
+                    {
+                        return;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        std::future::pending::<()>().await
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+    }
+}
+
 /// A device's state from its sets' listings (`nft -j list set`), IPv4
 /// and IPv6: what is learned is what isn't fixed; a set is full at its
 /// learning limit.
@@ -219,6 +389,70 @@ pub fn device_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #456: a learned address leased to another MAC leaves the device's
+    /// set; its own lease, no lease, and fixed addresses stay.
+    #[test]
+    fn an_address_leased_elsewhere_leaves_the_old_device() {
+        let st = sparewall_api::DeviceState {
+            name: "kids-tablet".into(),
+            macs: vec!["aa:bb:cc:dd:ee:01".into()],
+            fixed: vec!["192.0.2.9".into()],
+            learned: vec![
+                "192.0.2.20".into(),
+                "192.0.2.21".into(),
+                "192.0.2.22".into(),
+                "2001:db8::20".into(),
+            ],
+            full: false,
+            error: None,
+        };
+        let lease = |a: &str, m: &str| Lease {
+            mac: m.into(),
+            address: a.parse().unwrap(),
+            hostname: None,
+        };
+        let leases = [
+            lease("192.0.2.20", "aa:bb:cc:dd:ee:01"),
+            lease("192.0.2.21", "aa:bb:cc:dd:ee:99"),
+            lease("192.0.2.9", "aa:bb:cc:dd:ee:99"),
+        ];
+        assert_eq!(
+            moved(&[st], &leases),
+            [(
+                "dev_kids_tablet_4".to_string(),
+                "192.0.2.21".parse().unwrap()
+            )]
+        );
+    }
+
+    /// The `devices` check: none without devices, degraded only while a
+    /// set is full, an unreadable set noted.
+    #[test]
+    fn devices_check_degrades_only_when_full() {
+        use sparewall_core::health::Level;
+        let st = |name: &str, full: bool, error: Option<&str>| sparewall_api::DeviceState {
+            name: name.into(),
+            macs: vec![],
+            fixed: vec![],
+            learned: vec![],
+            full,
+            error: error.map(String::from),
+        };
+        assert!(assess(&[]).is_empty());
+        let c = &assess(&[st("tv", false, None)])[0];
+        assert_eq!((c.level, c.message.as_str()), (Level::Ok, "1 device"));
+        let c = &assess(&[st("tv", false, Some("nft failed")), st("nas", false, None)])[0];
+        assert_eq!(c.level, Level::Ok);
+        assert!(
+            c.message.contains("can't read the sets of tv"),
+            "{}",
+            c.message
+        );
+        let c = &assess(&[st("tv", true, None), st("nas", false, None)])[0];
+        assert_eq!(c.level, Level::Degraded);
+        assert!(c.message.ends_with(": tv"), "{}", c.message);
+    }
 
     const CSV: &str = "address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context,pool_id
 192.0.2.100,AA:BB:CC:DD:EE:01,,3600,2000,1,0,0,tablet,0,,0

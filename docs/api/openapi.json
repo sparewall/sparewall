@@ -4151,6 +4151,12 @@
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "allow_degraded": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
                   "to": {
                     "type": [
                       "string",

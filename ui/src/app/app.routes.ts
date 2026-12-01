@@ -39,6 +39,12 @@ export const routes: Routes = [
         canDeactivate: [keepEdits],
       },
       {
+        path: 'devices',
+        title: 'Devices · Sparewall',
+        loadComponent: () => import('./features/devices/devices').then((m) => m.Devices),
+        canDeactivate: [keepEdits],
+      },
+      {
         path: 'users',
         title: 'Users · Sparewall',
         canActivate: [adminOnly],

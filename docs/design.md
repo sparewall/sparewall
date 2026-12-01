@@ -261,7 +261,7 @@ Until it is confirmed the peer does not report it as applied, so the pair shows 
 3. Only then does the accepting node run it, pending.
 4. **Prepare:** it confirms the change to the peer over the new tunnel. The peer checks that nothing new fails, as for any gated push. Instead of keeping the change, it holds it **in doubt**.
 5. **Decide:** the accepting node keeps the change once the peer has prepared it and, if a confirm window was asked for, the admin has confirmed it, in either order. Otherwise it reverts: at its deadline, which is 30 seconds after the peer's, at a restart, or on a rollback. The decision is recorded in its state, and that record stays until the peer is seen to have followed it.
-   - No other change is accepted while the decision is pending, on either node. On the peer, `sparewall sync --from` is the explicit way out.
+   - No other change is accepted while the decision is pending, on either node. On the peer, `sparewall sync --from` is the explicit way out, even while the change is in doubt there (#441): `--from` the deciding node takes its configuration, and `--from` this node keeps the change here, as this node runs it, and gives it to the deciding node if it answers. That is the way out when the deciding node is gone for good, or was replaced before its decision was read.
    - A kept decision is shown to the peer only once it is on disk. If writing it fails, the node shows the change as still pending until the write is durable. That includes after a restart: the node syncs its state record at boot first.
 6. **Follow:** the in-doubt peer reads the decision record from the accepting node's status and does the same. History may have been pruned since, so the peer never takes a missing generation as a revert.
    - In doubt, the peer never reverts on its own deadline or at a restart.
@@ -693,6 +693,8 @@ FTFW mode, active/backup, bound to the tunnel addresses. Connection tracking is 
 ### DHCP HA
 
 With the Kea provider: hot-standby mode, with the HA hook and `lease_cmds`, both open source since Kea 3.0. Each Kea binds to its node's own addresses, not the gateway address; clients receive the gateway address as their router, so it does not matter if the VRRP master and the active Kea briefly differ. HA traffic uses the peer's tunnel address.
+
+Kea's standby declares its partner down only after enough unanswered clients, which a small network may never have, so the VRRP master has Kea serve the primary's scope too (`ha-scopes`) when the peer is gone: unreachable over the sync tunnel, and answering ARP on none of the client networks (`reach`). Both are needed (#438): the Kea roles follow `cluster.nodes`, VRRP doesn't fail back, so after a failover the master is often Kea's standby, and a cut sync path alone (which carries Kea's HA too) would otherwise make both nodes serve the whole pool, unreplicated. When the peer returns and both servers are in hot-standby again, the master serves its own scopes again. A `dhcp` health check reads Kea's HA state: degraded while this node serves the whole pool, after Kea's HA terminated, or while it has waited or synced for five minutes.
 
 ### Failover sequence
 

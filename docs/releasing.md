@@ -98,7 +98,8 @@ signed `SHA256SUMS` (`.github/homebrew-formula.sh`) and pushes it, so
 on the tap (the organization must allow deploy keys); without the secret
 it warns and leaves the tap alone. It never moves the
 tap back to an older version. The image workflow's macOS CLI job
-installs the formula it would write, from a local tap, on every run.
+installs the formula it would write, from a local tap, on every push and
+tag, and on a pull request that changes the packaging (#468).
 
 A failed suite stops at step 3 with no release. Delete the tag, fix
 `main`, and tag again.
