@@ -502,13 +502,13 @@ policy:
 
 ### Queue management and per-device caps (#329, #330)
 
-Status: proposed for 0.10.0, to be agreed before it is built. Today a network's `cake: { bandwidth }` puts CAKE on its egress with CAKE's defaults, so a WAN's uploads are shaped and its downloads are not. This section adds download shaping, link overhead, per-host fairness and priority classes (#329), and bandwidth caps per device and per network (#330), which build on the same queues and on #365's device sets.
+Status: agreed for 0.11.0 (#436). Today a network's `cake: { bandwidth }` puts CAKE on its egress with CAKE's defaults, so a WAN's uploads are shaped and its downloads are not. This section adds download shaping, link overhead, per-host fairness and priority classes (#329), and bandwidth caps per device and per network (#330), which build on the same queues and on #365's device sets.
 
 ```yaml
 networks:
   wan:
     cake:
-      bandwidth: 40mbit      # upload, as today
+      upload: 40mbit         # was `bandwidth`, which stays accepted
       download: 400mbit      # new: downloads, through an IFB on the WAN's ingress
       overhead: docsis       # how the link frames packets; default ethernet
       fairness: hosts        # each inside host its share first; default flows
@@ -537,9 +537,9 @@ policy:
   - conntrackd replicates the mark, so priorities carry on through a failover.
 - **Caps:** an HTB tree, classified by nft with `meta priority set <class>`, which HTB takes as the class without any tc filter (#365).
   - **Downloads** are capped on each inside network's egress. HTB is the root there, with a default class at the link's speed and a class per capped device (`ceil` its `down`), each with an fq_codel leaf. A postrouting rule per capped device matches `ip daddr @dev_<device>_4` and `ip6 daddr @dev_<device>_6`. With the WAN's `diffserv` set, a capped class's leaf is CAKE instead of fq_codel, unshaped, with the same `diffserv`, so a capped device's prioritised traffic keeps its tin. So downloads pass the WAN's IFB first, which holds the site to `download`, then the device's cap.
-  - **Uploads** are capped on the WAN's egress, by `saddr`, in a postrouting chain at mangle priority, before source NAT; the priority stays with the packet through NAT. With caps, HTB becomes the root there, at `bandwidth`. Each capped device has its class (`ceil` its `up`), and everything else goes to a default class. Every leaf there is CAKE, unshaped itself, keeping its tins and fairness, so a capped device's `voice` traffic is still prioritised within its cap. Without caps, CAKE stays the root, as today.
-  - **A network's `device_cap`** gives each device there its own class. That covers named devices, and IPv4 by address for every address in the network's DHCP pool and reservations: one class each, in an nft map from address to class. An unnamed host's IPv6 addresses take the class of its IPv4 address, by MAC: sparewalld adds them to the map from the neighbour table, as it reads it for discovered devices. A host's new temporary address is capped seconds after its first packet, not from it, as a named device's is. A device's own `cap` takes the place of its network's.
-  - **Rates:** networkd needs each HTB class's `Rate=` (what it is guaranteed under contention) as well as its `CeilRate=` (what it may borrow up to). A tree's root runs at its parent rate: `bandwidth` on the WAN, and on an inside network `download` if it is set, or else 10 Gbit/s, which only sets the HTB root and never limits, as downloads were already held to `download` at the IFB. Each class is guaranteed an equal share, the parent rate over the number of classes (the default class included), but never more than its own cap. Its ceiling is its cap; the default class's ceiling is the parent rate. So the guarantees never add up to more than the parent rate, and a lone active device can use its whole cap. Validation refuses a cap above its parent rate, which could never be reached.
+  - **Uploads** are capped on the WAN's egress, by `saddr`, in a postrouting chain at mangle priority, before source NAT; the priority stays with the packet through NAT. With caps, HTB becomes the root there, at `upload`. Each capped device has its class (`ceil` its `up`), and everything else goes to a default class. Every leaf there is CAKE, unshaped itself, keeping its tins and fairness, so a capped device's `voice` traffic is still prioritised within its cap. Without caps, CAKE stays the root, as today.
+  - **A network's `device_cap`** gives each device there its own class. That covers named devices, and IPv4 by address for every address in the network's DHCP pool and reservations: one class each, in an nft map from address to class. An unnamed host's IPv6 addresses take the class of its IPv4 address, by MAC: sparewalld adds them to the map from the neighbour table, as it reads it for discovered devices. A host's new temporary address is capped seconds after its first packet, not from it, as a named device's is; agreed as acceptable (#436), so `device_cap` covers IPv6 from the start. A device's own `cap` takes the place of its network's.
+  - **Rates:** networkd needs each HTB class's `Rate=` (what it is guaranteed under contention) as well as its `CeilRate=` (what it may borrow up to). A tree's root runs at its parent rate: `upload` on the WAN, and on an inside network `download` if it is set, or else 10 Gbit/s, which only sets the HTB root and never limits, as downloads were already held to `download` at the IFB. Each class is guaranteed an equal share, the parent rate over the number of classes (the default class included), but never more than its own cap. Its ceiling is its cap; the default class's ceiling is the parent rate. So the guarantees never add up to more than the parent rate, and a lone active device can use its whole cap. Validation refuses a cap above its parent rate, which could never be reached.
   - **Bounded:** a link has at most 4096 classes (HTB's minor numbers allow 65535). Validation refuses more: a /20 pool with `device_cap` is too many.
   - **An apply** that changes a tree reconfigures the link's qdiscs, which drops what is queued at that moment; TCP recovers. An apply that changes nothing here leaves them alone.
 - **Pairs:** both nodes render the same qdiscs and filter, and the backup's carry nothing. Queues hold only a moment's packets, so nothing moves at a failover. With the virtual MAC, the qdiscs go on the WAN's link itself, under `swwan`: a macvlan transmits through its lower link's qdisc, and the lower link's ingress sees `swwan`'s packets.
@@ -552,8 +552,8 @@ policy:
   - a capped device is held to its rates within a tolerance, an uncapped one runs at full rate alongside it, and a capped device's `voice` traffic still lands in the voice tin;
   - with `fairness: hosts`, two inside hosts share the downloads equally, one with many flows and one with one;
   - a network's `device_cap` applies to a new DHCP client, and to its IPv6, without an apply.
-- **Schema:** revision 10. `cake`'s new fields, `cap`, `device_cap` and a rule's `priority` are new; `bandwidth` keeps its meaning.
-- **Order of work:** first CAKE's options, download shaping and priority, each with its VM test. Then caps, then the metrics and the web UI.
+- **Schema:** revision 10. `cake`'s new fields, `cap`, `device_cap` and a rule's `priority` are new; `upload` is `bandwidth`'s new name: `bandwidth` stays accepted, at its old revision, so a document for an older release still applies as it is, and a `cake` can't set both. The docs, the examples and the web UI use `upload`.
+- **Order of work:** first CAKE's options, download shaping and priority, each with its VM test. Then caps, then the metrics and the web UI. All of it is in 0.11.0, caps included.
 
 ## Firewall: zones plus raw rules
 
