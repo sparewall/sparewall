@@ -31,6 +31,7 @@ jobs:
       rust: ${{ steps.diff.outputs.rust }}
       ui: ${{ steps.diff.outputs.ui }}
       renovate: ${{ steps.diff.outputs.renovate }}
+      macos: ${{ steps.diff.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,7 +43,11 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$EVENT" != pull_request ]; then
-            printf '%s\n' rust=true ui=true renovate=true >> "$GITHUB_OUTPUT"
+            # A push builds and tests the macOS CLI in image.yml's
+            # cli-macos, so it takes no second macOS runner here (#468).
+            macos=true
+            [ "$EVENT" = push ] && macos=false
+            printf '%s\n' rust=true ui=true renovate=true "macos=$macos" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           files=$(git diff --name-only "$BASE...$HEAD")
@@ -53,7 +58,17 @@ jobs:
           if grep -qv '^ui/' <<<"$files"; then rust=true; fi
           if grep -qE '^(ui/|docs/api/openapi\.json$|\.github/workflows/ci\.yml$)' <<<"$files"; then ui=true; fi
           if grep -qE '^(renovate\.json|\.github/workflows/ci\.yml)$' <<<"$files"; then renovate=true; fi
-          printf '%s\n' "rust=$rust" "ui=$ui" "renovate=$renovate" >> "$GITHUB_OUTPUT"
+          # macOS runners are scarce (#468): a PR takes one only when it
+          # can change what builds there: dependencies, the toolchain, the
+          # CLI itself, this workflow, or a platform cfg anywhere in crates/.
+          macos=false
+          if grep -qE '(^|/)Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^crates/sparewall/|^\.github/workflows/ci\.yml$' <<<"$files"; then
+            macos=true
+          elif git diff -U0 "$BASE...$HEAD" -- crates/ | grep -vE '^(\+\+\+|---) ' |
+              grep -qE '^[+-].*cfg!?\(.*(target_os|target_family|target_vendor|unix|windows)'; then
+            macos=true
+          fi
+          printf '%s\n' "rust=$rust" "ui=$ui" "renovate=$renovate" "macos=$macos" >> "$GITHUB_OUTPUT"
 
   rust:
     name: fmt, clippy, test
@@ -90,10 +105,12 @@ jobs:
   macos-cli:
     # The CLI is released for macOS too (image.yml, cli-macos): it must
     # build there, and its own tests pass. Its end-to-end tests run
-    # sparewalld, which is Linux only.
+    # sparewalld, which is Linux only. Only on a PR that can change the
+    # macOS build (the changes job's macos); a push gets it from
+    # image.yml's cli-macos, which runs the same tests (#468).
     name: macOS CLI
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

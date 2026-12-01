@@ -457,15 +457,48 @@ jobs:
           done
           .github/check-sigpolicy.sh "$IMAGE:testing"
 
+  macos-changes:
+    # macOS runners are scarce (#468). Every push, tag and rebuild packages
+    # the macOS CLI; a PR only when it changes how it is packaged. ci.yml's
+    # macos-cli builds and tests the CLI on a PR that can change it.
+    name: macOS changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.diff.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          build=true
+          if [ "$EVENT" = pull_request ]; then
+            files=$(git diff --name-only "$BASE...$HEAD")
+            grep -qE '^\.github/(homebrew-formula\.sh|version\.sh|workflows/image\.yml)$' <<<"$files" \
+              || build=false
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
   cli-macos:
     # The CLI for macOS, Apple silicon and Intel, packaged as the release
-    # packages it on every run so a tag finds no surprise; the release job
-    # takes the tarballs and SBOMs from a tag's run. Signed ad hoc, not
-    # with a Developer ID or notarized: a downloaded tarball carries the
-    # quarantine attribute, to remove by hand (getting-started.md).
+    # packages it on every run that needs it (macos-changes), so a tag
+    # finds no surprise; the release job takes the tarballs and SBOMs from
+    # a tag's run. Signed ad hoc, not with a Developer ID or notarized: a
+    # downloaded tarball carries the quarantine attribute, to remove by
+    # hand (getting-started.md).
     name: macOS CLI
+    needs: macos-changes
+    if: needs.macos-changes.outputs.build == 'true'
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -505,6 +538,17 @@ jobs:
           ls -l assets
           echo "version=$v" >> "$GITHUB_OUTPUT"
         id: build
+
+      - name: CLI tests
+        # What ci.yml's macos-cli runs on a PR, here for every push (#468).
+        run: |
+          cargo test -p sparewall --bins --locked
+          set +e
+          out=$(target/aarch64-apple-darwin/release/sparewall restore --file /dev/null 2>&1)
+          rc=$?
+          set -e
+          echo "$out"
+          [ "$rc" = 2 ] && grep -q 'runs on a Sparewall node' <<<"$out"
 
       - name: Homebrew formula
         # The formula the release workflow pushes to sparewall/homebrew-tap,
