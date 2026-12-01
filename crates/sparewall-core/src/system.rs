@@ -119,6 +119,9 @@ pub trait System: Send {
     /// Make `name` the hostname (static and running), if it is not
     /// already; whether it changed.
     fn set_hostname(&mut self, name: &str) -> Result<bool, Error>;
+    /// Make `name` (an IANA time zone) the node's time zone, if it is not
+    /// already; whether it changed (#331).
+    fn set_timezone(&mut self, name: &str) -> Result<bool, Error>;
     /// Check a systemd calendar expression (`OnCalendar=`, the
     /// maintenance window): Ok, or why systemd rejects it.
     fn calendar_check(&mut self, expr: &str) -> Result<(), String>;
@@ -219,6 +222,8 @@ pub struct Fake {
     pub admin_password: Option<String>,
     /// The hostname, as last set.
     pub hostname: Option<String>,
+    /// The time zone, as last set.
+    pub timezone: Option<String>,
     /// What `wg_peers` reports, by interface.
     pub wg: BTreeMap<String, Vec<WgPeer>>,
     /// Endpoints set with `wg_set_endpoint`: (interface, key, endpoint).
@@ -434,6 +439,12 @@ impl System for Fake {
         Ok(changed)
     }
 
+    fn set_timezone(&mut self, name: &str) -> Result<bool, Error> {
+        let changed = self.timezone.as_deref().unwrap_or("UTC") != name;
+        self.timezone = Some(name.to_string());
+        Ok(changed)
+    }
+
     /// Accepts any expression but one containing `bogus`.
     fn calendar_check(&mut self, expr: &str) -> Result<(), String> {
         if expr.contains("bogus") {
@@ -550,6 +561,9 @@ impl System for Box<dyn System> {
     }
     fn set_hostname(&mut self, name: &str) -> Result<bool, Error> {
         (**self).set_hostname(name)
+    }
+    fn set_timezone(&mut self, name: &str) -> Result<bool, Error> {
+        (**self).set_timezone(name)
     }
 
     fn calendar_check(&mut self, expr: &str) -> Result<(), String> {

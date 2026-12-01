@@ -2012,6 +2012,17 @@ impl<S: System> Coordinator<S> {
             if changed(Subsystem::Sysctl) || old.is_none() {
                 self.sys.sysctl_apply(&sysctl)?;
             }
+            // The time zone (#331), for logs and the update window: a
+            // failure is logged, not the change's, as nothing the firewall
+            // does depends on it (schedules use the document's own zone).
+            if old.is_none_or(|o| o.meta.timezone != r.meta.timezone) {
+                let tz = r.meta.timezone.as_deref().unwrap_or("UTC");
+                match self.sys.set_timezone(tz) {
+                    Ok(true) => tracing::info!(timezone = tz, "set the time zone"),
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(timezone = tz, error = %e, "cannot set the time zone"),
+                }
+            }
             if changed(Subsystem::Networkd) || old.is_none() {
                 let old_net = old
                     .map(|o| files(o, Subsystem::Networkd))

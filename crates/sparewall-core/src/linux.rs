@@ -1160,6 +1160,14 @@ impl System for Linux {
         host_op(&HostOp::SetHostname { name: name.into() }).map(|_| true)
     }
 
+    fn set_timezone(&mut self, name: &str) -> Result<bool, Error> {
+        // timedated links /etc/localtime, outside this domain.
+        if host_op(&HostOp::Timezone)?.trim() == name {
+            return Ok(false);
+        }
+        host_op(&HostOp::SetTimezone { name: name.into() }).map(|_| true)
+    }
+
     fn calendar_check(&mut self, expr: &str) -> Result<(), String> {
         // Outside this domain, as the scheduler's own reading of it is.
         host_op(&HostOp::CalendarNext {

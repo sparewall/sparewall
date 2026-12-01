@@ -68,6 +68,7 @@ export const SPELLED: Record<string, string> = {
   s: '(s)',
   sport: 'source port',
   src: 'source',
+  timezone: 'time zone',
   vips: 'VIPs',
 };
 

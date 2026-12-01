@@ -54,10 +54,17 @@ export interface Schemas {
     };
     /** Raw nft statements placed at named hook points. */
     "raw"?: Record<string, Schemas["Document.RawEntry"]>;
+    /** Named schedules (#331): spans of local time on days of the week,
+     * in `timezone`. */
+    "schedules"?: Record<string, Array<Schemas["Document.Span"]>>;
     /** The oldest schema revision that reads this document: the newest
      * revision among the fields it uses. Set when the document is
      * applied; a release refuses one newer than it reads. */
     "schema": number;
+    /** The node's time zone, an IANA name such as `America/Chicago`
+     * (#331): schedules, logs and `updates.window` follow it. Default
+     * UTC. On a pair, both nodes take it from here. */
+    "timezone"?: string | null;
     /** Certificates. */
     "tls"?: Schemas["Document.Tls"] | null;
     /** OS image update policy. */
@@ -668,6 +675,16 @@ export interface Schemas {
      * addresses (and `proto`) allow: with only IPv4 ones, to IPv4 only. */
     "src"?: Schemas["Document.Match"] | null;
   };
+  /** One span of a schedule (#331): from `from` to `to`, local time, on
+   * each of `days`. A `to` at or before `from` ends the next day. */
+  "Document.Span": {
+    /** The days it starts on. */
+    "days": Array<Schemas["Document.Weekday"]>;
+    /** When it starts, `HH:MM` (24-hour). */
+    "from": string;
+    /** When it ends, `HH:MM`: at or before `from`, the next day. */
+    "to": string;
+  };
   "Document.Tls": {
     "certificates"?: Record<string, Schemas["Document.Certificate"]>;
   };
@@ -781,6 +798,7 @@ export interface Schemas {
     /** Use VRRP virtual MAC addresses. */
     "use_vmac"?: boolean | null;
   };
+  "Document.Weekday": "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
   "Document.Zone": {
     /** Member networks. */
     "networks"?: Array<string>;

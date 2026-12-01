@@ -345,6 +345,10 @@ impl System for RealNft {
         self.rest.set_hostname(name)
     }
 
+    fn set_timezone(&mut self, name: &str) -> Result<bool, sparewall_core::Error> {
+        self.rest.set_timezone(name)
+    }
+
     fn calendar_check(&mut self, expr: &str) -> Result<(), String> {
         self.rest.calendar_check(expr)
     }

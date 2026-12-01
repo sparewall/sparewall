@@ -11,6 +11,7 @@ pub mod passthrough;
 pub mod path;
 pub mod pointer;
 pub mod providers;
+pub mod schedules;
 pub mod schema;
 pub mod topology;
 pub mod validate;

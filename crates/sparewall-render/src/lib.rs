@@ -189,6 +189,9 @@ pub struct Meta {
     pub services: BTreeMap<String, Service>,
     /// Bootstrap mode (generation 0).
     pub bootstrap: bool,
+    /// The node's time zone (#331), an IANA name; None is UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
 }
 
 impl Rendered {
@@ -242,6 +245,7 @@ pub fn render(doc: &Document, node: &str) -> Result<Rendered, Error> {
     ssh::render(doc, &mut out);
     web::render(doc, &mut out);
     metrics::render(doc, node, &mut out);
+    out.meta.timezone = doc.timezone.clone();
     Ok(out)
 }
 

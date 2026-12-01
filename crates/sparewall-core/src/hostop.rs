@@ -76,6 +76,10 @@ pub enum HostOp {
     Hostname,
     /// `hostnamectl set-hostname NAME`.
     SetHostname { name: String },
+    /// `timedatectl show --property=Timezone --value` (#331).
+    Timezone,
+    /// `timedatectl set-timezone NAME`.
+    SetTimezone { name: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,6 +336,11 @@ impl HostOp {
             HostOp::SetHostname { name } => {
                 hostname_ok(name)?;
                 vec!["hostnamectl".into(), "set-hostname".into(), name.clone()]
+            }
+            HostOp::Timezone => v(&["timedatectl", "show", "--property=Timezone", "--value"]),
+            HostOp::SetTimezone { name } => {
+                timezone_ok(name)?;
+                vec!["timedatectl".into(), "set-timezone".into(), name.clone()]
             }
         })
     }
@@ -627,6 +636,24 @@ fn hostname_ok(n: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("not a hostname: {n:?}"))
+    }
+}
+
+/// An IANA time zone's name, as tzdata's files are named: `UTC`,
+/// `America/Chicago`, `Etc/GMT+5`.
+fn timezone_ok(n: &str) -> Result<(), String> {
+    let ok = !n.is_empty()
+        && n.len() <= 64
+        && n.split('/').all(|p| {
+            !p.is_empty()
+                && !p.starts_with(['.', '-'])
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c))
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("not a time zone: {n:?}"))
     }
 }
 
@@ -961,6 +988,30 @@ mod tests {
             .unwrap(),
             ["hostnamectl", "set-hostname", "fw1.example.net"]
         );
+        for bad in [
+            "",
+            "-h",
+            "../etc/passwd",
+            "America/../../x",
+            "/UTC",
+            "a b",
+            "a//b",
+        ] {
+            refused(HostOp::SetTimezone { name: bad.into() });
+        }
+        for name in [
+            "UTC",
+            "America/Chicago",
+            "Etc/GMT+5",
+            "America/Argentina/Buenos_Aires",
+        ] {
+            assert_eq!(
+                HostOp::SetTimezone { name: name.into() }
+                    .argv(Some(&roots()))
+                    .unwrap(),
+                ["timedatectl", "set-timezone", name]
+            );
+        }
     }
 
     /// The spool carries the operation, tagged, and reads back the same.
