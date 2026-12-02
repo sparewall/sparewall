@@ -224,6 +224,9 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>, state: P
     let mark = state.join(UPLOAD_MARK);
     let mut rx = events.subscribe();
     let mut last: Option<Wanted> = None;
+    // A document with no shaping, once a look found nothing to remove:
+    // no need to run tc again until the document changes.
+    let mut clean: Option<Wanted> = None;
     loop {
         let want = with_core_raw(&core, &events, |c| {
             Ok(c.active_document()?.as_ref().and_then(wanted))
@@ -232,7 +235,7 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>, state: P
         .ok()
         .flatten();
         let mut checks = vec![];
-        if let Some(want) = &want {
+        if let Some(want) = want.as_ref().filter(|w| clean.as_ref() != Some(*w)) {
             let changed = last.as_ref().map(|l| &l.download) != Some(&want.download);
             let mut error = None;
             match look(&want.link).await {
@@ -247,6 +250,8 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>, state: P
                     if error.is_none() {
                         last = Some(want.clone());
                     }
+                    let idle = want.download.is_none() && !want.upload;
+                    clean = (idle && error.is_none()).then(|| want.clone());
                     let after = look(&want.link).await.unwrap_or_default();
                     mark_upload(&mark, want, &after);
                     checks = assess(want, &after, error.as_deref());
