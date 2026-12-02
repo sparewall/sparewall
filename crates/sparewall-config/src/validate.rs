@@ -1579,18 +1579,19 @@ impl Validator<'_> {
                             "priorities apply to forwarded traffic, not to or from the firewall itself",
                         );
                     }
+                    // The classes are diffserv4's tins; in another mode
+                    // a class may land elsewhere (diffserv3 has no video
+                    // tin, so AF41 is best effort there).
                     let tins = doc
                         .networks
                         .values()
                         .filter(|n| n.role == NetworkRole::Wan)
                         .filter_map(|n| n.cake.as_ref())
-                        .any(|c| {
-                            c.diffserv.unwrap_or_default() != crate::model::Diffserv::Besteffort
-                        });
+                        .any(|c| c.diffserv == Some(crate::model::Diffserv::Diffserv4));
                     if !tins {
                         self.warn(
                             format!("{rp}.priority"),
-                            "has no effect until the WAN's cake sets diffserv (diffserv4)",
+                            "takes its tin only with the WAN's cake on diffserv: diffserv4",
                         );
                     }
                 }

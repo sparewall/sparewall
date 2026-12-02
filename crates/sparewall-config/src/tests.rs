@@ -3209,13 +3209,24 @@ fn priorities_are_checked() {
     let ok = with(cake.clone(), calls.clone());
     assert_valid(&ok);
     assert_eq!(crate::schema::revision(&crate::to_value(&ok)), 10);
-    // Without tins, it does nothing: a warning, not an error.
+    // Without diffserv4's tins: a warning, not an error.
     let flat = with(json!({"upload": "40mbit"}), calls);
-    assert!(validate(&flat).iter().any(|i| {
-        i.severity == Severity::Warning
-            && i.message
-                .contains("has no effect until the WAN's cake sets diffserv")
-    }));
+    let warns = |d: &Document| {
+        validate(d).iter().any(|i| {
+            i.severity == Severity::Warning
+                && i.message
+                    .contains("takes its tin only with the WAN's cake on diffserv: diffserv4")
+        })
+    };
+    assert!(warns(&flat));
+    assert!(!warns(&ok));
+    // diffserv3 has no video tin: a warning there too.
+    let video = json!({"v": {"order": 100, "proto": "udp", "dport": 5000, "priority": "video", "action": "accept"}});
+    assert!(warns(&with(
+        json!({"upload": "40mbit", "diffserv": "diffserv3"}),
+        video.clone()
+    )));
+    assert!(!warns(&with(cake.clone(), video)));
     assert!(has_error(
         &with(
             cake.clone(),

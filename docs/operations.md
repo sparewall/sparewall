@@ -716,7 +716,7 @@ networks:
 - **Removing** a `cake`, or its `download` or `upload`, removes what it set: sparewalld takes off the CAKE, the redirect and the IFB, which networkd would leave in place. It knows the uploads' CAKE by its handle, `5357:`, and leaves any other root qdisc alone.
 - **In a pair,** both nodes shape the same way, on the WAN's own link (under the virtual MAC's), and only the master's carries traffic. Queues hold only a moment's packets, so a failover moves nothing.
 - **CPU:** CAKE costs CPU, and shaping downloads roughly doubles it. A small box may not shape a fast link at its full rate; watch the CPU during a speed test.
-- **Priorities:** a policy rule's `priority` (`voice`, `video`, `best-effort`, `bulk`) puts the connections it accepts in that tin of the WAN's CAKE, both ways. It needs `diffserv: diffserv4` on the WAN's `cake`; without it, `validate` warns that the priority does nothing.
+- **Priorities:** a policy rule's `priority` (`voice`, `video`, `best-effort`, `bulk`) puts the connections it accepts in that tin of the WAN's CAKE, both ways. It needs `diffserv: diffserv4` on the WAN's `cake`, whose tins the classes are: in another mode a class may land in another tin (`diffserv3` has no video tin), and `validate` warns.
 
   ```yaml
   policy:
