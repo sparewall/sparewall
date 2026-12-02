@@ -333,6 +333,77 @@ fn priority_chain(doc: &Document) -> String {
     out
 }
 
+/// The `caps` chain (#330): each packet leaving by a link with caps goes
+/// to its device's HTB class, with `meta priority`, which HTB takes as
+/// the class. Downloads by the destination on an inside network's link,
+/// uploads by the source on the WAN's, before the source NAT. A
+/// network's `device_cap` by the address's class in `caps_4`; then a
+/// named device's own cap, through its sets, in its place. Anything else
+/// goes to the tree's default class.
+fn caps_chain(doc: &Document, sets: &mut String) -> String {
+    use sparewall_config::caps::{Who, capped, classid, trees};
+    let caps = capped(doc);
+    let addrs: Vec<String> = caps
+        .iter()
+        .filter_map(|c| match c.who {
+            Who::Address(a) => Some(format!("{a} : {}", classid(c.minor))),
+            Who::Device(_) => None,
+        })
+        .collect();
+    if !addrs.is_empty() {
+        writeln!(
+            sets,
+            "\tmap caps_4 {{\n\t\ttype ipv4_addr : classid\n\t\telements = {{ {} }}\n\t}}",
+            addrs.join(", ")
+        )
+        .unwrap();
+    }
+    let mut out = String::new();
+    for t in trees(doc) {
+        let (ifaces, dir) = if t.wan {
+            let ifs = doc
+                .zone_of_network(&t.network)
+                .map(|z| doc.zone_ifaces(z))
+                .unwrap_or_default();
+            (ifs, "saddr")
+        } else {
+            let ifs: Vec<String> = doc
+                .network_iface(&t.network)
+                .map(str::to_string)
+                .into_iter()
+                .chain(doc.ipv6_gateway_iface(&t.network))
+                .collect();
+            (ifs, "daddr")
+        };
+        if ifaces.is_empty() {
+            continue;
+        }
+        let ifs = ifset(&ifaces);
+        let minors: std::collections::BTreeSet<u16> = t.classes.iter().map(|c| c.minor).collect();
+        let on = caps.iter().filter(|c| minors.contains(&c.minor));
+        if on.clone().any(|c| matches!(c.who, Who::Address(_))) {
+            writeln!(out, "oifname {ifs} meta priority set ip {dir} map @caps_4").unwrap();
+        }
+        for c in on {
+            if let Who::Device(name) = &c.who {
+                let (s4, s6) = sparewall_config::devices::set_names(name);
+                let class = classid(c.minor);
+                writeln!(
+                    out,
+                    "oifname {ifs} ip {dir} @{s4} meta priority set {class}"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "oifname {ifs} ip6 {dir} @{s6} meta priority set {class}"
+                )
+                .unwrap();
+            }
+        }
+    }
+    out
+}
+
 /// The conntrack mark's bits that scheduled rules use: 8 to 23, clear of
 /// the top byte, which QoS's priorities take (#329), and of the low byte.
 pub const SCHEDULE_MARKS: u32 = 0x00ff_ff00;
@@ -1423,6 +1494,14 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
         sc.chain(
             "priorities",
             format!("type filter hook postrouting priority mangle; policy accept;\n{priorities}"),
+        );
+    }
+
+    let caps = caps_chain(doc, &mut sc.sets);
+    if !caps.is_empty() {
+        sc.chain(
+            "caps",
+            format!("type filter hook postrouting priority mangle; policy accept;\n{caps}"),
         );
     }
 

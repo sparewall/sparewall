@@ -330,8 +330,95 @@ fn network_body(ini: &mut Ini, doc: &Document, node: &str, name: &str, net: &Net
     if let Some(v6) = inside {
         inside_ipv6_sections(ini, doc, name, v6, false);
     }
-    if let Some(cake) = net.cake.as_ref().filter(|c| c.upload().is_some()) {
-        cake_section(ini, cake);
+    let tree = sparewall_config::caps::trees(doc)
+        .into_iter()
+        .find(|t| t.network == name);
+    if let Some(t) = &tree {
+        caps_tree(ini, doc, t);
+    } else if let Some(cake) = net.cake.as_ref().filter(|c| c.upload().is_some()) {
+        cake_section(ini, cake, None);
+    }
+}
+
+/// A link's caps (#330): HTB at the root, a class at the parent rate,
+/// and under it the default class and one per capped device or address,
+/// each with its own queue. A named device's, and the WAN's default
+/// class's, is CAKE, unshaped itself: on the WAN with the WAN's framing,
+/// fairness and tins; on an inside network with its tins, when it has
+/// some. So a capped device's priorities hold within its cap. An
+/// address's, from a network's `device_cap`, is fq_codel, with few flows:
+/// there may be thousands, and CAKE takes most of a megabyte each.
+/// An address's queue's flows: one device's connections.
+const ADDRESS_FLOWS: u32 = 64;
+
+fn caps_tree(ini: &mut Ini, doc: &Document, t: &sparewall_config::caps::Tree) {
+    use sparewall_config::caps::{DEFAULT_MINOR, HANDLE, ROOT_MINOR, classid};
+    use sparewall_config::model::{Diffserv, Overhead, OverheadPreset};
+    use sparewall_config::qos::{framing, networkd_rate};
+    let wan_cake = doc
+        .networks
+        .values()
+        .find(|n| n.role == NetworkRole::Wan)
+        .and_then(|n| n.cake.as_ref());
+    ini.section("HierarchyTokenBucket")
+        .set("Parent", "root")
+        .set("Handle", format!("{HANDLE:x}"))
+        .set("DefaultClass", format!("{DEFAULT_MINOR:x}"));
+    // What the WAN's framing adds to each packet, so the tree counts what
+    // the link carries; HTB takes no less than nothing.
+    let overhead = wan_cake
+        .filter(|_| t.wan)
+        .map(|c| {
+            framing(
+                c.overhead
+                    .unwrap_or(Overhead::Preset(OverheadPreset::Ethernet)),
+            )
+            .0
+        })
+        .filter(|&b| b > 0);
+    let class = |ini: &mut Ini, parent: String, minor: u16, rate: u64, ceil: u64| {
+        // A millisecond's worth at its rate, within what HTB takes without
+        // a warning per class.
+        let quantum = (rate / 8 / 1_000).clamp(1_514, 200_000);
+        let s = ini
+            .section("HierarchyTokenBucketClass")
+            .set("Parent", parent)
+            .set("ClassId", classid(minor))
+            .set("Rate", networkd_rate(rate))
+            .set("CeilRate", networkd_rate(ceil))
+            .set("QuantumBytes", quantum);
+        if let Some(o) = overhead {
+            s.set("OverheadBytes", o);
+        }
+    };
+    class(ini, "root".into(), ROOT_MINOR, t.rate, t.rate);
+    let tins = wan_cake
+        .and_then(|c| c.diffserv)
+        .filter(|d| *d != Diffserv::Besteffort);
+    for c in std::iter::once(&t.default).chain(&t.classes) {
+        class(ini, classid(ROOT_MINOR), c.minor, c.rate, c.ceil);
+        let parent = classid(c.minor);
+        let default = c.minor == DEFAULT_MINOR;
+        match (t.wan, wan_cake, tins) {
+            (true, Some(cake), _) if c.named || default => {
+                cake_section(ini, cake, Some(&parent));
+            }
+            (false, _, Some(d)) if c.named => {
+                let d = serde_json::to_value(d).unwrap_or_default();
+                ini.section("CAKE")
+                    .set("Parent", parent)
+                    .set("FlowIsolationMode", "flows")
+                    .set("PriorityQueueingPreset", d.as_str().unwrap_or("besteffort"));
+            }
+            _ => {
+                let s = ini
+                    .section("FairQueueingControlledDelay")
+                    .set("Parent", parent);
+                if !c.named && !default {
+                    s.set("Flows", ADDRESS_FLOWS);
+                }
+            }
+        }
     }
 }
 
@@ -369,15 +456,26 @@ fn download_ifb(out: &mut Rendered) {
 /// The WAN's uploads through CAKE (#329), with its framing, fairness and
 /// tins. Each is set, defaults too, so what CAKE does doesn't rest on the
 /// kernel's own defaults (triple-isolate, diffserv3, no overhead).
-fn cake_section(ini: &mut Ini, cake: &sparewall_config::model::Cake) {
+///
+/// Under a class of the WAN's caps (`leaf`), it shapes nothing itself:
+/// the class holds it to its rate.
+fn cake_section(ini: &mut Ini, cake: &sparewall_config::model::Cake, leaf: Option<&str>) {
     use sparewall_config::model::{Fairness, Overhead, OverheadPreset};
     use sparewall_config::qos::{framing, networkd_rate, rate};
-    let s = ini.section("CAKE").set("Parent", "root").set(
-        "Handle",
-        format!("{:x}", sparewall_config::qos::UPLOAD_HANDLE),
-    );
-    if let Some(r) = cake.upload().and_then(rate) {
-        s.set("Bandwidth", networkd_rate(r));
+    let s = ini.section("CAKE");
+    match leaf {
+        Some(parent) => {
+            s.set("Parent", parent);
+        }
+        None => {
+            s.set("Parent", "root").set(
+                "Handle",
+                format!("{:x}", sparewall_config::qos::UPLOAD_HANDLE),
+            );
+            if let Some(r) = cake.upload().and_then(rate) {
+                s.set("Bandwidth", networkd_rate(r));
+            }
+        }
     }
     let (bytes, mpu, comp) = framing(
         cake.overhead

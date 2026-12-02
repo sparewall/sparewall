@@ -59,6 +59,7 @@ fn run(doc: &Document, activation: bool) -> Vec<Issue> {
     v.objects();
     v.devices();
     v.schedules();
+    v.caps();
     v.policy();
     v.forwards();
     v.held_addresses();
@@ -2149,6 +2150,80 @@ impl Validator<'_> {
             && !OVERHEAD_BYTES.contains(&n)
         {
             self.err(format!("{p}.overhead"), "must be -64 to 256 bytes");
+        }
+    }
+
+    /// Bandwidth caps (#330): on devices, and on inside networks for
+    /// each of their devices.
+    fn caps(&mut self) {
+        use crate::caps::{MAX_CLASSES, capped, pool_addresses, trees, wan_rates};
+        let doc = self.doc;
+        let (up, down) = wan_rates(doc);
+        for (n, d) in &doc.devices {
+            if let Some(c) = &d.cap {
+                self.cap(&format!("devices.{}.cap", seg(n)), c, up, down);
+            }
+        }
+        let mut first = None;
+        for (n, net) in &doc.networks {
+            let Some(c) = &net.device_cap else { continue };
+            let p = format!("networks.{}.device_cap", seg(n));
+            first.get_or_insert(p.clone());
+            if !crate::caps::is_inside(net.role) {
+                self.err(&p, "device_cap is for an inside network's devices");
+                continue;
+            }
+            if pool_addresses(doc, n).is_empty() {
+                self.warn(
+                    &p,
+                    "caps nothing: the network has no DHCP pool or reservations",
+                );
+            }
+            self.cap(&p, c, up, down);
+        }
+        if capped(doc).len() > MAX_CLASSES {
+            self.err(
+                first.unwrap_or_else(|| "devices".into()),
+                format!(
+                    "more than {MAX_CLASSES} capped devices and addresses, a link's most: cap a smaller pool, or fewer devices"
+                ),
+            );
+        }
+        for t in trees(doc).iter().filter(|t| !t.wan) {
+            if doc
+                .networks
+                .get(&t.network)
+                .is_some_and(|n| n.cake.is_some())
+            {
+                self.err(
+                    format!("networks.{}.cake", seg(&t.network)),
+                    "the network's link caps its devices' downloads: it can't have a cake too",
+                );
+            }
+        }
+    }
+
+    fn cap(&mut self, p: &str, c: &crate::model::Cap, up: Option<u64>, down: Option<u64>) {
+        use crate::qos::rate;
+        if c.down.is_none() && c.up.is_none() {
+            self.err(p, "needs a rate: down, up or both");
+        }
+        for (k, v, parent, what) in [
+            ("down", &c.down, down, "download"),
+            ("up", &c.up, up, "upload"),
+        ] {
+            let Some(v) = v else { continue };
+            match rate(v) {
+                None => self.err(
+                    format!("{p}.{k}"),
+                    format!("{v:?} isn't a rate: a whole number of bits per second, with k, m or g (25mbit, 900M)"),
+                ),
+                Some(r) if parent.is_some_and(|x| r > x) => self.err(
+                    format!("{p}.{k}"),
+                    format!("{v} is more than the WAN's {what} rate, so it could never be reached"),
+                ),
+                Some(_) => {}
+            }
         }
     }
 

@@ -3151,3 +3151,130 @@ fn priorities_mark_connections_beside_schedules() {
     }
     assert!(!chain.contains("af41"), "only the classes used: {chain}");
 }
+
+/// Caps (#330): a named device's own, and a network's for each address in
+/// its pool, as HTB trees on the LAN's link (downloads) and the WAN's
+/// (uploads), with nft putting each packet in its class.
+#[test]
+fn caps_build_trees_and_classify() {
+    let text = std::fs::read_to_string(format!(
+        "{}/../../examples/two-nic.yaml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut v = sparewall_config::to_value(&parse(&text, Format::Yaml).unwrap());
+    sparewall_config::merge_patch(
+        &mut v,
+        &serde_json::json!({
+            "networks": {
+                "wan": {"cake": {"upload": "40mbit", "download": "400mbit", "diffserv": "diffserv4"}},
+                "lan": {"device_cap": {"down": "10mbit", "up": "2mbit"}},
+            },
+            "devices": {"tablet": {"mac": ["52:54:00:12:34:20"], "cap": {"down": "25mbit", "up": "5mbit"}}},
+        }),
+    );
+    let doc = sparewall_config::from_value(v).unwrap();
+    let errs = validate::errors(&validate(&doc));
+    assert!(errs.is_empty(), "{errs:#?}");
+    let r = render(&doc, "fw1").unwrap();
+    let wan = wan_network(&r);
+    let lan = r
+        .files
+        .iter()
+        .find(|(p, _)| p.starts_with("network/") && p.ends_with("-lan0.network"))
+        .map(|(_, f)| f.as_str())
+        .unwrap();
+    // A section's lines, by a line that names it.
+    let section = |f: &str, head: &str, line: &str| -> String {
+        let at = f
+            .find(&format!("{head}\n{line}\n"))
+            .unwrap_or_else(|| panic!("no {head} with {line} in\n{f}"));
+        f[at..]
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // The WAN: HTB at the upload rate in place of the root CAKE, which is
+    // each class's queue instead, unshaped itself.
+    assert!(!wan.contains("Handle=5357"), "{wan}");
+    assert_eq!(
+        section(wan, "[HierarchyTokenBucket]", "Parent=root"),
+        "Parent=root\nHandle=5343\nDefaultClass=2"
+    );
+    assert_eq!(
+        section(wan, "[HierarchyTokenBucketClass]", "Parent=root"),
+        "Parent=root\nClassId=5343:1\nRate=40M\nCeilRate=40M\nQuantumBytes=5000\nOverheadBytes=38"
+    );
+    // 103 classes under it: the default, the tablet, and the LAN's 101
+    // addresses (its pool and its reservation), each guaranteed a share.
+    assert_eq!(wan.matches("[HierarchyTokenBucketClass]").count(), 104);
+    let tablet = section(
+        wan,
+        "[HierarchyTokenBucketClass]",
+        "Parent=5343:1\nClassId=5343:3",
+    );
+    assert!(tablet.contains("Rate=388K\nCeilRate=5M"), "{tablet}");
+    let leaf = section(wan, "[CAKE]", "Parent=5343:3");
+    assert!(!leaf.contains("Bandwidth"), "{leaf}");
+    assert!(leaf.contains("PriorityQueueingPreset=diffserv4"), "{leaf}");
+    let default = section(
+        wan,
+        "[HierarchyTokenBucketClass]",
+        "Parent=5343:1\nClassId=5343:2",
+    );
+    assert!(default.contains("CeilRate=40M"), "{default}");
+    assert!(wan.contains("[CAKE]\nParent=5343:2\n"), "{wan}");
+    // An address's queue: a small fq_codel.
+    assert_eq!(
+        section(wan, "[FairQueueingControlledDelay]", "Parent=5343:4"),
+        "Parent=5343:4\nFlows=64"
+    );
+    // The LAN: HTB at the download rate, the tablet's queue CAKE with the
+    // WAN's tins, the default class's fq_codel.
+    assert!(
+        lan.contains("ClassId=5343:1\nRate=400M\nCeilRate=400M"),
+        "{lan}"
+    );
+    let tablet = section(
+        lan,
+        "[HierarchyTokenBucketClass]",
+        "Parent=5343:1\nClassId=5343:3",
+    );
+    assert!(tablet.contains("CeilRate=25M"), "{tablet}");
+    assert!(!tablet.contains("OverheadBytes"), "{tablet}");
+    assert_eq!(
+        section(lan, "[CAKE]", "Parent=5343:3"),
+        "Parent=5343:3\nFlowIsolationMode=flows\nPriorityQueueingPreset=diffserv4"
+    );
+    assert_eq!(
+        section(lan, "[FairQueueingControlledDelay]", "Parent=5343:2"),
+        "Parent=5343:2"
+    );
+    let script = &r.files[&format!("nftables/{}", nft::SCRIPT)];
+    // Addresses by their class, the reservation's first; the tablet by
+    // its sets, after the map, so its own cap wins.
+    assert!(
+        script.contains("type ipv4_addr : classid\n\t\telements = { 192.168.1.10 : 5343:4, 192.168.1.100 : 5343:5,"),
+        "{script}"
+    );
+    let at = script.find("chain caps {").expect("a caps chain");
+    let chain = &script[at..at + script[at..].find("\n\t}").unwrap()];
+    let lines: Vec<&str> = chain.lines().skip(1).map(str::trim).collect();
+    assert_eq!(
+        lines,
+        [
+            "type filter hook postrouting priority mangle; policy accept;",
+            "oifname \"lan0\" meta priority set ip daddr map @caps_4",
+            "oifname \"lan0\" ip daddr @dev_tablet_4 meta priority set 5343:3",
+            "oifname \"lan0\" ip6 daddr @dev_tablet_6 meta priority set 5343:3",
+            "oifname \"wan0\" meta priority set ip saddr map @caps_4",
+            "oifname \"wan0\" ip saddr @dev_tablet_4 meta priority set 5343:3",
+            "oifname \"wan0\" ip6 saddr @dev_tablet_6 meta priority set 5343:3",
+        ]
+    );
+    if let Some(Err(e)) = nft_check(script) {
+        panic!("nft rejected the ruleset:\n{e}");
+    }
+}

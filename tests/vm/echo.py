@@ -18,7 +18,12 @@
 #                             until it closes (a download, #329)
 #   echo.py drain HOST S N    N connections to HOST's bulk port, read for
 #                             S seconds, then print the bytes read
-import socket, sys, threading, time
+#   echo.py sink              TCP on 7011: reads a line, S, then counts
+#                             what arrives in the S seconds after it and
+#                             answers with that (an upload, #330)
+#   echo.py upload HOST S     sends to HOST's sink until it answers, and
+#                             prints the bytes it counted
+import select, socket, sys, threading, time
 def serve(c):
     f = c.makefile("rwb", buffering=0)
     for line in f:
@@ -79,6 +84,52 @@ elif sys.argv[1] == "drain":
     for t in ts:
         t.join()
     print(total[0], flush=True)
+elif sys.argv[1] == "sink":
+    def count(c):
+        f = c.makefile("rb")
+        secs = float(f.readline())
+        c.settimeout(0.5)
+        end = time.time() + secs
+        n = 0
+        while time.time() < end:
+            try:
+                b = c.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not b:
+                break
+            n += len(b)
+        try:
+            c.sendall(f"{n}\n".encode())
+        except OSError:
+            pass
+        c.close()
+    s = socket.create_server(("0.0.0.0", 7011))
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=count, args=(c,), daemon=True).start()
+elif sys.argv[1] == "upload":
+    c = socket.create_connection((sys.argv[2], 7011), timeout=5)
+    c.sendall(f"{sys.argv[3]}\n".encode())
+    c.setblocking(False)
+    chunk = bytes(16384)
+    got = b""
+    deadline = time.time() + float(sys.argv[3]) + 30
+    while b"\n" not in got and time.time() < deadline:
+        r, w, _ = select.select([c], [c], [], 1)
+        if r:
+            b = c.recv(64)
+            if not b:
+                break
+            got += b
+        elif w:
+            try:
+                c.send(chunk)
+            except BlockingIOError:
+                pass
+    print(got.decode().strip(), flush=True)
 elif sys.argv[1] == "ask":
     c = socket.create_connection((sys.argv[2], int(sys.argv[3])), timeout=5)
     print(c.makefile().readline().strip(), flush=True)
