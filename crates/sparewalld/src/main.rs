@@ -25,6 +25,7 @@ mod motd;
 mod network;
 mod ntp_nts;
 mod peer;
+mod qos_metrics;
 mod reach;
 mod remote;
 mod rules;

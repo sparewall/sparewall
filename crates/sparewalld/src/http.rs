@@ -350,10 +350,11 @@ async fn handle(
                 None => trusted,
             };
             if allowed {
+                let doc = c.active_document().ok().flatten();
                 c.metrics().map(|mut m| {
                     m.push_str(&crate::schedule::metrics(c.store().root()));
                     m.push_str(&crate::backup::metrics(c.store().root()));
-                    Some(m)
+                    Some((m, doc))
                 })
             } else {
                 Ok(None)
@@ -363,14 +364,16 @@ async fn handle(
         let r = match r {
             // Host metrics from node_exporter, which listens only on
             // localhost so this endpoint's access rules cover it too.
-            Ok(Some(mut text)) => {
+            Ok(Some((mut text, doc))) => {
+                text.push_str(&crate::qos_metrics::metrics(doc.as_ref()).await);
                 text.push_str(&crate::update::metrics());
                 if let Some(host) = node_exporter().await {
                     text.push_str(&host);
                 }
                 Ok(Some(text))
             }
-            other => other,
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
         };
         return Ok(match r {
             Ok(Some(text)) => Response::builder()

@@ -922,6 +922,26 @@ echo "capped voice: ${got:-?} of 200 echoed; uploads $up0 -> $up1, downloads $do
 [ $(( up1 - up0 )) -ge 150 ] && [ $(( down1 - down0 )) -ge 150 ] \
     || fail "a capped device's voice traffic didn't land in its class's voice tin: uploads $up0 -> $up1, downloads $down0 -> $down1
 $(at fw1 'tc -s qdisc show dev wan0; tc -s qdisc show dev lan0' 2>&1)"
+# /metrics: the laptop's classes and their CAKE's tins, and the WAN's
+# downloads' tins on the IFB.
+token=$(at fw1 'sudo sparewall token create ci-caps --role monitor -q')
+metrics() { at fw1 "curl -sfk -H 'Authorization: Bearer $token' https://localhost/metrics"; }
+sample() { # text, series: its value, or nothing
+    printf '%s\n' "$1" | awk -v s="$2" 'index($0, s " ") == 1 { print $2 }'
+}
+m=$(metrics) || fail "/metrics refused a monitor token"
+laptop='network="wan",direction="upload",device="laptop"'
+[ "$(sample "$m" "sparewall_cap_bits_per_second{$laptop}")" = 2000000 ] \
+    || fail "no upload cap for the laptop in /metrics: $(printf '%s\n' "$m" | grep '^sparewall_cap' | head -20)"
+sent=$(sample "$m" "sparewall_cap_sent_bytes_total{$laptop}")
+over=$(sample "$m" "sparewall_cap_overlimits_total{$laptop}")
+[ "${sent:-0}" -gt 1700000 ] && [ "${over:-0}" -gt 0 ] \
+    || fail "the laptop's upload class's counters: ${sent:-none} bytes, ${over:-none} overlimits"
+v=$(sample "$m" 'sparewall_cake_sent_packets_total{network="lan",direction="download",device="laptop",tin="voice"}')
+[ "${v:-0}" -ge 150 ] || fail "the laptop's downloads' voice tin in /metrics: ${v:-none}
+$(printf '%s\n' "$m" | grep '^sparewall_cake' | head -40)"
+d=$(sample "$m" 'sparewall_cake_sent_bytes_total{network="wan",direction="download",tin="best-effort"}')
+[ "${d:-0}" -gt 0 ] || fail "no downloads in the IFB's best-effort tin in /metrics: ${d:-none}"
 # A network's cap, for each address in its pool: the client, by its lease,
 # with no device named.
 jq -n '{devices: null, networks: {lan: {device_cap: {down: "3mbit"}}}}' | at fw1 'cat > /tmp/caps.json'
@@ -946,6 +966,11 @@ echo "$learned" | grep -qE "$cmac [^,]*: $cls(,| |$)" \
 [ -n "$capped6" ] && [ "$capped6" -gt 2600000 ] && [ "$capped6" -lt 4500000 ] \
     || fail "the network's cap didn't hold for the client's IPv6: ${capped6:-?} bytes (about 3750000 expected)
 $learned"
+addr="network=\"lan\",direction=\"download\",address=\"$c\""
+m=$(metrics) || fail "/metrics refused a monitor token"
+[ "$(sample "$m" "sparewall_cap_bits_per_second{$addr}")" = 3000000 ] \
+    && [ "$(sample "$m" "sparewall_cap_sent_bytes_total{$addr}")" -gt 2600000 ] \
+    || fail "the client's address's class in /metrics: $(printf '%s\n' "$m" | grep '^sparewall_cap' | head -20)"
 tree wan0 && fail "a download-only cap left a tree on the WAN"
 # Removed, the trees go.
 jq -n '{networks: {wan: {cake: null}, lan: {device_cap: null}}, policy: {"lan->wan": {rules: {calls: null}}}}' \
