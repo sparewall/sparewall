@@ -1020,6 +1020,10 @@ export interface Schemas {
   };
   /** A device of the document (#365), with the addresses the firewall matches it by now. */
   "org.sparewall.Diagnostics.DeviceState": {
+    /** Its `cap`'s download rate (#330), bits per second. */
+    "cap_down"?: number | null;
+    /** Its `cap`'s upload rate, bits per second. */
+    "cap_up"?: number | null;
     /** A set of it couldn't be read (not loaded yet, or nft failed): what it learned is then unknown, not empty. */
     "error"?: string | null;
     /** Its fixed addresses, and its reservation's. */
@@ -1031,6 +1035,10 @@ export interface Schemas {
     /** Lower case: its own and its reservation's. */
     "macs": Array<string>;
     "name": string;
+    /** What its capped downloads carried over the last ten seconds or so, bits per second: unknown until a second look at a new tree. */
+    "rate_down"?: number | null;
+    /** What its capped uploads carried, as `rate_down`. */
+    "rate_up"?: number | null;
   };
   /** Something the node sees on an inside network (#365), by its MAC, to name as a device: from DHCP leases, reservations and the neighbour table. */
   "org.sparewall.Diagnostics.DiscoveredDevice": {

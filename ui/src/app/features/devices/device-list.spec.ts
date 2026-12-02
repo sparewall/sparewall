@@ -1,6 +1,8 @@
 import {
+  DeviceState,
   Discovered,
   Document,
+  capUses,
   deviceFor,
   identifiedBy,
   maybeWas,
@@ -87,6 +89,23 @@ describe('device list', () => {
       'm',
       'reservation lan/tv',
       '192.0.2.1',
+    ]);
+  });
+
+  it("lists a device's caps, downloads first, each with its rate if measured", () => {
+    const st = (x: Partial<DeviceState>): DeviceState => ({
+      name: 'tv',
+      macs: [],
+      fixed: [],
+      learned: [],
+      full: false,
+      ...x,
+    });
+    expect(capUses(undefined)).toEqual([]);
+    expect(capUses(st({}))).toEqual([]);
+    expect(capUses(st({ cap_up: 5e6, cap_down: 2e7, rate_down: 1.2e6 }))).toEqual([
+      { dir: 'down', label: 'Down', cap: 2e7, rate: 1.2e6 },
+      { dir: 'up', label: 'Up', cap: 5e6, rate: null },
     ]);
   });
 });

@@ -587,6 +587,8 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
                     clean = (idle && todo.is_empty()).then(|| want.clone());
                     let after = look(want).await.unwrap_or_default();
                     checks = assess(want, &after, error.as_deref());
+                    // Each capped class's rate, for the devices' states.
+                    crate::qos_metrics::sample(&after.trees).await;
                 }
                 Err(e) => checks = assess(want, &Seen::default(), Some(&e)),
             }

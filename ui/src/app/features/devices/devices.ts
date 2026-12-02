@@ -1,4 +1,4 @@
-import { Component, OnInit, computed, inject, signal } from '@angular/core';
+import { Component, DestroyRef, OnInit, computed, inject, signal } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatDialog } from '@angular/material/dialog';
 import { MatIconModule } from '@angular/material/icon';
@@ -8,11 +8,13 @@ import { firstValueFrom } from 'rxjs';
 
 import { ApiClient, CallFailed } from '../../api/api-client';
 import { DraftPage } from '../config/draft-page';
+import { si } from '../status/history';
 import { DeviceData, DeviceDialog, DeviceResult } from './device-dialog';
 import {
   Device,
   DeviceState,
   Discovered,
+  capUses,
   deviceFor,
   identifiedBy,
   maybeWas,
@@ -21,6 +23,9 @@ import {
   withDevice,
   withMac,
 } from './device-list';
+
+/** How often the caps' rates are read again. */
+export const RATE_INTERVAL_MS = 10_000;
 
 /**
  * The document's devices (#365): what identifies each, and the addresses
@@ -37,11 +42,18 @@ import {
 export class Devices extends DraftPage implements OnInit {
   private readonly api = inject(ApiClient);
   private readonly dialog = inject(MatDialog);
+  private readonly destroyRef = inject(DestroyRef);
 
   protected readonly states = signal<Map<string, DeviceState>>(new Map());
   protected readonly discovered = signal<Discovered[]>([]);
   protected readonly loading = signal(false);
   protected readonly problem = signal<string | null>(null);
+  protected readonly capUses = capUses;
+  protected readonly si = si;
+  /** A device is capped: show the caps, and keep their rates fresh. */
+  protected readonly capped = computed(() =>
+    [...this.states().values()].some((s) => s.cap_down != null || s.cap_up != null),
+  );
 
   /** The draft's devices, by name, with what the node matches each by. */
   protected readonly devices = computed(() => {
@@ -86,6 +98,23 @@ export class Devices extends DraftPage implements OnInit {
 
   ngOnInit(): void {
     void this.load();
+    // The node looks at the caps' classes every 10 s: their rates as
+    // often, while the page is in view.
+    const timer = setInterval(() => {
+      if (this.capped() && !this.loading() && document.visibilityState === 'visible')
+        void this.refreshStates();
+    }, RATE_INTERVAL_MS);
+    this.destroyRef.onDestroy(() => clearInterval(timer));
+  }
+
+  /** The devices' states again, quietly: a failure keeps the last. */
+  async refreshStates(): Promise<void> {
+    try {
+      const s = await this.api.call('org.sparewall.Diagnostics.Devices', {});
+      this.states.set(new Map(s.devices.map((x) => [x.name, x])));
+    } catch {
+      // The next round, or Refresh, tries again.
+    }
   }
 
   async load(): Promise<void> {

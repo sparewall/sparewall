@@ -942,6 +942,17 @@ v=$(sample "$m" 'sparewall_cake_sent_packets_total{network="lan",direction="down
 $(printf '%s\n' "$m" | grep '^sparewall_cake' | head -40)"
 d=$(sample "$m" 'sparewall_cake_sent_bytes_total{network="wan",direction="download",tin="best-effort"}')
 [ "${d:-0}" -gt 0 ] || fail "no downloads in the IFB's best-effort tin in /metrics: ${d:-none}"
+# The laptop's rate against its cap, as the devices' states show it: the
+# node looks every 10 s, so a download held at its cap for longer.
+ns tclient python3 "$HERE/echo.py" drain 198.18.0.1 25 4 >/dev/null &
+drain=$!
+sleep 22
+at fw1 'sudo sparewall devices -o json' > devices.json
+wait "$drain" 2>/dev/null || true
+jq -e '.[] | select(.name == "laptop") | .cap_down == 4000000 and .cap_up == 2000000
+       and .rate_down > 2500000 and .rate_down < 5000000' devices.json >/dev/null \
+    || fail "sparewall devices doesn't show the laptop's rate against its cap: $(jq -c '.[] | select(.name == "laptop")' devices.json)"
+echo "the laptop's download rate as shown: $(jq '.[] | select(.name == "laptop") | .rate_down' devices.json) bit/s of 4000000"
 # A network's cap, for each address in its pool: the client, by its lease,
 # with no device named.
 jq -n '{devices: null, networks: {lan: {device_cap: {down: "3mbit"}}}}' | at fw1 'cat > /tmp/caps.json'

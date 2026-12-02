@@ -308,6 +308,105 @@ pub fn render(doc: &Document, seen: &BTreeMap<String, Link>) -> String {
     o.text()
 }
 
+/// A class's bytes at a look, and its rate since the look before, bits
+/// per second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    pub bytes: u64,
+    pub at: std::time::Instant,
+    pub rate: Option<u64>,
+}
+
+/// Each tree's classes' last look, by link and minor: the shaping loop
+/// looks every round, and a device's state reads its rate from here.
+static LOOKS: std::sync::Mutex<BTreeMap<(String, u16), Look>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// From `tc -s -j class show dev <link>`: each class's bytes, by minor.
+pub fn class_bytes(classes: &Value) -> BTreeMap<u16, u64> {
+    classes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["class"] == "htb")
+        .filter_map(|c| Some((minor_of(&c["handle"])?, u(&c["stats"]["bytes"]))))
+        .collect()
+}
+
+/// The looks after a new one at `link`: each class's rate since the
+/// last, when its counter only grew (a rebuilt tree starts again), and
+/// none for the classes gone from it.
+pub fn update(
+    looks: &mut BTreeMap<(String, u16), Look>,
+    link: &str,
+    bytes: &BTreeMap<u16, u64>,
+    at: std::time::Instant,
+) {
+    looks.retain(|(l, m), _| l != link || bytes.contains_key(m));
+    for (&minor, &b) in bytes {
+        let key = (link.to_string(), minor);
+        let rate = looks.get(&key).and_then(|was| {
+            let secs = at.saturating_duration_since(was.at).as_secs_f64();
+            (b >= was.bytes && secs >= 1.0).then(|| ((b - was.bytes) as f64 * 8.0 / secs) as u64)
+        });
+        looks.insert(key, Look { bytes: b, at, rate });
+    }
+}
+
+/// Look at the trees on `links`, and forget the rest.
+pub async fn sample(links: &[String]) {
+    let mut seen = Vec::new();
+    for link in links {
+        if let Some(c) = tc_json(&["class", "show", "dev", link]).await {
+            seen.push((link.clone(), class_bytes(&c)));
+        }
+    }
+    let at = std::time::Instant::now();
+    let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    looks.retain(|(l, _), _| links.contains(l));
+    for (link, bytes) in &seen {
+        update(&mut looks, link, bytes, at);
+    }
+}
+
+/// A device's caps, and its classes' rates from `looks`: downloads summed
+/// over the inside networks' trees it's in, uploads the WAN's.
+pub fn caps_of(
+    doc: &Document,
+    name: &str,
+    looks: &BTreeMap<(String, u16), Look>,
+) -> [Option<i64>; 4] {
+    let Some(c) = caps::capped(doc)
+        .into_iter()
+        .find(|c| c.who == Who::Device(name.to_string()))
+    else {
+        return [None; 4];
+    };
+    let mut down: Option<u64> = None;
+    let mut up: Option<u64> = None;
+    for t in caps::trees(doc) {
+        let Some(link) = doc.network_iface(&t.network) else {
+            continue;
+        };
+        if !t.classes.iter().any(|k| k.minor == c.minor) {
+            continue;
+        }
+        let Some(r) = looks.get(&(link.to_string(), c.minor)).and_then(|l| l.rate) else {
+            continue;
+        };
+        let slot = if t.wan { &mut up } else { &mut down };
+        *slot = Some(slot.unwrap_or(0) + r);
+    }
+    let i = |v: Option<u64>| v.and_then(|v| i64::try_from(v).ok());
+    [i(c.down), i(c.up), i(down), i(up)]
+}
+
+/// Fill in a device's caps and rates.
+pub fn fill_caps(doc: &Document, st: &mut sparewall_api::DeviceState) {
+    let looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    [st.cap_down, st.cap_up, st.rate_down, st.rate_up] = caps_of(doc, &st.name, &looks);
+}
+
 async fn tc_json(args: &[&str]) -> Option<Value> {
     let out = tokio::process::Command::new("tc")
         .arg("-s")
@@ -511,6 +610,44 @@ mod tests {
             "sparewall_cap_bits_per_second{{network=\"guests\",direction=\"download\",address=\"{a}\"}} 10000000\n"
         )));
         assert_eq!(text.matches("sparewall_cap_bits_per_second{").count(), 1);
+    }
+
+    #[test]
+    fn a_devices_rate_is_from_its_classes_bytes() {
+        let d = doc();
+        let tv = caps::capped(&d)[0].minor;
+        let t0 = std::time::Instant::now();
+        let t = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut looks = BTreeMap::new();
+        let b = |v: u64| BTreeMap::from([(tv, v), (caps::DEFAULT_MINOR, 7)]);
+        update(&mut looks, "wan", &b(1_000), t(0));
+        update(&mut looks, "users", &b(0), t(0));
+        update(&mut looks, "guests", &b(0), t(0));
+        // Nothing yet from one look.
+        assert_eq!(
+            caps_of(&d, "tv", &looks),
+            [Some(20_000_000), Some(5_000_000), None, None]
+        );
+        update(&mut looks, "wan", &b(626_000), t(10));
+        update(&mut looks, "users", &b(1_250_000), t(10));
+        update(&mut looks, "guests", &b(250_000), t(10));
+        // 0.5 Mbit/s up; down over both inside networks, 1 + 0.2 Mbit/s.
+        assert_eq!(
+            caps_of(&d, "tv", &looks),
+            [
+                Some(20_000_000),
+                Some(5_000_000),
+                Some(1_200_000),
+                Some(500_000)
+            ]
+        );
+        // A rebuilt tree's counter starts again: no rate, not a negative one.
+        update(&mut looks, "wan", &b(10), t(20));
+        assert_eq!(caps_of(&d, "tv", &looks)[3], None);
+        // A class gone from the link is forgotten.
+        update(&mut looks, "wan", &BTreeMap::new(), t(30));
+        assert!(!looks.keys().any(|(l, _)| l == "wan"));
+        assert_eq!(caps_of(&d, "nobody", &looks), [None; 4]);
     }
 
     #[test]

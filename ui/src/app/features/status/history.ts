@@ -92,6 +92,33 @@ export const SPECS: Spec[] = [
     format: (v) => si(v, 'pkt/s'),
     optional: true,
   },
+  {
+    id: 'queue-delay',
+    title: 'WAN queue delay',
+    // The WAN's own CAKE, not a capped device's: the worst recent delay
+    // in each tin, each way (#329).
+    query: () => `max by (direction, tin) (sparewall_cake_peak_delay_seconds{device=""})`,
+    name: (l) => `${l['direction'] ?? '?'}, ${l['tin'] ?? '?'}`,
+    format: (v) => `${(v * 1000).toFixed(v < 0.01 ? 1 : 0)} ms`,
+    optional: true,
+  },
+  {
+    id: 'queue-drops',
+    title: 'WAN queue drops',
+    query: (r) => `sum by (direction) (rate(sparewall_cake_drops_total{device=""}[${r}]))`,
+    name: (l) => l['direction'] ?? '?',
+    format: (v) => si(v, 'pkt/s'),
+    optional: true,
+  },
+  {
+    id: 'caps',
+    title: 'Capped devices',
+    query: (r) =>
+      `sum by (direction, device, address) (rate(sparewall_cap_sent_bytes_total[${r}])) * 8`,
+    name: (l) => `${l['device'] ?? l['address'] ?? '?'}, ${l['direction'] ?? '?'}`,
+    format: (v) => si(v, 'bit/s'),
+    optional: true,
+  },
 ];
 
 interface Matrix {
