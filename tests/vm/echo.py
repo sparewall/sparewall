@@ -60,7 +60,7 @@ elif sys.argv[1] == "bulk":
                 c.sendall(chunk)
         except OSError:
             c.close()
-    s = socket.create_server(("0.0.0.0", 7010))
+    s = socket.create_server(("::", 7010), family=socket.AF_INET6, dualstack_ipv6=True)
     while True:
         c, _ = s.accept()
         threading.Thread(target=pour, args=(c,), daemon=True).start()

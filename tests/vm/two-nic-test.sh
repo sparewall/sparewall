@@ -866,7 +866,7 @@ kill "$bulk" 2>/dev/null || true
 wait "$bulk" 2>/dev/null || true
 ns tisp tc qdisc del dev eth0 root
 
-log "caps: a device held to its rates beside one at full speed, its priorities kept, a network's cap for each device, and all of it removed (#330)"
+log "caps: a device held to its rates beside one at full speed, its priorities kept, a network's cap for each device, over IPv6 too, and all of it removed (#330)"
 ns tisp python3 "$HERE/echo.py" bulk &
 bulk=$!
 ns tisp python3 "$HERE/echo.py" sink &
@@ -936,6 +936,16 @@ capped=$(ns tclient python3 "$HERE/echo.py" drain 198.18.0.1 10 4)
 echo "downloads with the network's 3 Mbit/s cap: ${capped:-?} bytes in 10 s"
 [ -n "$capped" ] && [ "$capped" -gt 2600000 ] && [ "$capped" -lt 4500000 ] \
     || fail "the network's cap didn't hold for the client: ${capped:-?} bytes (about 3750000 expected)"
+# Its IPv6 too, in the same class, by its MAC: learned from the IPv4
+# packets it has sent, then from its first IPv6 packet.
+capped6=$(ns tclient python3 "$HERE/echo.py" drain 2001:db8:ffff::1 10 4)
+echo "IPv6 downloads with the network's 3 Mbit/s cap: ${capped6:-?} bytes in 10 s"
+learned=$(at fw1 'sudo nft list map inet sparewall caps_mac; sudo nft list map inet sparewall caps_6' 2>&1)
+echo "$learned" | grep -qE "$cmac [^,]*: $cls(,| |$)" \
+    || fail "the client's MAC isn't learned in its class $cls: $learned"
+[ -n "$capped6" ] && [ "$capped6" -gt 2600000 ] && [ "$capped6" -lt 4500000 ] \
+    || fail "the network's cap didn't hold for the client's IPv6: ${capped6:-?} bytes (about 3750000 expected)
+$learned"
 tree wan0 && fail "a download-only cap left a tree on the WAN"
 # Removed, the trees go.
 jq -n '{networks: {wan: {cake: null}, lan: {device_cap: null}}, policy: {"lan->wan": {rules: {calls: null}}}}' \

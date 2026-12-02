@@ -10,7 +10,7 @@
 //! every link, so one nft map from address to class serves both
 //! directions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::model::{Cap, Device, Document, NetworkRole};
@@ -198,6 +198,66 @@ pub fn capped(doc: &Document) -> Vec<Capped> {
             push(&mut out, Who::Address(a), vec![name.clone()], rates(c));
         }
     }
+    out
+}
+
+/// How many MACs and IPv6 addresses the maps that carry a `device_cap`
+/// to IPv6 hold: a MAC for each address, and a few IPv6 addresses each
+/// (a host's temporary addresses come and go).
+pub const LEARN_MACS: usize = MAX_CLASSES;
+pub const LEARN_V6: usize = 4 * MAX_CLASSES;
+/// How long a learned MAC or IPv6 address stays after its last packet.
+pub const LEARN_TIMEOUT: &str = "1h";
+
+/// The `device_cap` addresses' classes, for `caps_4`.
+pub fn address_classes(doc: &Document) -> BTreeMap<Ipv4Addr, u16> {
+    capped(doc)
+        .into_iter()
+        .filter_map(|c| match c.who {
+            Who::Address(a) => Some((a, c.minor)),
+            Who::Device(_) => None,
+        })
+        .collect()
+}
+
+/// The classes of the reservations' MACs on networks with a
+/// `device_cap`, lower case: fixed in `caps_mac`, where the others are
+/// learned from the address a MAC sends from.
+pub fn reserved_macs(doc: &Document) -> BTreeMap<String, u16> {
+    let classes = address_classes(doc);
+    let mut out = BTreeMap::new();
+    for (name, net) in &doc.networks {
+        if net.device_cap.is_none() || !is_inside(net.role) {
+            continue;
+        }
+        let Some(d) = doc.dhcp.as_ref().and_then(|d| d.networks.get(name)) else {
+            continue;
+        };
+        for r in d.reservations.values() {
+            if let Some(&m) = classes.get(&r.address) {
+                out.insert(r.mac.to_ascii_lowercase(), m);
+            }
+        }
+    }
+    out
+}
+
+/// The links the hosts of networks with a `device_cap` send from, where
+/// their MACs and IPv6 addresses are learned.
+pub fn device_cap_ifaces(doc: &Document) -> Vec<String> {
+    let mut out: Vec<String> = doc
+        .networks
+        .iter()
+        .filter(|(_, n)| n.device_cap.is_some() && is_inside(n.role))
+        .flat_map(|(name, _)| {
+            doc.network_iface(name)
+                .map(str::to_string)
+                .into_iter()
+                .chain(doc.ipv6_gateway_iface(name))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
     out
 }
 

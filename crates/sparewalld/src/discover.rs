@@ -285,6 +285,106 @@ pub fn moved(states: &[sparewall_api::DeviceState], leases: &[Lease]) -> Vec<(St
     out
 }
 
+/// The learned elements of an nft map (`nft -j list map`), key and class
+/// minor: those with a timeout, not the ones the ruleset fixed.
+pub fn learned_classes(json: &serde_json::Value) -> Vec<(String, u16)> {
+    let elems = json["nftables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o["map"]["elem"].as_array())
+        .flatten();
+    elems
+        .filter_map(|e| {
+            let key = e[0]["elem"]["val"].as_str()?;
+            let minor = e[1].as_str()?.split_once(':')?.1;
+            Some((key.to_string(), u16::from_str_radix(minor, 16).ok()?))
+        })
+        .collect()
+}
+
+/// A `device_cap`'s learned MACs (#330) whose class isn't their lease's
+/// address's any more, and the IPv6 addresses learned in those classes:
+/// to remove, as nft keeps a learned class while the MAC sends, and both
+/// are learned again in the right class from the next packets. A MAC with
+/// no lease in a capped network keeps its class until it expires.
+pub fn caps_moved(
+    classes: &BTreeMap<Ipv4Addr, u16>,
+    leases: &[Lease],
+    macs: &[(String, u16)],
+    v6: &[(String, u16)],
+) -> (Vec<String>, Vec<String>) {
+    let mut stale: BTreeSet<u16> = BTreeSet::new();
+    let mut out_macs = Vec::new();
+    for (mac, class) in macs {
+        let now: BTreeSet<u16> = leases
+            .iter()
+            .filter(|l| l.mac.eq_ignore_ascii_case(mac))
+            .filter_map(|l| classes.get(&l.address).copied())
+            .collect();
+        if !now.is_empty() && !now.contains(class) {
+            stale.insert(*class);
+            out_macs.push(mac.clone());
+        }
+    }
+    let out_v6 = v6
+        .iter()
+        .filter(|(_, c)| stale.contains(c))
+        .map(|(a, _)| a.clone())
+        .collect();
+    (out_macs, out_v6)
+}
+
+async fn nft_map(name: &str) -> Option<serde_json::Value> {
+    let out = tokio::process::Command::new("nft")
+        .args([
+            "-j",
+            "list",
+            "map",
+            "inet",
+            sparewall_render::nft::TABLE,
+            name,
+        ])
+        .output()
+        .await
+        .ok()?;
+    out.status
+        .success()
+        .then(|| serde_json::from_slice(&out.stdout).ok())
+        .flatten()
+}
+
+/// Takes out of `caps_mac` and `caps_6` what [`caps_moved`] finds.
+async fn caps_cleanup(classes: &BTreeMap<Ipv4Addr, u16>, leases: &[Lease]) {
+    let (Some(m), Some(v6)) = (nft_map("caps_mac").await, nft_map("caps_6").await) else {
+        return;
+    };
+    let (macs, addrs) = caps_moved(classes, leases, &learned_classes(&m), &learned_classes(&v6));
+    for (map, keys) in [("caps_mac", macs), ("caps_6", addrs)] {
+        if keys.is_empty() {
+            continue;
+        }
+        let ok = tokio::process::Command::new("nft")
+            .args([
+                "delete",
+                "element",
+                "inet",
+                sparewall_render::nft::TABLE,
+                map,
+                &format!("{{ {} }}", keys.join(", ")),
+            ])
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+        tracing::info!(
+            map,
+            n = keys.len(),
+            ok,
+            "a capped host's address changed: its learned class removed"
+        );
+    }
+}
+
 /// Keeps the `devices` check current: each minute, and after an apply.
 pub async fn devices_loop(
     core: crate::Core,
@@ -300,13 +400,20 @@ pub async fn devices_loop(
             Some(d) => device_states(d).await,
             None => vec![],
         };
-        if !states.is_empty() {
+        let caps = doc
+            .as_ref()
+            .map(sparewall_config::caps::address_classes)
+            .unwrap_or_default();
+        if !states.is_empty() || !caps.is_empty() {
             let csv = tokio::task::spawn_blocking(|| {
                 std::fs::read_to_string(sparewall_config::providers::KEA_LEASES).unwrap_or_default()
             })
             .await
             .unwrap_or_default();
             let leases = leases(&csv, jiff::Timestamp::now().as_second());
+            if !caps.is_empty() {
+                caps_cleanup(&caps, &leases).await;
+            }
             for (set, a) in moved(&states, &leases) {
                 let ok = tokio::process::Command::new("nft")
                     .args([
@@ -461,6 +568,53 @@ mod tests {
 192.0.2.102,aa:bb:cc:dd:ee:03,,3600,2000,1,0,0,declined,1,,0
 192.0.2.103,aa:bb:cc:dd:ee:04,,3600,2000,1,0,0,a&#x2c;b,0,,0
 ";
+
+    #[test]
+    fn a_capped_mac_leased_another_class_is_learned_again() {
+        // As nft 1.1 prints a map: fixed elements bare, learned ones with
+        // their timeout.
+        let m = serde_json::json!({"nftables": [{"metainfo": {}}, {"map": {"name": "caps_mac", "elem": [
+            ["52:54:00:00:00:01", "5343:a"],
+            [{"elem": {"val": "52:54:00:00:00:02", "timeout": 3600, "expires": 10}}, "5343:3"],
+            [{"elem": {"val": "52:54:00:00:00:03", "timeout": 3600, "expires": 10}}, "5343:4"],
+            [{"elem": {"val": "52:54:00:00:00:04", "timeout": 3600, "expires": 10}}, "5343:5"]
+        ]}}]});
+        let macs = learned_classes(&m);
+        assert_eq!(
+            macs,
+            [
+                ("52:54:00:00:00:02".to_string(), 3),
+                ("52:54:00:00:00:03".to_string(), 4),
+                ("52:54:00:00:00:04".to_string(), 5),
+            ]
+        );
+        let v6 = [
+            ("2001:db8::2".to_string(), 3),
+            ("2001:db8::3".to_string(), 4),
+            ("2001:db8::4".to_string(), 5),
+        ];
+        let classes: BTreeMap<Ipv4Addr, u16> = [
+            ("192.0.2.100".parse().unwrap(), 3),
+            ("192.0.2.101".parse().unwrap(), 4),
+            ("192.0.2.102".parse().unwrap(), 6),
+        ]
+        .into_iter()
+        .collect();
+        let lease = |mac: &str, a: &str| Lease {
+            mac: mac.into(),
+            address: a.parse().unwrap(),
+            hostname: None,
+        };
+        // :02 keeps its address; :03 moved to :102's class; :04 has no
+        // lease (it keeps its class until it expires).
+        let leases = [
+            lease("52:54:00:00:00:02", "192.0.2.100"),
+            lease("52:54:00:00:00:03", "192.0.2.102"),
+        ];
+        let (m, a) = caps_moved(&classes, &leases, &macs, &v6);
+        assert_eq!(m, ["52:54:00:00:00:03"]);
+        assert_eq!(a, ["2001:db8::3"]);
+    }
 
     #[test]
     fn active_leases_are_the_last_rows_not_expired_or_released() {
