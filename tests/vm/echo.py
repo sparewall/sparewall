@@ -3,7 +3,8 @@
 #
 #   echo.py server            TCP echo on 7000 (IPv4 and IPv6), a thread
 #                             per connection
-#   echo.py udpserver         UDP echo on 7001
+#   echo.py udpserver [ADDR]  UDP echo on 7001 (bound to ADDR, so the
+#                             replies come from it on a multi-address host)
 #   echo.py client HOST [T]   a line every 0.5 s on one connection,
 #                             printing the count of echoes ("broken" if
 #                             one comes back wrong; T is the read timeout)
@@ -11,6 +12,8 @@
 #   echo.py whoami            TCP on 7002: answers with the address the
 #                             connection came from, then closes
 #   echo.py ask HOST PORT     connect once and print the answer
+#   echo.py udpburst HOST N   N datagrams to HOST's UDP echo, printing the
+#                             replies received
 #   echo.py bulk              TCP on 7010: sends zeros to each connection
 #                             until it closes (a download, #329)
 #   echo.py drain HOST S N    N connections to HOST's bulk port, read for
@@ -32,6 +35,18 @@ elif sys.argv[1] == "whoami":
         c, a = s.accept()
         c.sendall(a[0].encode() + b"\n")
         c.close()
+elif sys.argv[1] == "udpburst":
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(1)
+    got = 0
+    for i in range(int(sys.argv[3])):
+        s.sendto(str(i).encode(), (sys.argv[2], 7001))
+        try:
+            s.recvfrom(64)
+            got += 1
+        except socket.timeout:
+            pass
+    print(got, flush=True)
 elif sys.argv[1] == "bulk":
     def pour(c):
         chunk = bytes(65536)
@@ -69,7 +84,7 @@ elif sys.argv[1] == "ask":
     print(c.makefile().readline().strip(), flush=True)
 elif sys.argv[1] == "udpserver":
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("0.0.0.0", 7001))
+    s.bind((sys.argv[2] if len(sys.argv) > 2 else "0.0.0.0", 7001))
     while True:
         d, a = s.recvfrom(64)
         s.sendto(d, a)

@@ -1566,6 +1566,35 @@ impl Validator<'_> {
                         );
                     }
                 }
+                if r.priority.is_some() {
+                    if r.action != crate::model::Action::Accept {
+                        self.err(
+                            format!("{rp}.priority"),
+                            "a priority is for the connections a rule accepts",
+                        );
+                    }
+                    if from == SELF_ZONE || to == SELF_ZONE {
+                        self.err(
+                            format!("{rp}.priority"),
+                            "priorities apply to forwarded traffic, not to or from the firewall itself",
+                        );
+                    }
+                    // The classes are diffserv4's tins; in another mode
+                    // a class may land elsewhere (diffserv3 has no video
+                    // tin, so AF41 is best effort there).
+                    let tins = doc
+                        .networks
+                        .values()
+                        .filter(|n| n.role == NetworkRole::Wan)
+                        .filter_map(|n| n.cake.as_ref())
+                        .any(|c| c.diffserv == Some(crate::model::Diffserv::Diffserv4));
+                    if !tins {
+                        self.warn(
+                            format!("{rp}.priority"),
+                            "takes its tin only with the WAN's cake on diffserv: diffserv4",
+                        );
+                    }
+                }
                 if to == SELF_ZONE && wan_zone(doc, from) {
                     self.wan_services(&rp, r);
                     self.wan_management(&rp, r);

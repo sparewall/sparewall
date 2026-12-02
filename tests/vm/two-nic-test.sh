@@ -824,6 +824,32 @@ echo "downloads with fairness: hosts: ${many:-?} bytes over 8 connections, ${one
 [ -n "$many" ] && [ -n "$one" ] && [ "$one" -gt 0 ] \
     && awk -v a="$many" -v b="$one" 'BEGIN { r = a / b; exit !(r > 0.6 && r < 1.6) }' \
     || fail "the two hosts didn't share the downloads: ${many:-?} bytes over 8 connections, ${one:-?} over 1"
+# A rule's priority (#329): the connection's packets land in CAKE's voice
+# tin, the uploads' on wan0 and the replies' on swifb (diffserv4: bulk,
+# best effort, video, voice, in that order).
+# Bound to the address the client sends to: unbound, its replies would
+# leave from eth0's address, and match no connection.
+ns tisp python3 "$HERE/echo.py" udpserver 198.18.0.1 &
+udp=$!
+jq -n '{policy: {"lan->wan": {rules: {calls: {order: 40, proto: "udp", dport: 7001,
+                                              priority: "voice", action: "accept"}}}}}' \
+    | at fw1 'cat > /tmp/prio.json'
+at fw1 'sudo sparewall merge -f /tmp/prio.json --confirm 0' >/dev/null
+voice() { # dev: packets CAKE sent in its voice tin
+    at fw1 "tc -s -j qdisc show dev $1 root" | jq '[.[] | select(.kind == "cake") | .tins[3].sent_packets] | first // 0'
+}
+up0=$(voice wan0) down0=$(voice swifb)
+got=$(ns tclient python3 "$HERE/echo.py" udpburst 198.18.0.1 200)
+up1=$(voice wan0) down1=$(voice swifb)
+echo "voice tin: ${got:-?} of 200 echoed; uploads $up0 -> $up1, downloads $down0 -> $down1"
+[ "${got:-0}" -ge 150 ] || fail "the UDP echo answered only ${got:-0} of 200"
+[ $(( up1 - up0 )) -ge 150 ] && [ $(( down1 - down0 )) -ge 150 ] \
+    || fail "a voice rule's traffic didn't land in the voice tin: uploads $up0 -> $up1, downloads $down0 -> $down1
+$(at fw1 'tc -s qdisc show dev wan0 root; tc -s qdisc show dev swifb root' 2>&1)"
+kill "$udp" 2>/dev/null || true
+wait "$udp" 2>/dev/null || true
+jq -n '{policy: {"lan->wan": {rules: {calls: null}}}}' | at fw1 'cat > /tmp/prio.json'
+at fw1 'sudo sparewall merge -f /tmp/prio.json --confirm 0' >/dev/null
 # Removed, what networkd leaves is removed too.
 jq -n '{networks: {wan: {cake: null}}}' | at fw1 'cat > /tmp/cake.json'
 at fw1 'sudo sparewall merge -f /tmp/cake.json --confirm 0' >/dev/null

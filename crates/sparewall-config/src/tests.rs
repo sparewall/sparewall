@@ -3191,3 +3191,53 @@ fn cake_is_checked() {
     ));
     assert_valid(&with(json!({"upload": "40M", "overhead": -4})));
 }
+
+#[test]
+fn priorities_are_checked() {
+    let with = |cake: serde_json::Value, rules: serde_json::Value| {
+        edit(
+            STANDALONE,
+            json!({
+                "networks": {"wan": {"cake": cake}},
+                "policy": {"users->wan": {"rules": rules}, "users->self": {"rules": {
+                    "ping": {"order": 100, "proto": "icmp", "action": "accept"}}}},
+            }),
+        )
+    };
+    let cake = json!({"upload": "40mbit", "download": "400mbit", "diffserv": "diffserv4"});
+    let calls = json!({"calls": {"order": 100, "proto": "udp", "dport": 3478, "priority": "voice", "action": "accept"}});
+    let ok = with(cake.clone(), calls.clone());
+    assert_valid(&ok);
+    assert_eq!(crate::schema::revision(&crate::to_value(&ok)), 10);
+    // Without diffserv4's tins: a warning, not an error.
+    let flat = with(json!({"upload": "40mbit"}), calls);
+    let warns = |d: &Document| {
+        validate(d).iter().any(|i| {
+            i.severity == Severity::Warning
+                && i.message
+                    .contains("takes its tin only with the WAN's cake on diffserv: diffserv4")
+        })
+    };
+    assert!(warns(&flat));
+    assert!(!warns(&ok));
+    // diffserv3 has no video tin: a warning there too.
+    let video = json!({"v": {"order": 100, "proto": "udp", "dport": 5000, "priority": "video", "action": "accept"}});
+    assert!(warns(&with(
+        json!({"upload": "40mbit", "diffserv": "diffserv3"}),
+        video.clone()
+    )));
+    assert!(!warns(&with(cake.clone(), video)));
+    assert!(has_error(
+        &with(
+            cake.clone(),
+            json!({"x": {"order": 100, "priority": "bulk", "action": "drop"}})
+        ),
+        "policy.'users->wan'.rules.x.priority: a priority is for the connections a rule accepts"
+    ));
+    let to_self = edit(
+        &serde_json::to_string(&crate::to_value(&ok)).unwrap(),
+        json!({"policy": {"users->self": {"rules": {
+            "ssh": {"order": 300, "proto": "tcp", "dport": 22, "priority": "voice", "action": "accept"}}}}}),
+    );
+    assert!(has_error(&to_self, "priorities apply to forwarded traffic"));
+}
