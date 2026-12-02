@@ -830,7 +830,10 @@ unshaped() {
     ! at fw1 'tc qdisc show dev wan0' | grep -qE 'qdisc (cake|ingress)' \
         && ! at fw1 'ip link show dev swifb' >/dev/null 2>&1
 }
-wait_for 30 "the WAN's CAKE, its redirect and the IFB to go" unshaped
+for _ in $(seq 1 10); do unshaped && break; sleep 3; done
+unshaped || fail "the WAN's shaping is still there once removed:
+$(at fw1 'tc qdisc show dev wan0; tc filter show dev wan0 ingress; ip -br link show dev swifb' 2>&1)
+$(at fw1 'sudo journalctl -u sparewalld -g shaping --no-pager -n 20' 2>&1)"
 at fw1 'sudo sparewall health -v' | grep -q '^ *shaping' && fail "a shaping check without shaping"
 kill "$bulk" 2>/dev/null || true
 wait "$bulk" 2>/dev/null || true

@@ -225,9 +225,11 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
             let mut error = None;
             match look(&want.link).await {
                 Ok(before) => {
-                    for cmd in steps(want, &before, changed) {
-                        if let Err(e) = run(&cmd).await {
-                            tracing::warn!(error = %e, "couldn't set the WAN's shaping");
+                    let todo = steps(want, &before, changed);
+                    for cmd in &todo {
+                        tracing::info!("shaping: {}", cmd.join(" "));
+                        if let Err(e) = run(cmd).await {
+                            tracing::warn!("couldn't set the WAN's shaping: {e}");
                             error = Some(e);
                             break;
                         }
@@ -235,8 +237,11 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
                     if error.is_none() {
                         last = Some(want.clone());
                     }
+                    // Clean once a round finds nothing to remove: right
+                    // after an apply, networkd may still be reloading,
+                    // and put back what this round took off.
                     let idle = want.download.is_none() && !want.upload;
-                    clean = (idle && error.is_none()).then(|| want.clone());
+                    clean = (idle && todo.is_empty()).then(|| want.clone());
                     let after = look(&want.link).await.unwrap_or_default();
                     checks = assess(want, &after, error.as_deref());
                 }
