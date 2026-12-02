@@ -499,6 +499,13 @@ pub struct Cake {
     /// `upload`'s old name, still accepted. A `cake` has one or the other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bandwidth: Option<String>,
+    /// The rate downloads are shaped at, a little under what the link
+    /// delivers without the shaper, in the same units as `upload`.
+    /// Downloads go through an IFB (`swifb`) with CAKE in its ingress
+    /// mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 10))]
+    pub download: Option<String>,
     /// How the link frames each packet, so the shaper counts what the
     /// link carries: `ethernet` (the default), `docsis` (cable),
     /// `pppoe-ptm` and `bridged-ptm` (VDSL2), `pppoe-vcmux` and

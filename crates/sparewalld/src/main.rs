@@ -33,6 +33,7 @@ mod scheduled;
 mod seed;
 mod selinux;
 mod service;
+mod shaping;
 mod tools;
 mod tunnels;
 mod update;
@@ -577,6 +578,7 @@ fn run(args: Args) -> Result<(), String> {
                 ntp_nts::ntp_nts_loop(core.clone(), tx.clone()).await
             } => Ok(()),
             () = scheduled::schedules_loop(core.clone(), tx.clone()) => Ok(()),
+            () = shaping::shaping_loop(core.clone(), tx.clone()) => Ok(()),
             () = async {
                 // A fake system has no WireGuard interfaces.
                 if args.fake_system {

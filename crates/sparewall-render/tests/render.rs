@@ -3036,6 +3036,7 @@ fn cake_sets_each_option_defaults_too() {
         cake_lines(&r),
         [
             "Parent=root",
+            "Handle=5357",
             "Bandwidth=900M",
             "OverheadBytes=38",
             "MPUBytes=84",
@@ -3051,6 +3052,7 @@ fn cake_sets_each_option_defaults_too() {
         cake_lines(&r),
         [
             "Parent=root",
+            "Handle=5357",
             "Bandwidth=40M",
             "OverheadBytes=30",
             "CompensationMode=ptm",
@@ -3063,4 +3065,22 @@ fn cake_sets_each_option_defaults_too() {
     assert!(cake_lines(&r).contains(&"OverheadBytes=44".to_string()));
     assert!(cake_lines(&r).contains(&"Bandwidth=1500K".to_string()));
     assert!(cake_lines(&r).contains(&"CompensationMode=none".to_string()));
+}
+
+#[test]
+fn downloads_go_through_an_ifb() {
+    let r = cake_wan(serde_json::json!({"download": "400mbit"}));
+    // No upload rate: no CAKE on the WAN's egress.
+    assert!(!wan_network(&r).contains("[CAKE]"), "{}", wan_network(&r));
+    let nd = &r.files["network/40-sparewall-swifb.netdev"];
+    assert!(nd.contains("Name=swifb") && nd.contains("Kind=ifb"), "{nd}");
+    let nn = &r.files["network/40-sparewall-swifb.network"];
+    assert!(nn.contains("ActivationPolicy=up"), "{nn}");
+    assert!(nn.contains("LinkLocalAddressing=no"), "{nn}");
+    // Uploads only: no IFB.
+    let r = cake_wan(serde_json::json!({"upload": "40mbit"}));
+    assert!(!r.files.keys().any(|k| k.contains("swifb")));
+    let r = cake_wan(serde_json::json!({"upload": "40mbit", "download": "400mbit"}));
+    assert!(wan_network(&r).contains("Bandwidth=40M"));
+    assert!(r.files.contains_key("network/40-sparewall-swifb.netdev"));
 }

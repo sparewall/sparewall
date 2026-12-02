@@ -522,6 +522,14 @@
             "description": "Priority tins by DSCP: `besteffort` (the default, one tin, DSCP\nignored), `diffserv3`, `diffserv4` (bulk, best effort, video,\nvoice) or `diffserv8`.",
             "x-since": 10
           },
+          "download": {
+            "description": "The rate downloads are shaped at, a little under what the link\ndelivers without the shaper, in the same units as `upload`.\nDownloads go through an IFB (`swifb`) with CAKE in its ingress\nmode.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-since": 10
+          },
           "fairness": {
             "anyOf": [
               {

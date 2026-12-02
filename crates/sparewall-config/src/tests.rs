@@ -3172,7 +3172,14 @@ fn cake_is_checked() {
     ));
     assert!(has_error(
         &with(json!({"diffserv": "diffserv4"})),
-        "networks.wan.cake: needs an upload rate"
+        "networks.wan.cake: needs a rate: upload, download or both"
+    ));
+    let down = with(json!({"download": "400mbit"}));
+    assert_valid(&down);
+    assert_eq!(crate::schema::revision(&crate::to_value(&down)), 10);
+    assert!(has_error(
+        &with(json!({"download": "fast"})),
+        "networks.wan.cake.download: \"fast\" isn't a rate"
     ));
     assert!(has_error(
         &with(json!({"upload": "40 megs"})),

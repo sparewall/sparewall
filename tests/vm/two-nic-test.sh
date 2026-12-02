@@ -769,20 +769,76 @@ jq -n '{timezone: null, schedules: null, policy: {"lan->wan": {rules: {bedtime: 
 at fw1 'sudo sparewall merge -f /tmp/sch.json --confirm 0' >/dev/null
 [ "$(at fw1 'timedatectl show --property=Timezone --value')" = UTC ] || fail "the node didn't go back to UTC"
 
-log "CAKE on the WAN takes each option networkd renders (#329)"
-jq -n '{networks: {wan: {cake: {upload: "40mbit", overhead: "docsis", fairness: "hosts", diffserv: "diffserv4"}}}}' \
+log "CAKE: uploads and downloads shaped, latency under load bounded, and all of it removed (#329)"
+# The ISP's side of the WAN as a slow link with a deep buffer: 20 Mbit/s,
+# up to 300 ms queued. Unshaped, a download fills that buffer and every
+# other packet waits behind it (bufferbloat). Shaped just under the rate,
+# the queue stays in CAKE, which keeps it short.
+ns tisp tc qdisc replace dev eth0 root tbf rate 20mbit burst 32k latency 300ms
+ns tisp python3 "$HERE/echo.py" bulk &
+bulk=$!
+sleep 1
+under_load() { # the average ping, in ms, from the client while it downloads
+    ns tclient python3 "$HERE/echo.py" drain 198.18.0.1 12 4 >/dev/null &
+    local d=$!
+    sleep 4
+    ns tclient ping -c 30 -i 0.2 -W 2 198.18.0.1 | awk -F/ '/^rtt/ {printf "%d\n", $5}'
+    wait "$d" || true
+}
+bloat=$(under_load)
+[ -n "$bloat" ] && [ "$bloat" -ge 100 ] \
+    || fail "the harness's slow link didn't bloat (ping under load ${bloat:-?} ms): the test proves nothing"
+jq -n '{networks: {wan: {cake: {upload: "40mbit", download: "16mbit", overhead: "docsis",
+                                fairness: "hosts", diffserv: "diffserv4"}}}}' \
     | at fw1 'cat > /tmp/cake.json'
 at fw1 'sudo sparewall merge -f /tmp/cake.json --confirm 0' >/dev/null
-cake_has() { at fw1 'tc qdisc show dev wan0 root' | grep -q "$1"; }
-wait_for 30 "CAKE on wan0" cake_has 'qdisc cake .*bandwidth 40Mbit'
+shaping_ok() { at fw1 'sudo sparewall health -v' | grep -q 'shaping *ok *downloads shaped at 16mbit'; }
+wait_for 60 "the shaping check to say downloads are shaped" shaping_ok
 q=$(at fw1 'tc qdisc show dev wan0 root')
-for want in 'diffserv4' 'dual-srchost' ' nat ' 'overhead 18' 'mpu 64' 'noatm'; do
-    grep -q -- "$want" <<<"$q" || fail "the WAN's CAKE lacks \"$want\": $q"
+for want in 'qdisc cake 5357: root' 'bandwidth 40Mbit' 'diffserv4' 'dual-srchost' ' nat ' 'overhead 18' 'mpu 64' 'noatm'; do
+    grep -q -- "$want" <<<"$q" || fail "the WAN's uploads' CAKE lacks \"$want\": $q"
 done
+q=$(at fw1 'tc qdisc show dev swifb root')
+for want in 'bandwidth 16Mbit' ' ingress' 'diffserv4' 'dual-dsthost' ' nat ' 'overhead 18'; do
+    grep -q -- "$want" <<<"$q" || fail "the downloads' CAKE lacks \"$want\": $q"
+done
+at fw1 'tc filter show dev wan0 ingress' | grep -q 'Egress Redirect to device swifb' \
+    || fail "no redirect to swifb: $(at fw1 'tc filter show dev wan0 ingress')"
+echo "the redirect, as tc -j reports it: $(at fw1 'tc -j filter show dev wan0 ingress')"
+shaped=$(under_load)
+echo "ping under load: ${bloat} ms unshaped, ${shaped:-?} ms shaped"
+[ -n "$shaped" ] && [ "$shaped" -lt 60 ] && [ "$shaped" -lt $(( bloat / 3 )) ] \
+    || fail "shaping didn't bound the latency under load: ${bloat} ms unshaped, ${shaped:-?} ms shaped"
+# fairness: hosts: a host with eight downloads and one with one share
+# the link about equally (CAKE finds each inside host behind the NAT).
+ns tother ip route replace default via 192.168.1.2
+ns tclient python3 "$HERE/echo.py" drain 198.18.0.1 12 8 > "$WORK/many.txt" &
+m=$!
+ns tother python3 "$HERE/echo.py" drain 198.18.0.1 12 1 > "$WORK/one.txt" &
+o=$!
+wait "$m" || true
+wait "$o" || true
+ns tother ip route del default
+many=$(cat "$WORK/many.txt") one=$(cat "$WORK/one.txt")
+echo "downloads with fairness: hosts: ${many:-?} bytes over 8 connections, ${one:-?} over 1"
+[ -n "$many" ] && [ -n "$one" ] && [ "$one" -gt 0 ] \
+    && awk -v a="$many" -v b="$one" 'BEGIN { r = a / b; exit !(r > 0.6 && r < 1.6) }' \
+    || fail "the two hosts didn't share the downloads: ${many:-?} bytes over 8 connections, ${one:-?} over 1"
+# Removed, what networkd leaves is removed too.
 jq -n '{networks: {wan: {cake: null}}}' | at fw1 'cat > /tmp/cake.json'
 at fw1 'sudo sparewall merge -f /tmp/cake.json --confirm 0' >/dev/null
-sleep 3
-echo "after removing cake: $(at fw1 'tc qdisc show dev wan0 root')"
+unshaped() {
+    ! at fw1 'tc qdisc show dev wan0' | grep -qE 'qdisc (cake|ingress)' \
+        && ! at fw1 'ip link show dev swifb' >/dev/null 2>&1
+}
+for _ in $(seq 1 10); do unshaped && break; sleep 3; done
+unshaped || fail "the WAN's shaping is still there once removed:
+$(at fw1 'tc qdisc show dev wan0; tc filter show dev wan0 ingress; ip -br link show dev swifb' 2>&1)
+$(at fw1 'sudo journalctl -u sparewalld -g shaping --no-pager -n 20' 2>&1)"
+at fw1 'sudo sparewall health -v' | grep -q '^ *shaping' && fail "a shaping check without shaping"
+kill "$bulk" 2>/dev/null || true
+wait "$bulk" 2>/dev/null || true
+ns tisp tc qdisc del dev eth0 root
 
 log "a rule names a host by its suffix in the delegated prefix (#245)"
 # The client is also a server at ::20 in the LAN's /64, an address it

@@ -286,6 +286,8 @@ allow sparewalld_t motd_var_run_t:file { create getattr open write setattr unlin
 
 # Kernel state: net sysctls, sysfs, network namespaces.
 kernel_rw_net_sysctls(sparewalld_t)
+# tc, for the WAN's shaping (#329), reads /proc/net (its psched timing).
+kernel_read_network_state(sparewalld_t)
 allow sparewalld_t sysfs_t:file { open write };
 allow sparewalld_t nsfs_t:file getattr;
 # The loginuid of an admin's CLI process, to record who made a change.

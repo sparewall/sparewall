@@ -78,7 +78,7 @@ back to one of them keeps its configuration.
 | 7 | `dns.intercept`, `dns.filters`, `dns.dynamic`, `provider_options` | 0.8.0 |
 | 8 | `dns.tls_forwarders`, `dns.tls_ca`, `ntp.nts`, `ntp.nts_ca`, `blocklists` | 0.9.0 |
 | 9 | `devices` | 0.10.0 |
-| 10 | `timezone`, `schedules`; `cake`'s `upload`, `overhead`, `fairness` and `diffserv` | 0.11.0 |
+| 10 | `timezone`, `schedules`; `cake`'s `upload`, `download`, `overhead`, `fairness` and `diffserv` | 0.11.0 |
 
 In a pair, a change, rollback included, that needs a newer revision than
 the peer reads is refused until the peer is upgraded: each node reports
@@ -692,24 +692,31 @@ The firewall's input policy is drop, so from the WAN it answers only:
 
 ## Queue management
 
-A WAN's `cake` shapes its uploads with CAKE, so a full upload doesn't fill the modem's buffer and add its delay to everything else (bufferbloat):
+A WAN's `cake` shapes its uploads and downloads with CAKE, so a full upload or download doesn't fill a buffer at the modem or the ISP and add its delay to everything else (bufferbloat):
 
 ```yaml
 networks:
   wan:
     cake:
       upload: 38mbit       # a little under the link's own rate
+      download: 360mbit    # the same for downloads
       overhead: docsis     # how the link frames packets
       fairness: hosts      # each inside host its share first
       diffserv: diffserv4  # priority tins, by DSCP
 ```
 
 - **`upload`:** the rate, in bits per second with `k`, `m` or `g` (units of 1000): `38mbit`, `900M`, `1gbit`. Measure the upload without the shaper, at a quiet time, and set about 90% of it: the shaper has to be the narrowest point to control the queue. Then load the link (an upload and a ping at once) and lower it until the ping stays low. `bandwidth` is `upload`'s old name, and still works, but a `cake` can't have both.
+- **`download`:** the same for downloads, measured the same way. Downloads arrive already queued at the ISP, so the shaper has to sit below their rate to move the queue here: start at about 90% and lower it if the ping still climbs during a download. A `cake` needs `upload`, `download` or both.
 - **`overhead`:** what the link adds to each packet, so the shaper counts what the link carries. `ethernet` (the default: 38 bytes, at least 84) suits fibre and Ethernet hand-offs; `docsis` for cable; `pppoe-ptm` (VDSL2 with PPPoE) or `bridged-ptm` (VDSL2 without); `pppoe-vcmux` or `pppoa-llc` for ADSL; or a number of bytes (-64 to 256). Too little overhead lets the queue build at the modem again on small packets.
 - **`fairness`:** `flows` (the default) shares the upload between connections, so a host with many takes more; `hosts` shares it between inside hosts first, then between each host's connections. CAKE finds the inside host behind the source NAT through connection tracking.
 - **`diffserv`:** `besteffort` (the default) puts everything in one tin and ignores DSCP; `diffserv3`, `diffserv4` (bulk, best effort, video, voice) and `diffserv8` give packets marked with those DSCP values their own tins.
 - **Each option is set,** defaults included, so CAKE doesn't fall back on the kernel's own (which isolates by both hosts, uses three tins, and adds no overhead). networkd reads a rate only with `K`, `M` or `G`, so Sparewall writes it that way, whatever unit the document uses (#329).
-- **Downloads** aren't shaped yet; that, and a rule's `priority`, come next (#329).
+- **How downloads are shaped:** the WAN's incoming packets are redirected to an IFB, `swifb`, before the firewall sees them, and CAKE on it shapes in its `ingress` mode, which counts what it drops against the rate. With `fairness: hosts`, CAKE finds the inside host each download is for through connection tracking. sparewalld sets the redirect and the IFB's CAKE, which networkd can't, and checks them every 10 seconds, so a link networkd reconfigures is shaped again within that.
+- **Health:** the `shaping` check says the downloads are shaped, and is degraded while the IFB, the redirect or its CAKE is missing; downloads are then unshaped. It never blocks a failover or a scheduled upgrade.
+- **Removing** a `cake`, or its `download` or `upload`, removes what it set: sparewalld takes off the CAKE, the redirect and the IFB, which networkd would leave in place. It knows the uploads' CAKE by its handle, `5357:`, and leaves any other root qdisc alone.
+- **In a pair,** both nodes shape the same way, on the WAN's own link (under the virtual MAC's), and only the master's carries traffic. Queues hold only a moment's packets, so a failover moves nothing.
+- **CPU:** CAKE costs CPU, and shaping downloads roughly doubles it. A small box may not shape a fast link at its full rate; watch the CPU during a speed test.
+- A rule's `priority` comes next (#329).
 
 ## Devices
 
@@ -1670,7 +1677,7 @@ there, starts the upgrade. It skips the window, and records why, unless:
 - health is `ok`, counting only the checks that bear on the node's
   fitness (#452). A degraded `blocklists`, `dns-filters`, `devices`,
   `tls`, `ddns`, `backup`, `upgrade`, `selinux`, `services` (degraded
-  only for the web UI and metrics units), `reach`, `ntp-nts`, `schedules`,
+  only for the web UI and metrics units), `reach`, `ntp-nts`, `schedules`, `shaping`,
   `log-forwarding` or `seed` doesn't skip a window: an outside
   service's answer, the peer's fault seen from here, or, for SELinux
   denials, a condition the upgrade may be what fixes. A failed check

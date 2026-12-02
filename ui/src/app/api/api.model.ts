@@ -164,6 +164,11 @@ export interface Schemas {
      * ignored), `diffserv3`, `diffserv4` (bulk, best effort, video,
      * voice) or `diffserv8`. */
     "diffserv"?: Schemas["Document.Diffserv"] | null;
+    /** The rate downloads are shaped at, a little under what the link
+     * delivers without the shaper, in the same units as `upload`.
+     * Downloads go through an IFB (`swifb`) with CAKE in its ingress
+     * mode. */
+    "download"?: string | null;
     /** What shares the link fairly: `flows` (the default), each
      * connection; or `hosts`, each inside host first, then its
      * connections, so one device's many downloads can't starve the rest. */
