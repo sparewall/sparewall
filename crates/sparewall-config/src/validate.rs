@@ -1553,6 +1553,15 @@ impl Validator<'_> {
                             "schedules apply to forwarded traffic, not to or from the firewall itself",
                         );
                     }
+                    // A cutting rule marks what it would catch, and its
+                    // limit's state is the rule line's, not the mark's:
+                    // connections under the limit would be cut too.
+                    if r.limit.is_some() && r.action != crate::model::Action::Accept {
+                        self.err(
+                            format!("{rp}.limit"),
+                            "a rule that drops or rejects on a schedule can't have a limit",
+                        );
+                    }
                 }
                 if to == SELF_ZONE && wan_zone(doc, from) {
                     self.wan_services(&rp, r);

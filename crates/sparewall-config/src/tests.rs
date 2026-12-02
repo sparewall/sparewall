@@ -3130,6 +3130,15 @@ fn scheduled_rules_are_checked() {
             "ssh-at-night": {"order": 300, "proto": "tcp", "dport": 22, "schedule": "bedtime", "action": "drop"}}}}}),
     );
     assert!(has_error(&to_self, "schedules apply to forwarded traffic"));
+    assert!(has_error(
+        &with(
+            json!({"x": {"order": 100, "schedule": "bedtime", "limit": "10/second", "action": "drop"}})
+        ),
+        "policy.'users->wan'.rules.x.limit: a rule that drops or rejects on a schedule can't have a limit"
+    ));
+    assert_valid(&with(
+        json!({"x": {"order": 100, "schedule": "bedtime", "limit": "10/second", "action": "accept"}}),
+    ));
     let many: serde_json::Map<String, serde_json::Value> = (0..17)
         .map(|i| {
             (
