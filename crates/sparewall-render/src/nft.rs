@@ -337,12 +337,28 @@ fn priority_chain(doc: &Document) -> String {
 /// to its device's HTB class, with `meta priority`, which HTB takes as
 /// the class. Downloads by the destination on an inside network's link,
 /// uploads by the source on the WAN's, before the source NAT. A
-/// network's `device_cap` by the address's class in `caps_4`; then a
-/// named device's own cap, through its sets, in its place, both ways: a
-/// named device capped one way only goes to the default class the other,
-/// not to its address's. Anything else goes to the tree's default class.
-fn caps_chain(doc: &Document, sets: &mut String) -> String {
-    use sparewall_config::caps::{DEFAULT_MINOR, Who, capped, classid, trees};
+/// network's `device_cap` by the address's class in `caps_4`, or for
+/// IPv6 in `caps_6`; then a named device's own cap, through its sets, in
+/// its place, both ways: a named device capped one way only goes to the
+/// default class the other, not to its address's. Anything else goes to
+/// the tree's default class.
+///
+/// A `device_cap` host's IPv6 addresses share its IPv4 address's class,
+/// by its MAC: `learn_caps`, in prerouting, puts a MAC sending from a
+/// capped IPv4 address in `caps_mac` with the address's class (a
+/// reservation's MAC is there from the start), and an IPv6 address a MAC
+/// in `caps_mac` sends from in `caps_6` with the MAC's class. Each stays
+/// an hour after its last packet; a MAC's IPv6 packets keep it too, so a
+/// host that stops sending IPv4 stays capped. `meta priority` carries the class from
+/// the lookup to the update, and is cleared after. A learned class isn't
+/// replaced by the next packet: sparewalld takes a MAC out once DHCP has
+/// leased it an address of another class, and its IPv6 addresses with it.
+/// A host that has sent nothing over IPv4 yet isn't capped over IPv6.
+fn caps_chain(doc: &Document, sc: &mut Script) -> String {
+    use sparewall_config::caps::{
+        DEFAULT_MINOR, LEARN_MACS, LEARN_TIMEOUT, LEARN_V6, Who, capped, classid,
+        device_cap_ifaces, reserved_macs, trees,
+    };
     let caps = capped(doc);
     let addrs: Vec<String> = caps
         .iter()
@@ -353,11 +369,48 @@ fn caps_chain(doc: &Document, sets: &mut String) -> String {
         .collect();
     if !addrs.is_empty() {
         writeln!(
-            sets,
+            sc.sets,
             "\tmap caps_4 {{\n\t\ttype ipv4_addr : classid\n\t\telements = {{ {} }}\n\t}}",
             addrs.join(", ")
         )
         .unwrap();
+        let reserved: Vec<String> = reserved_macs(doc)
+            .into_iter()
+            .map(|(mac, m)| format!("{mac} : {}", classid(m)))
+            .collect();
+        write!(
+            sc.sets,
+            "\tmap caps_mac {{\n\t\ttype ether_addr : classid\n\t\tsize {}\n\t\tflags dynamic,timeout\n",
+            LEARN_MACS + reserved.len()
+        )
+        .unwrap();
+        if !reserved.is_empty() {
+            writeln!(sc.sets, "\t\telements = {{ {} }}", reserved.join(", ")).unwrap();
+        }
+        sc.sets.push_str("\t}\n");
+        writeln!(
+            sc.sets,
+            "\tmap caps_6 {{\n\t\ttype ipv6_addr : classid\n\t\tsize {LEARN_V6}\n\t\tflags dynamic,timeout\n\t}}"
+        )
+        .unwrap();
+        let ifaces = device_cap_ifaces(doc);
+        if !ifaces.is_empty() {
+            let ifs = ifset(&ifaces);
+            sc.chain(
+                "learn_caps",
+                format!(
+                    "type filter hook prerouting priority mangle; policy accept;\n\
+                     iifname {ifs} meta priority set ip saddr map @caps_4 \
+                     update @caps_mac {{ ether saddr timeout {LEARN_TIMEOUT} : meta priority }} \
+                     meta priority set 0\n\
+                     iifname {ifs} ip6 saddr != {{ ::, fe80::/10 }} \
+                     meta priority set ether saddr map @caps_mac \
+                     update @caps_mac {{ ether saddr timeout {LEARN_TIMEOUT} : meta priority }} \
+                     update @caps_6 {{ ip6 saddr timeout {LEARN_TIMEOUT} : meta priority }} \
+                     meta priority set 0\n"
+                ),
+            );
+        }
     }
     let mut out = String::new();
     for t in trees(doc) {
@@ -384,6 +437,7 @@ fn caps_chain(doc: &Document, sets: &mut String) -> String {
         let mapped = caps.iter().any(|c| minors.contains(&c.minor) && !c.named());
         if mapped {
             writeln!(out, "oifname {ifs} meta priority set ip {dir} map @caps_4").unwrap();
+            writeln!(out, "oifname {ifs} meta priority set ip6 {dir} map @caps_6").unwrap();
         }
         for c in &caps {
             if let Who::Device(name) = &c.who {
@@ -1506,7 +1560,7 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
         );
     }
 
-    let caps = caps_chain(doc, &mut sc.sets);
+    let caps = caps_chain(doc, &mut sc);
     if !caps.is_empty() {
         sc.chain(
             "caps",

@@ -3256,6 +3256,31 @@ fn caps_build_trees_and_classify() {
         script.contains("type ipv4_addr : classid\n\t\telements = { 192.168.1.10 : 5343:4, 192.168.1.100 : 5343:5,"),
         "{script}"
     );
+    // IPv6 by MAC: the reservation's from the start, the rest learned.
+    assert!(
+        script.contains(
+            "map caps_mac {\n\t\ttype ether_addr : classid\n\t\tsize 4097\n\t\tflags dynamic,timeout\n\t\telements = { 52:54:00:12:34:10 : 5343:4 }\n\t}"
+        ),
+        "{script}"
+    );
+    assert!(script.contains("map caps_6 {\n\t\ttype ipv6_addr : classid\n\t\tsize 16384\n"));
+    let at = script
+        .find("chain learn_caps {")
+        .expect("a learn_caps chain");
+    let chain = &script[at..at + script[at..].find("\n\t}").unwrap()];
+    let lines: Vec<&str> = chain.lines().skip(1).map(str::trim).collect();
+    assert_eq!(
+        lines,
+        [
+            "type filter hook prerouting priority mangle; policy accept;",
+            "iifname \"lan0\" meta priority set ip saddr map @caps_4 \
+             update @caps_mac { ether saddr timeout 1h : meta priority } meta priority set 0",
+            "iifname \"lan0\" ip6 saddr != { ::, fe80::/10 } \
+             meta priority set ether saddr map @caps_mac \
+             update @caps_mac { ether saddr timeout 1h : meta priority } \
+             update @caps_6 { ip6 saddr timeout 1h : meta priority } meta priority set 0",
+        ]
+    );
     let at = script.find("chain caps {").expect("a caps chain");
     let chain = &script[at..at + script[at..].find("\n\t}").unwrap()];
     let lines: Vec<&str> = chain.lines().skip(1).map(str::trim).collect();
@@ -3264,9 +3289,11 @@ fn caps_build_trees_and_classify() {
         [
             "type filter hook postrouting priority mangle; policy accept;",
             "oifname \"lan0\" meta priority set ip daddr map @caps_4",
+            "oifname \"lan0\" meta priority set ip6 daddr map @caps_6",
             "oifname \"lan0\" ip daddr @dev_tablet_4 meta priority set 5343:3",
             "oifname \"lan0\" ip6 daddr @dev_tablet_6 meta priority set 5343:3",
             "oifname \"wan0\" meta priority set ip saddr map @caps_4",
+            "oifname \"wan0\" meta priority set ip6 saddr map @caps_6",
             "oifname \"wan0\" ip saddr @dev_tablet_4 meta priority set 5343:3",
             "oifname \"wan0\" ip6 saddr @dev_tablet_6 meta priority set 5343:3",
         ]
