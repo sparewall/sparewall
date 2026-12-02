@@ -576,9 +576,10 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
                             error = Some(e);
                         }
                     }
-                    if error.is_none() {
-                        last = Some(want.clone());
-                    }
+                    // After a failure nothing counts as set: a batch that
+                    // stopped partway may have put back a tree's shape with
+                    // its old rates, so the next round sets it all again.
+                    last = error.is_none().then(|| want.clone());
                     // Clean once a round finds nothing to remove: right
                     // after an apply, networkd may still be reloading,
                     // and put back what this round took off.
