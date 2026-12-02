@@ -17,7 +17,9 @@ use serde_json::Value;
 use sparewall_config::Document;
 use sparewall_config::caps;
 use sparewall_config::model::NetworkRole;
-use sparewall_config::qos::{DSCP_MARK, DSCP_SET, IFB_IFACE, UPLOAD_HANDLE, download_args};
+use sparewall_config::qos::{
+    DSCP_MARK, DSCP_SET, IFB_IFACE, UPLOAD_HANDLE, download_args, upload_args,
+};
 use sparewall_core::{Check, Level};
 use tokio::sync::broadcast;
 
@@ -35,6 +37,9 @@ pub struct Wanted {
     pub download: Option<Vec<String>>,
     /// Whether networkd puts CAKE on the link's uploads.
     pub upload: bool,
+    /// CAKE's arguments for them, for when it's missing: where a tree of
+    /// caps was, which networkd doesn't replace once it's gone.
+    pub upload_args: Option<Vec<String>>,
     /// The download rate as written, for health.
     pub rate: Option<String>,
     /// The links that may hold a tree of caps, and those that should
@@ -64,6 +69,7 @@ pub fn wanted(doc: &Document) -> Option<Wanted> {
         link,
         download: cake.and_then(download_args),
         upload: cake.is_some_and(|c| c.upload().is_some()),
+        upload_args: cake.and_then(upload_args),
         rate: cake.and_then(|c| c.download.clone()),
         links,
         trees: caps::trees(doc)
@@ -254,23 +260,60 @@ pub fn steps(want: &Wanted, seen: &Seen, changed: bool) -> Vec<Vec<String>> {
         }
     }
     if !want.upload && seen.root_cake {
-        out.push(v(&["tc", "qdisc", "del", "dev", link, "root"]));
+        let h = format!("{UPLOAD_HANDLE:x}:");
+        out.push(v(&[
+            "tc", "qdisc", "del", "dev", link, "root", "handle", &h,
+        ]));
     }
+    let handle = format!("{:x}:", caps::HANDLE);
     for l in seen.trees.iter().filter(|l| !want.trees.contains(l)) {
-        out.push(v(&["tc", "qdisc", "del", "dev", l, "root"]));
+        // Only the tree: the kernel refuses a handle that isn't the root's
+        // any more, as when networkd has put its own qdisc there since.
+        // On the WAN with uploads to shape, their CAKE in its place.
+        if *l != link || want.upload_args.is_none() {
+            out.push(v(&[
+                "tc", "qdisc", "del", "dev", l, "root", "handle", &handle,
+            ]));
+        }
+    }
+    if let Some(args) = uploads_missing(want, seen) {
+        let mut c = v(&["tc", "qdisc", "replace", "dev", link, "root", "handle"]);
+        c.push(format!("{UPLOAD_HANDLE:x}:"));
+        c.extend(args.iter().cloned());
+        out.push(c);
     }
     out
 }
 
+/// The uploads' CAKE, when the WAN should have it at its root and hasn't:
+/// not under a tree of caps, which takes the root instead.
+fn uploads_missing<'a>(want: &'a Wanted, seen: &Seen) -> Option<&'a Vec<String>> {
+    want.upload_args
+        .as_ref()
+        .filter(|_| !want.trees.contains(&want.link) && !seen.root_cake)
+}
+
 /// Health while downloads are to be shaped.
 pub fn assess(want: &Wanted, seen: &Seen, error: Option<&str>) -> Vec<Check> {
+    let up = uploads_missing(want, seen).is_some();
     let Some(rate) = &want.rate else {
-        return vec![];
+        // Uploads only: a check only while their CAKE is missing.
+        return if up {
+            let why = error.map(|e| format!(": {e}")).unwrap_or_default();
+            vec![Check::new(
+                CHECK,
+                Level::Degraded,
+                format!("uploads aren't shaped, missing the uploads' CAKE{why}"),
+            )]
+        } else {
+            vec![]
+        };
     };
     let missing: Vec<&str> = [
         (!seen.ifb, "the IFB"),
         (!(seen.ingress && seen.redirect), "the redirect to it"),
         (seen.ifb && !seen.ifb_cake, "its CAKE"),
+        (up, "the uploads' CAKE"),
     ]
     .into_iter()
     .filter_map(|(m, what)| m.then_some(what))
@@ -423,6 +466,8 @@ mod tests {
                 ]
             }),
             upload,
+            upload_args: upload
+                .then(|| vec!["cake".into(), "bandwidth".into(), "40000000bit".into()]),
             rate: download.then(|| "400mbit".into()),
             links: vec!["lan0".into(), "wan0".into()],
             trees: vec![],
@@ -485,7 +530,34 @@ mod tests {
         let mut w = want(false, false);
         w.trees = vec!["wan0".into()];
         let cmds: Vec<String> = steps(&w, &s, false).iter().map(|c| c.join(" ")).collect();
-        assert_eq!(cmds, ["tc qdisc del dev lan0 root"]);
+        assert_eq!(cmds, ["tc qdisc del dev lan0 root handle 5343:"]);
+        w.trees = vec!["lan0".into(), "wan0".into()];
+        assert!(steps(&w, &s, false).is_empty());
+        // The WAN's tree gone while it still shapes uploads: their CAKE
+        // takes its place, as networkd won't put it back.
+        let mut w = want(false, true);
+        w.trees = vec!["lan0".into()];
+        let cmds: Vec<String> = steps(&w, &s, false).iter().map(|c| c.join(" ")).collect();
+        assert_eq!(
+            cmds,
+            ["tc qdisc replace dev wan0 root handle 5357: cake bandwidth 40000000bit"]
+        );
+        let check = &assess(&w, &s, None)[0];
+        assert_eq!(check.level, Level::Degraded);
+        assert_eq!(
+            check.message,
+            "uploads aren't shaped, missing the uploads' CAKE"
+        );
+        // With it there, nothing to do and nothing to say.
+        let done = Seen {
+            root_cake: true,
+            trees: vec!["lan0".into()],
+            ..Seen::default()
+        };
+        assert!(steps(&w, &done, false).is_empty());
+        assert!(assess(&w, &done, None).is_empty());
+        // Under a tree of caps, the uploads' CAKE is each class's queue:
+        // none at the root.
         w.trees = vec!["lan0".into(), "wan0".into()];
         assert!(steps(&w, &s, false).is_empty());
     }
@@ -544,7 +616,7 @@ mod tests {
             [
                 "tc qdisc del dev wan0 ingress",
                 "ip link del dev swifb",
-                "tc qdisc del dev wan0 root",
+                "tc qdisc del dev wan0 root handle 5357:",
             ]
         );
         // Uploads only: the downloads' parts go, the uploads' CAKE stays.
@@ -552,7 +624,7 @@ mod tests {
         assert!(
             !cmds
                 .iter()
-                .any(|c| c.join(" ") == "tc qdisc del dev wan0 root")
+                .any(|c| c.join(" ").starts_with("tc qdisc del dev wan0 root"))
         );
         assert!(assess(&want(false, true), &all, None).is_empty());
         // An ingress qdisc without the redirect isn't Sparewall's: it stays.

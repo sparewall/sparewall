@@ -3278,3 +3278,41 @@ fn caps_build_trees_and_classify() {
         panic!("nft rejected the ruleset:\n{e}");
     }
 }
+
+/// A named device capped one way only (#330): its own cap takes its
+/// network's place both ways, so the other way it goes to the default
+/// class, not its address's.
+#[test]
+fn a_partial_device_cap_replaces_the_networks_both_ways() {
+    let text = std::fs::read_to_string(format!(
+        "{}/../../examples/two-nic.yaml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut v = sparewall_config::to_value(&parse(&text, Format::Yaml).unwrap());
+    sparewall_config::merge_patch(
+        &mut v,
+        &serde_json::json!({
+            "networks": {"lan": {"device_cap": {"down": "10mbit", "up": "2mbit"}}},
+            "devices": {"admin": {"reservation": "lan/admin", "cap": {"down": "25mbit"}}},
+        }),
+    );
+    let doc = sparewall_config::from_value(v).unwrap();
+    let errs = validate::errors(&validate(&doc));
+    assert!(errs.is_empty(), "{errs:#?}");
+    let r = render(&doc, "fw1").unwrap();
+    let script = &r.files[&format!("nftables/{}", nft::SCRIPT)];
+    let at = script.find("chain caps {").expect("a caps chain");
+    let chain = &script[at..at + script[at..].find("\n\t}").unwrap()];
+    for line in [
+        "oifname \"lan0\" ip daddr @dev_admin_4 meta priority set 5343:3",
+        "oifname \"wan0\" meta priority set ip saddr map @caps_4",
+        "oifname \"wan0\" ip saddr @dev_admin_4 meta priority set 5343:2",
+        "oifname \"wan0\" ip6 saddr @dev_admin_6 meta priority set 5343:2",
+    ] {
+        assert!(chain.contains(line), "{line}\n{chain}");
+    }
+    if let Some(Err(e)) = nft_check(script) {
+        panic!("nft rejected the ruleset:\n{e}");
+    }
+}

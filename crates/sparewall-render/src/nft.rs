@@ -338,10 +338,11 @@ fn priority_chain(doc: &Document) -> String {
 /// the class. Downloads by the destination on an inside network's link,
 /// uploads by the source on the WAN's, before the source NAT. A
 /// network's `device_cap` by the address's class in `caps_4`; then a
-/// named device's own cap, through its sets, in its place. Anything else
-/// goes to the tree's default class.
+/// named device's own cap, through its sets, in its place, both ways: a
+/// named device capped one way only goes to the default class the other,
+/// not to its address's. Anything else goes to the tree's default class.
 fn caps_chain(doc: &Document, sets: &mut String) -> String {
-    use sparewall_config::caps::{Who, capped, classid, trees};
+    use sparewall_config::caps::{DEFAULT_MINOR, Who, capped, classid, trees};
     let caps = capped(doc);
     let addrs: Vec<String> = caps
         .iter()
@@ -380,14 +381,22 @@ fn caps_chain(doc: &Document, sets: &mut String) -> String {
         }
         let ifs = ifset(&ifaces);
         let minors: std::collections::BTreeSet<u16> = t.classes.iter().map(|c| c.minor).collect();
-        let on = caps.iter().filter(|c| minors.contains(&c.minor));
-        if on.clone().any(|c| matches!(c.who, Who::Address(_))) {
+        let mapped = caps.iter().any(|c| minors.contains(&c.minor) && !c.named());
+        if mapped {
             writeln!(out, "oifname {ifs} meta priority set ip {dir} map @caps_4").unwrap();
         }
-        for c in on {
+        for c in &caps {
             if let Who::Device(name) = &c.who {
+                // Not capped this way: out of its address's class, if the
+                // map put it in one.
+                let class = if minors.contains(&c.minor) {
+                    classid(c.minor)
+                } else if mapped {
+                    classid(DEFAULT_MINOR)
+                } else {
+                    continue;
+                };
                 let (s4, s6) = sparewall_config::devices::set_names(name);
-                let class = classid(c.minor);
                 writeln!(
                     out,
                     "oifname {ifs} ip {dir} @{s4} meta priority set {class}"

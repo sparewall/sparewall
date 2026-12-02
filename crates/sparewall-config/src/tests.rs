@@ -3218,6 +3218,21 @@ fn caps_are_checked() {
         "networks.guests.device_cap.up: 50mbit is more than the WAN's upload rate"
     ));
     assert!(has_error(
+        &with(json!({"devices": {"tablet": {"mac": ["52:54:00:12:34:20"], "cap": {"up": "500"}}}})),
+        "devices.tablet.cap.up: 500 is too little to hold: a cap is at least 8kbit"
+    ));
+    // A guarantee is never above its ceiling, however many share the link.
+    let many = with(json!({
+        "networks": {"wan": {"cake": {"upload": "40mbit"}},
+                     "guests": {"device_cap": {"up": "8kbit"}}},
+    }));
+    assert_valid(&many);
+    for t in crate::caps::trees(&many) {
+        for c in t.classes.iter().chain([&t.default]) {
+            assert!(c.rate <= c.ceil, "{c:?}");
+        }
+    }
+    assert!(has_error(
         &with(json!({"networks": {"wan": {"device_cap": {"down": "5mbit"}}}})),
         "networks.wan.device_cap: device_cap is for an inside network's devices"
     ));

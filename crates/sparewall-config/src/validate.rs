@@ -2218,6 +2218,10 @@ impl Validator<'_> {
                     format!("{p}.{k}"),
                     format!("{v:?} isn't a rate: a whole number of bits per second, with k, m or g (25mbit, 900M)"),
                 ),
+                Some(r) if r < crate::caps::MIN_RATE => self.err(
+                    format!("{p}.{k}"),
+                    format!("{v} is too little to hold: a cap is at least 8kbit"),
+                ),
                 Some(r) if parent.is_some_and(|x| r > x) => self.err(
                     format!("{p}.{k}"),
                     format!("{v} is more than the WAN's {what} rate, so it could never be reached"),

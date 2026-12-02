@@ -28,6 +28,9 @@ pub const FIRST_MINOR: u16 = 3;
 /// The most capped devices and addresses there may be (HTB's minor
 /// numbers allow 65535).
 pub const MAX_CLASSES: usize = 4096;
+/// The least a cap may be, bits per second: HTB's rates below it are
+/// too coarse to hold.
+pub const MIN_RATE: u64 = 8_000;
 /// A tree's rate with nothing to hold it to: HTB needs one, and this
 /// never limits. Downloads are already held to the WAN's `download` on
 /// its IFB.
@@ -222,7 +225,7 @@ pub fn trees(doc: &Document) -> Vec<Tree> {
     // default class's included, but never more than its cap; it may
     // borrow up to its cap.
     let build = |network: &str, wan: bool, parent: u64, members: Vec<(u16, u64, bool)>| {
-        let share = (parent / (members.len() as u64 + 1)).max(1_000) / 1_000 * 1_000;
+        let share = (parent / (members.len() as u64 + 1)).max(MIN_RATE) / 1_000 * 1_000;
         Tree {
             network: network.to_string(),
             wan,
@@ -237,7 +240,8 @@ pub fn trees(doc: &Document) -> Vec<Tree> {
                 .into_iter()
                 .map(|(minor, cap, named)| Class {
                     minor,
-                    rate: share.min(cap).max(1_000),
+                    // Never above its ceiling, which HTB can't honour.
+                    rate: share.min(cap).max(MIN_RATE).min(cap.min(parent)),
                     ceil: cap.min(parent),
                     named,
                 })
