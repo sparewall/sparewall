@@ -110,7 +110,8 @@
   color: var(--sw-degraded);
 }
 
-.ipv6 {
+.ipv6,
+.schedules {
   margin: 0;
 
   dt {
@@ -132,4 +133,21 @@
 .update .detail {
   color: var(--mat-sys-on-surface-variant);
   font: var(--mat-sys-body-small);
+}
+
+// Whether a schedule is on now (#331).
+.schedules {
+  .on,
+  .off {
+    font: var(--mat-sys-label-medium);
+    margin-left: 4px;
+  }
+
+  .on {
+    color: var(--mat-sys-primary);
+  }
+
+  .off {
+    color: var(--mat-sys-on-surface-variant);
+  }
 }

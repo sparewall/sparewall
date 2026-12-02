@@ -72,6 +72,7 @@ mod tests {
             update,
             ipv6: None,
             dynamic_dns: None,
+            schedules: None,
         }
     }
 

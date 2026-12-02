@@ -2113,6 +2113,44 @@ impl<S: System> Coordinator<S> {
             .collect()
     }
 
+    /// The schedules in use, for status (#331), by name: whether each is
+    /// `on`, `until` when (RFC 3339, in the document's zone, so its offset
+    /// is the local one; null if it never changes), and its `rules`
+    /// (`pair:rule`). `None` when no rule has a schedule.
+    pub fn schedule_status(doc: &Document, now: jiff::Timestamp) -> Option<Value> {
+        let tz = sparewall_config::schedules::zone(doc.timezone.as_deref()).ok()?;
+        let states = Self::schedule_states(doc, now);
+        if states.is_empty() {
+            return None;
+        }
+        let mut rules: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for x in nft::scheduled(doc) {
+            rules
+                .entry(x.schedule)
+                .or_default()
+                .push(format!("{}:{}", x.pair, x.rule));
+        }
+        let out: serde_json::Map<String, Value> = states
+            .iter()
+            .map(|(name, st)| {
+                let until = st.next.map(|t| {
+                    t.to_zoned_datetime(tz.clone())
+                        .strftime("%Y-%m-%dT%H:%M:%S%:z")
+                        .to_string()
+                });
+                (
+                    name.clone(),
+                    serde_json::json!({
+                        "on": st.on,
+                        "until": until,
+                        "rules": rules.get(name.as_str()).cloned().unwrap_or_default(),
+                    }),
+                )
+            })
+            .collect();
+        Some(Value::Object(out))
+    }
+
     fn set_schedules(
         &mut self,
         doc: &Document,

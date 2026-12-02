@@ -35,6 +35,36 @@ export function logged(key: string, policy?: Policy): { label: string; name: str
   return out;
 }
 
+/**
+ * The policy schema with the document's schedules (#331) offered for a
+ * rule's `schedule`, so it is picked rather than typed. A name not in the
+ * list can still be typed, and the node says if it is unknown.
+ */
+export function withScheduleChoices(schema: JsonSchema7, names: string[]): JsonSchema7 {
+  const rule = schema.properties?.['rules']?.additionalProperties;
+  if (!names.length || typeof rule !== 'object' || !rule.properties?.['schedule']) return schema;
+  const out = structuredClone(schema);
+  const sched = (out.properties!['rules'].additionalProperties as JsonSchema7).properties![
+    'schedule'
+  ];
+  sched.enum = [...names].sort();
+  return out;
+}
+
+/**
+ * The policy without the empty `schedule` a cleared picker leaves: no
+ * schedule, not one named "".
+ */
+export function withoutEmptySchedules(policy: Policy): Policy {
+  const rules = policy.rules as Record<string, { schedule?: string | null } | null> | undefined;
+  if (!rules || !Object.values(rules).some((r) => r?.schedule === '')) return policy;
+  const out = structuredClone(policy);
+  for (const r of Object.values(out.rules as Record<string, { schedule?: string | null } | null>)) {
+    if (r?.schedule === '') delete r.schedule;
+  }
+  return out;
+}
+
 /** What the dialog decided: a policy, its removal, or nothing (cancelled). */
 export type PolicyResult = { policy: Policy } | { remove: true };
 
@@ -69,7 +99,7 @@ export type PolicyResult = { policy: Policy } | { remove: true };
         [readonly]="data.readonly"
         [config]="formConfig"
         validationMode="NoValidation"
-        (dataChange)="policy.set($event)"
+        (dataChange)="policy.set(withoutEmptySchedules($event))"
       />
     </mat-dialog-content>
     <mat-dialog-actions align="end">
@@ -106,6 +136,7 @@ export class PolicyDialog {
   /** What logs, as it is now (not as edited). */
   protected readonly logs = logged(this.data.key, this.data.policy);
   protected readonly ajv = noEvalAjv;
+  protected readonly withoutEmptySchedules = withoutEmptySchedules;
   protected readonly renderers = configRenderers;
   protected readonly formConfig = { showUnfocusedDescription: true };
   protected readonly uischema: UISchemaElement = objectLayout(this.data.schema);

@@ -4632,3 +4632,35 @@ fn scheduled_rules_follow_the_clock() {
     );
     assert!(!off.contains("add rule"), "{off}");
 }
+
+/// Status says each schedule in use, whether it is on, until when in the
+/// document's zone, and its rules (#331).
+#[test]
+fn status_says_what_each_schedule_is_doing() {
+    let mut v = example();
+    v["timezone"] = json!("America/Chicago");
+    v["schedules"] = json!({
+        "bedtime": [{"days": ["mon"], "from": "21:30", "to": "07:00"}],
+        "unused": [{"days": ["sat"], "from": "09:00", "to": "10:00"}],
+    });
+    v["policy"]["users->wan"]["rules"] = json!({
+        "bedtime": {"order": 100, "schedule": "bedtime", "action": "reject"},
+        "late-ok": {"order": 50, "proto": "tcp", "dport": 443, "schedule": "bedtime", "action": "accept"},
+    });
+    let doc: sparewall_config::Document = serde_json::from_value(v).unwrap();
+    let at = |s: &str| -> jiff::Timestamp { s.parse().unwrap() };
+    type C = Coordinator<sparewall_core::system::Fake>;
+    let st = C::schedule_status(&doc, at("2026-12-08T04:00:00Z")).unwrap();
+    assert_eq!(
+        st,
+        json!({"bedtime": {"on": true, "until": "2026-12-08T07:00:00-06:00",
+            "rules": ["users->wan:bedtime", "users->wan:late-ok"]}})
+    );
+    let st = C::schedule_status(&doc, at("2026-12-08T13:00:00Z")).unwrap();
+    assert_eq!(st["bedtime"]["on"], json!(false));
+    assert_eq!(st["bedtime"]["until"], json!("2026-12-14T21:30:00-06:00"));
+    // No rule on a schedule: nothing to say.
+    let mut plain = doc.clone();
+    plain.policy.get_mut("users->wan").unwrap().rules.clear();
+    assert_eq!(C::schedule_status(&plain, at("2026-12-08T04:00:00Z")), None);
+}

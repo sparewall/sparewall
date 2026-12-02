@@ -761,6 +761,8 @@ ns tother python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null || fail "anothe
 ns tother ip route del default
 at fw1 'sudo sparewall health -v' | grep -q 'schedules.*soon on until' \
     || fail "health doesn't say the schedule is on: $(at fw1 'sudo sparewall health -v')"
+at fw1 'sudo sparewall status' | grep -q 'soon .*on until .*: lan->wan:bedtime' \
+    || fail "status doesn't say the schedule is on: $(at fw1 'sudo sparewall status')"
 sleep $(( end - $(date +%s) + 5 ))
 ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null || fail "the client can't reach the outside once its schedule ended"
 jq -n '{timezone: null, schedules: null, policy: {"lan->wan": {rules: {bedtime: null}}}}' | at fw1 'cat > /tmp/sch.json'

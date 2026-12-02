@@ -5,12 +5,12 @@ import { fieldLabel } from './layout';
 /** The document's top-level sections, grouped as a site is usually set up. */
 const GROUPS: { label: string; keys: string[] }[] = [
   { label: 'Network', keys: ['ports', 'networks', 'zones', 'objects', 'devices'] },
-  { label: 'Firewall', keys: ['policy', 'forwards', 'blocklists', 'nat', 'raw'] },
+  { label: 'Firewall', keys: ['policy', 'schedules', 'forwards', 'blocklists', 'nat', 'raw'] },
   { label: 'Services', keys: ['dhcp', 'dns', 'ntp', 'provider_options'] },
   { label: 'VPN', keys: ['vpn'] },
   {
     label: 'System',
-    keys: ['cluster', 'management', 'tls', 'logging', 'metrics', 'backup', 'updates'],
+    keys: ['cluster', 'timezone', 'management', 'tls', 'logging', 'metrics', 'backup', 'updates'],
   },
 ];
 /** Where sections no group names go (added to the schema after this list). */

@@ -52,6 +52,15 @@ export interface Lifetimed {
 }
 
 /** One network's IPv6 state (#216): an entry of the status reply's `ipv6`. */
+/** A schedule a rule uses (#331), as status says it. */
+export interface ScheduleState {
+  on: boolean;
+  /** When it next changes: RFC 3339, with the offset of the node's zone. */
+  until?: string | null;
+  /** Its rules, as `pair:rule`. */
+  rules: string[];
+}
+
 export interface Ipv6Network {
   iface: string;
   mode: 'dhcpv6' | 'ra' | 'static' | 'delegated';

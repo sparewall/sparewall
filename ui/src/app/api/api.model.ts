@@ -1598,6 +1598,8 @@ export interface Calls {
       "links": Record<string, unknown>;
       "node": string;
       "role": string;
+      /** Each schedule a rule uses (#331), by name: whether it is `on`, `until` when (RFC 3339, with the offset of the document's time zone; null if it never changes), and its `rules`, as `pair:rule`. Absent when no rule has a schedule, and from nodes older than 0.11.0. */
+      "schedules"?: Record<string, unknown> | null;
       "services": Record<string, unknown>;
       /** Active generation, pending confirmation, hashes. */
       "sync": Record<string, unknown>;
