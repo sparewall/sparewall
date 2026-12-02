@@ -5,8 +5,11 @@
 //! what the document asks for and sets what differs, so a link networkd
 //! reconfigures, or an IFB it recreates, is shaped again within a round.
 //! It also removes what a document no longer asks for, which networkd
-//! leaves in place: the redirect, the IFB, and the uploads' CAKE.
+//! leaves in place: the redirect, the IFB, and the uploads' CAKE. Only
+//! what is Sparewall's: a redirect to `swifb`, and a root CAKE while a
+//! marker in the state directory says a document put it there.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -20,6 +23,9 @@ use crate::service::{Core, with_core_raw};
 
 const CHECK: &str = "shaping";
 const ROUND: Duration = Duration::from_secs(10);
+/// Present while the WAN's root CAKE is the one a document asked
+/// networkd for, so it is the only one this removes.
+const UPLOAD_MARK: &str = "shaping-upload";
 
 /// What the document asks of the WAN's link.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,9 +93,11 @@ pub fn seen(link_qdiscs: &Value, link_filters: &Value, ifb_qdiscs: Option<&Value
 }
 
 /// The `tc` and `ip` commands that bring `seen` to `want`. `changed`:
-/// the document's download settings differ from the last ones set, so
-/// the IFB's CAKE is set again even though one is there.
-pub fn steps(want: &Wanted, seen: &Seen, changed: bool) -> Vec<Vec<String>> {
+/// the download settings differ from what this sparewalld last set (or
+/// it hasn't set any since it started), so the IFB's CAKE is set again
+/// even though one is there, as it may be another's. `ours`: the WAN's
+/// root CAKE is a document's, and may go when none asks for it.
+pub fn steps(want: &Wanted, seen: &Seen, changed: bool, ours: bool) -> Vec<Vec<String>> {
     let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
     let link = want.link.as_str();
     let mut out = Vec::new();
@@ -117,7 +125,8 @@ pub fn steps(want: &Wanted, seen: &Seen, changed: bool) -> Vec<Vec<String>> {
             }
         }
         None => {
-            if seen.ingress {
+            // An ingress qdisc with someone else's filters stays.
+            if seen.ingress && seen.redirect {
                 out.push(v(&["tc", "qdisc", "del", "dev", link, "ingress"]));
             }
             if seen.ifb {
@@ -125,7 +134,7 @@ pub fn steps(want: &Wanted, seen: &Seen, changed: bool) -> Vec<Vec<String>> {
             }
         }
     }
-    if !want.upload && seen.root_cake {
+    if !want.upload && seen.root_cake && ours {
         out.push(v(&["tc", "qdisc", "del", "dev", link, "root"]));
     }
     out
@@ -200,7 +209,19 @@ async fn look(link: &str) -> Result<Seen, String> {
     Ok(seen(&q, &f, ifb.as_ref()))
 }
 
-pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
+/// Keeps the marker in step with what is on the link after a round.
+fn mark_upload(mark: &Path, want: &Wanted, seen: &Seen) {
+    if want.upload && seen.root_cake {
+        if !mark.exists() {
+            let _ = std::fs::write(mark, b"");
+        }
+    } else if !seen.root_cake {
+        let _ = std::fs::remove_file(mark);
+    }
+}
+
+pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>, state: PathBuf) {
+    let mark = state.join(UPLOAD_MARK);
     let mut rx = events.subscribe();
     let mut last: Option<Wanted> = None;
     loop {
@@ -212,11 +233,11 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
         .flatten();
         let mut checks = vec![];
         if let Some(want) = &want {
-            let changed = last.as_ref().is_some_and(|l| l.download != want.download);
+            let changed = last.as_ref().map(|l| &l.download) != Some(&want.download);
             let mut error = None;
             match look(&want.link).await {
                 Ok(before) => {
-                    for cmd in steps(want, &before, changed) {
+                    for cmd in steps(want, &before, changed, mark.exists()) {
                         if let Err(e) = run(&cmd).await {
                             tracing::warn!(error = %e, "couldn't set the WAN's shaping");
                             error = Some(e);
@@ -227,6 +248,7 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
                         last = Some(want.clone());
                     }
                     let after = look(&want.link).await.unwrap_or_default();
+                    mark_upload(&mark, want, &after);
                     checks = assess(want, &after, error.as_deref());
                 }
                 Err(e) => checks = assess(want, &Seen::default(), Some(&e)),
@@ -308,7 +330,7 @@ mod tests {
                 ifb_cake: true
             }
         );
-        assert!(steps(&want(true, true), &s, false).is_empty());
+        assert!(steps(&want(true, true), &s, false, true).is_empty());
         let check = &assess(&want(true, true), &s, None)[0];
         assert_eq!(check.level, Level::Ok);
         assert_eq!(check.message, "downloads shaped at 400mbit on swifb");
@@ -321,7 +343,7 @@ mod tests {
             ifb: true,
             ..Seen::default()
         };
-        let cmds: Vec<String> = steps(&want(true, false), &fresh, false)
+        let cmds: Vec<String> = steps(&want(true, false), &fresh, false, false)
             .iter()
             .map(|c| c.join(" "))
             .collect();
@@ -343,13 +365,13 @@ mod tests {
         // A changed rate: the IFB's CAKE again, nothing else.
         let (q, f, i) = shaped();
         let all = seen(&q, &f, Some(&i));
-        let cmds = steps(&want(true, true), &all, true);
+        let cmds = steps(&want(true, true), &all, true, true);
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0][..4], ["tc", "qdisc", "replace", "dev"]);
         // No IFB yet: nothing to put CAKE on; the next round will.
         let none = Seen::default();
         assert!(
-            !steps(&want(true, false), &none, false)
+            !steps(&want(true, false), &none, false, false)
                 .iter()
                 .any(|c| c.contains(&"swifb".to_string()) && c[1] == "qdisc")
         );
@@ -359,7 +381,7 @@ mod tests {
     fn removes_what_is_no_longer_asked_for() {
         let (q, f, i) = shaped();
         let all = seen(&q, &f, Some(&i));
-        let cmds: Vec<String> = steps(&want(false, false), &all, false)
+        let cmds: Vec<String> = steps(&want(false, false), &all, false, true)
             .iter()
             .map(|c| c.join(" "))
             .collect();
@@ -372,13 +394,43 @@ mod tests {
             ]
         );
         // Uploads only: the downloads' parts go, the uploads' CAKE stays.
-        let cmds = steps(&want(false, true), &all, false);
+        let cmds = steps(&want(false, true), &all, false, true);
         assert!(
             !cmds
                 .iter()
                 .any(|c| c.join(" ") == "tc qdisc del dev wan0 root")
         );
         assert!(assess(&want(false, true), &all, None).is_empty());
+        // A root CAKE no document put there, and an ingress qdisc without
+        // the redirect: neither is Sparewall's, so both stay.
+        let theirs = Seen {
+            ingress: true,
+            root_cake: true,
+            ..Seen::default()
+        };
+        assert!(steps(&want(false, false), &theirs, false, false).is_empty());
+    }
+
+    #[test]
+    fn the_marker_follows_the_uploads_cake() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join(UPLOAD_MARK);
+        let on = Seen {
+            root_cake: true,
+            ..Seen::default()
+        };
+        // Asked for, and there: the document's.
+        mark_upload(&mark, &want(false, true), &on);
+        assert!(mark.exists());
+        // No longer asked for, still there (the next round removes it).
+        mark_upload(&mark, &want(false, false), &on);
+        assert!(mark.exists());
+        // Gone: so is the marker.
+        mark_upload(&mark, &want(false, false), &Seen::default());
+        assert!(!mark.exists());
+        // There, but never asked for: not the document's.
+        mark_upload(&mark, &want(false, false), &on);
+        assert!(!mark.exists());
     }
 
     #[test]
