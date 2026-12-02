@@ -3177,81 +3177,78 @@ fn caps_build_trees_and_classify() {
     let errs = validate::errors(&validate(&doc));
     assert!(errs.is_empty(), "{errs:#?}");
     let r = render(&doc, "fw1").unwrap();
+    // networkd sets no tree, nor the uploads' CAKE at the WAN's root:
+    // sparewalld builds each tree, parents first.
     let wan = wan_network(&r);
-    let lan = r
-        .files
-        .iter()
-        .find(|(p, _)| p.starts_with("network/") && p.ends_with("-lan0.network"))
-        .map(|(_, f)| f.as_str())
-        .unwrap();
-    // A section's lines, by a line that names it.
-    let section = |f: &str, head: &str, line: &str| -> String {
-        let at = f
-            .find(&format!("{head}\n{line}\n"))
-            .unwrap_or_else(|| panic!("no {head} with {line} in\n{f}"));
-        f[at..]
-            .lines()
-            .skip(1)
-            .take_while(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    // The WAN: HTB at the upload rate in place of the root CAKE, which is
-    // each class's queue instead, unshaped itself.
-    assert!(!wan.contains("Handle=5357"), "{wan}");
-    assert_eq!(
-        section(wan, "[HierarchyTokenBucket]", "Parent=root"),
-        "Parent=root\nHandle=5343\nDefaultClass=2"
-    );
-    assert_eq!(
-        section(wan, "[HierarchyTokenBucketClass]", "Parent=root"),
-        "Parent=root\nClassId=5343:1\nRate=40M\nCeilRate=40M\nQuantumBytes=5000\nOverheadBytes=38"
-    );
-    // 103 classes under it: the default, the tablet, and the LAN's 101
-    // addresses (its pool and its reservation), each guaranteed a share.
-    assert_eq!(wan.matches("[HierarchyTokenBucketClass]").count(), 104);
-    let tablet = section(
-        wan,
-        "[HierarchyTokenBucketClass]",
-        "Parent=5343:1\nClassId=5343:3",
-    );
-    assert!(tablet.contains("Rate=388K\nCeilRate=5M"), "{tablet}");
-    let leaf = section(wan, "[CAKE]", "Parent=5343:3");
-    assert!(!leaf.contains("Bandwidth"), "{leaf}");
-    assert!(leaf.contains("PriorityQueueingPreset=diffserv4"), "{leaf}");
-    let default = section(
-        wan,
-        "[HierarchyTokenBucketClass]",
-        "Parent=5343:1\nClassId=5343:2",
-    );
-    assert!(default.contains("CeilRate=40M"), "{default}");
-    assert!(wan.contains("[CAKE]\nParent=5343:2\n"), "{wan}");
-    // An address's queue: a small fq_codel.
-    assert_eq!(
-        section(wan, "[FairQueueingControlledDelay]", "Parent=5343:4"),
-        "Parent=5343:4\nFlows=64"
-    );
-    // The LAN: HTB at the download rate, the tablet's queue CAKE with the
-    // WAN's tins, the default class's fq_codel.
     assert!(
-        lan.contains("ClassId=5343:1\nRate=400M\nCeilRate=400M"),
-        "{lan}"
+        !wan.contains("[CAKE]") && !wan.contains("HierarchyTokenBucket"),
+        "{wan}"
     );
-    let tablet = section(
-        lan,
-        "[HierarchyTokenBucketClass]",
-        "Parent=5343:1\nClassId=5343:3",
-    );
-    assert!(tablet.contains("CeilRate=25M"), "{tablet}");
-    assert!(!tablet.contains("OverheadBytes"), "{tablet}");
+    let builds = sparewall_config::caps::builds(&doc);
+    let link = |l: &str| builds.iter().find(|b| b.link == l).unwrap();
+    let (w, l) = (link("wan0"), link("lan0"));
+    // The WAN: HTB at the upload rate, counting the framing's overhead;
+    // 103 classes under its root class: the default, the tablet, and the
+    // LAN's 101 addresses (its pool and its reservation).
     assert_eq!(
-        section(lan, "[CAKE]", "Parent=5343:3"),
-        "Parent=5343:3\nFlowIsolationMode=flows\nPriorityQueueingPreset=diffserv4"
+        w.lines[0],
+        "qdisc replace dev wan0 root handle 5343: htb default 2"
     );
     assert_eq!(
-        section(lan, "[FairQueueingControlledDelay]", "Parent=5343:2"),
-        "Parent=5343:2"
+        w.lines[1],
+        "class replace dev wan0 parent 5343: classid 5343:1 htb rate 40000000bit ceil 40000000bit quantum 5000 overhead 38 mpu 84"
     );
+    assert_eq!(w.classes.len(), 104);
+    assert!(
+        w.classes
+            .iter()
+            .all(|(&m, &p)| if m == 1 { p == 0 } else { p == 1 })
+    );
+    let has = |b: &sparewall_config::caps::Build, line: &str| {
+        assert!(
+            b.lines.iter().any(|x| x == line),
+            "{line}\n{:#?}",
+            &b.lines[..8]
+        );
+    };
+    has(
+        w,
+        "class replace dev wan0 parent 5343:1 classid 5343:3 htb rate 388000bit ceil 5000000bit quantum 1514 overhead 38 mpu 84",
+    );
+    // The tablet's and the default class's queues: CAKE, unshaped, with
+    // the WAN's settings; an address's, a small fq_codel.
+    has(
+        w,
+        "qdisc replace dev wan0 parent 5343:3 cake unlimited overhead 38 mpu 84 noatm flows diffserv4",
+    );
+    has(
+        w,
+        "qdisc replace dev wan0 parent 5343:2 cake unlimited overhead 38 mpu 84 noatm flows diffserv4",
+    );
+    has(w, "qdisc replace dev wan0 parent 5343:4 fq_codel flows 64");
+    // Each class after its parent, each queue after its class.
+    let at = |b: &sparewall_config::caps::Build, p: &str| {
+        b.lines.iter().position(|x| x.contains(p)).unwrap()
+    };
+    assert!(at(w, "classid 5343:1 ") < at(w, "classid 5343:3 "));
+    assert!(at(w, "classid 5343:3 ") < at(w, "parent 5343:3 cake"));
+    // The LAN: HTB at the download rate, the tablet's queue CAKE with the
+    // WAN's tins, the default class's fq_codel; no overhead.
+    has(
+        l,
+        "class replace dev lan0 parent 5343: classid 5343:1 htb rate 400000000bit ceil 400000000bit quantum 50000",
+    );
+    has(
+        l,
+        "class replace dev lan0 parent 5343:1 classid 5343:3 htb rate 3883000bit ceil 25000000bit quantum 1514",
+    );
+    has(
+        l,
+        "qdisc replace dev lan0 parent 5343:3 cake unlimited flows diffserv4",
+    );
+    has(l, "qdisc replace dev lan0 parent 5343:2 fq_codel");
+    assert_eq!(l.leaves[&3], "cake");
+    assert_eq!(l.leaves[&4], "fq_codel");
     let script = &r.files[&format!("nftables/{}", nft::SCRIPT)];
     // Addresses by their class, the reservation's first; the tablet by
     // its sets, after the map, so its own cap wins.

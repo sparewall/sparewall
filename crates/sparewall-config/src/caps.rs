@@ -288,3 +288,114 @@ pub fn trees(doc: &Document) -> Vec<Tree> {
     }
     out
 }
+
+/// What sparewalld sets on a link for its tree, with `tc -batch`, in
+/// order, parents before children: networkd adds a tree's classes in no
+/// set order, and HTB quietly makes a class whose parent isn't there yet
+/// a root class, which can't borrow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Build {
+    pub link: String,
+    /// The `tc -batch` lines.
+    pub lines: Vec<String>,
+    /// Each class, by minor, with its parent's (0: the qdisc itself).
+    pub classes: std::collections::BTreeMap<u16, u16>,
+    /// Each class's queue's kind (`cake`, `fq_codel`).
+    pub leaves: std::collections::BTreeMap<u16, String>,
+}
+
+/// An address's queue's flows: one device's connections.
+pub const ADDRESS_FLOWS: u32 = 64;
+
+/// The trees to build, by link.
+pub fn builds(doc: &Document) -> Vec<Build> {
+    trees(doc).iter().filter_map(|t| build(doc, t)).collect()
+}
+
+/// A tree's build. Each class's queue: a named device's, and the WAN's
+/// default class's, is CAKE, unshaped itself: on the WAN with the WAN's
+/// framing, fairness and tins; on an inside network with its tins, when
+/// it has some. So a capped device's priorities hold within its cap. An
+/// address's, from a network's `device_cap`, is fq_codel, with few
+/// flows: there may be thousands, and CAKE takes most of a megabyte each.
+pub fn build(doc: &Document, t: &Tree) -> Option<Build> {
+    use crate::model::{Diffserv, Overhead, OverheadPreset};
+    use crate::qos::{Compensation, cake_leaf_args, framing};
+    use std::collections::BTreeMap;
+    let link = doc.network_iface(&t.network)?.to_string();
+    let wan_cake = doc
+        .networks
+        .values()
+        .find(|n| n.role == NetworkRole::Wan)
+        .and_then(|n| n.cake.as_ref());
+    let h = format!("{HANDLE:x}:");
+    let mut lines = vec![format!(
+        "qdisc replace dev {link} root handle {h} htb default {DEFAULT_MINOR:x}"
+    )];
+    // On the WAN, what its framing adds to each packet, so the tree counts
+    // what the link carries (ATM's cells too; HTB has nothing for PTM's).
+    let framing = wan_cake.filter(|_| t.wan).map(|c| {
+        let (bytes, mpu, comp) = framing(
+            c.overhead
+                .unwrap_or(Overhead::Preset(OverheadPreset::Ethernet)),
+        );
+        let mut s = format!(" overhead {bytes}");
+        if let Some(m) = mpu {
+            s.push_str(&format!(" mpu {m}"));
+        }
+        if comp == Compensation::Atm {
+            s.push_str(" linklayer atm");
+        }
+        s
+    });
+    let class = |parent: &str, minor: u16, rate: u64, ceil: u64| {
+        // A millisecond's worth at its rate, within what HTB takes without
+        // a warning per class.
+        let quantum = (rate / 8 / 1_000).clamp(1_514, 200_000);
+        format!(
+            "class replace dev {link} parent {parent} classid {} htb rate {rate}bit ceil {ceil}bit quantum {quantum}{}",
+            classid(minor),
+            framing.as_deref().unwrap_or("")
+        )
+    };
+    let mut classes = BTreeMap::new();
+    let mut leaves = BTreeMap::new();
+    lines.push(class(&h, ROOT_MINOR, t.rate, t.rate));
+    classes.insert(ROOT_MINOR, 0);
+    let tins = wan_cake
+        .and_then(|c| c.diffserv)
+        .filter(|d| *d != Diffserv::Besteffort);
+    for c in std::iter::once(&t.default).chain(&t.classes) {
+        lines.push(class(&classid(ROOT_MINOR), c.minor, c.rate, c.ceil));
+        classes.insert(c.minor, ROOT_MINOR);
+        let default = c.minor == DEFAULT_MINOR;
+        let leaf: Vec<String> = match (t.wan, wan_cake, tins) {
+            (true, Some(cake), _) if c.named || default => cake_leaf_args(cake),
+            (false, _, Some(d)) if c.named => {
+                let d = serde_json::to_value(d).unwrap_or_default();
+                vec![
+                    "cake".into(),
+                    "unlimited".into(),
+                    "flows".into(),
+                    d.as_str().unwrap_or("besteffort").into(),
+                ]
+            }
+            _ if !c.named && !default => {
+                vec!["fq_codel".into(), "flows".into(), ADDRESS_FLOWS.to_string()]
+            }
+            _ => vec!["fq_codel".into()],
+        };
+        leaves.insert(c.minor, leaf[0].clone());
+        lines.push(format!(
+            "qdisc replace dev {link} parent {} {}",
+            classid(c.minor),
+            leaf.join(" ")
+        ));
+    }
+    Some(Build {
+        link,
+        lines,
+        classes,
+        leaves,
+    })
+}

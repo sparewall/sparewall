@@ -85,6 +85,15 @@ pub fn upload_args(cake: &crate::model::Cake) -> Option<Vec<String>> {
     cake_args(cake, rate(cake.upload()?)?, false)
 }
 
+/// CAKE's arguments as a class's queue under the WAN's tree of caps
+/// (#330): unshaped itself, the class holds it to its rate; with the
+/// WAN's framing, fairness and tins.
+pub fn cake_leaf_args(cake: &crate::model::Cake) -> Vec<String> {
+    let mut a = cake_args(cake, 0, false).unwrap_or_default();
+    a.splice(1..3, ["unlimited".to_string()]);
+    a
+}
+
 fn cake_args(cake: &crate::model::Cake, bits: u64, ingress: bool) -> Option<Vec<String>> {
     use crate::model::{Fairness, OverheadPreset};
     let mut a = vec!["cake".into(), "bandwidth".into(), format!("{bits}bit")];

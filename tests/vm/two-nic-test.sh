@@ -884,7 +884,7 @@ jq -n --arg m "$cmac" '{networks: {wan: {cake: {upload: "400mbit", download: "40
     | at fw1 'cat > /tmp/caps.json'
 at fw1 'sudo sparewall merge -f /tmp/caps.json --confirm 0' >/dev/null
 tree() { at fw1 "tc qdisc show dev $1 root" | grep -q 'qdisc htb 5343: root'; }
-trees() { tree wan0 && tree lan0; }
+trees() { tree wan0 && tree lan0 && at fw1 'tc class show dev wan0; tc class show dev lan0' | grep -c 'parent 5343:1' | grep -qx 4; }
 wait_for 60 "the caps' trees on wan0 and lan0" trees
 at fw1 'tc class show dev wan0' | grep -q 'class htb 5343:3 parent 5343:1 .*ceil 2Mbit' \
     || fail "no upload class at the laptop's cap: $(at fw1 'tc class show dev wan0')"
