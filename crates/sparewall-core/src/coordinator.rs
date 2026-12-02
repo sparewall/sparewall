@@ -1,6 +1,7 @@
 //! Validate, render, dry-run, activate, and confirm or revert (design:
 //! "Apply, confirm, roll back").
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -141,6 +142,8 @@ pub struct Coordinator<S: System> {
     /// The live table as it was right after the last load (normalized),
     /// which health compares with the table as it is now.
     nft_loaded: NftBaseline,
+    /// Each schedule's state as its gates were last set (#331).
+    schedules_on: BTreeMap<String, bool>,
     /// The state record may say a sync-link change was kept, but writing
     /// it did not complete: until it is known to be on disk, the peer is
     /// told the decision is still pending.
@@ -286,6 +289,7 @@ impl<S: System> Coordinator<S> {
             keep: DEFAULT_KEEP,
             extra_checks: Default::default(),
             nft_loaded: NftBaseline::None,
+            schedules_on: BTreeMap::new(),
             decision_unsure: false,
             unreadable: Default::default(),
             fallback: 0,
@@ -2002,6 +2006,15 @@ impl<S: System> Coordinator<S> {
                 if let NftBaseline::Unverified(why) = &self.nft_loaded {
                     tracing::error!(why, "the loaded firewall cannot be verified");
                 }
+                // The table was loaded with every schedule's gates shut.
+                // What runs: none for the bootstrap configuration, which
+                // an unreadable generation falls back to.
+                self.schedules_on.clear();
+                let runs = self.runs(id);
+                if runs != 0 {
+                    let doc = self.store.document(runs)?;
+                    self.set_schedules(&doc, jiff::Timestamp::now())?;
+                }
             }
             let sysctl = r
                 .subsystem(Subsystem::Sysctl)
@@ -2064,6 +2077,69 @@ impl<S: System> Coordinator<S> {
         }
         self.last_apply_ms = Some(t0.elapsed().as_millis());
         result
+    }
+
+    /// Open or shut the scheduled rules' gates (#331) as the running
+    /// document's schedules say at `now`. When the next one changes, if
+    /// one is in use.
+    pub fn apply_schedules(
+        &mut self,
+        now: jiff::Timestamp,
+    ) -> Result<Option<jiff::Timestamp>, Error> {
+        match self.live_document()? {
+            Some(doc) => self.set_schedules(&doc, now),
+            None => Ok(None),
+        }
+    }
+
+    /// Schedules in use by a rule: whether each is on, and when it next
+    /// changes, at `now`.
+    pub fn schedule_states(
+        doc: &Document,
+        now: jiff::Timestamp,
+    ) -> BTreeMap<String, sparewall_config::schedules::State> {
+        let Ok(tz) = sparewall_config::schedules::zone(doc.timezone.as_deref()) else {
+            return BTreeMap::new();
+        };
+        sparewall_render::nft::scheduled(doc)
+            .iter()
+            .filter_map(|x| {
+                let spans = doc.schedules.get(x.schedule)?;
+                Some((
+                    x.schedule.to_string(),
+                    sparewall_config::schedules::state(spans, &tz, now),
+                ))
+            })
+            .collect()
+    }
+
+    fn set_schedules(
+        &mut self,
+        doc: &Document,
+        now: jiff::Timestamp,
+    ) -> Result<Option<jiff::Timestamp>, Error> {
+        let states = Self::schedule_states(doc, now);
+        if states.is_empty() {
+            return Ok(None);
+        }
+        let on: BTreeMap<String, bool> = states.iter().map(|(k, v)| (k.clone(), v.on)).collect();
+        if on != self.schedules_on {
+            let script = sparewall_render::nft::schedule_script(doc, |s| on.get(s) == Some(&true));
+            self.sys.nft_script(&script)?;
+            for (name, st) in &states {
+                if self.schedules_on.get(name) != Some(&st.on) {
+                    tracing::info!(
+                        schedule = %name,
+                        on = st.on,
+                        next = ?st.next.map(|t| t.to_string()),
+                        "schedule {}",
+                        if st.on { "started" } else { "is off" }
+                    );
+                }
+            }
+            self.schedules_on = on;
+        }
+        Ok(states.values().filter_map(|s| s.next).min())
     }
 
     pub fn last_apply_ms(&self) -> Option<u128> {

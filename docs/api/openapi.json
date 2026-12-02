@@ -2099,6 +2099,14 @@
               "null"
             ]
           },
+          "schedule": {
+            "description": "A schedule's name (#331): the rule applies only while the schedule\nis on. One that drops or rejects also ends the connections it\nwould have caught that are already open when the schedule starts.\nForwarded traffic only.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-since": 10
+          },
           "sport": {
             "anyOf": [
               {

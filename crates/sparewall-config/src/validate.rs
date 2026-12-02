@@ -1540,6 +1540,29 @@ impl Validator<'_> {
                     );
                 }
                 self.check_rule(&rp, r);
+                if let Some(sch) = &r.schedule {
+                    if !doc.schedules.contains_key(sch) {
+                        self.err(
+                            format!("{rp}.schedule"),
+                            format!("no schedule named {sch:?}"),
+                        );
+                    }
+                    if from == SELF_ZONE || to == SELF_ZONE {
+                        self.err(
+                            format!("{rp}.schedule"),
+                            "schedules apply to forwarded traffic, not to or from the firewall itself",
+                        );
+                    }
+                    // A cutting rule marks what it would catch, and its
+                    // limit's state is the rule line's, not the mark's:
+                    // connections under the limit would be cut too.
+                    if r.limit.is_some() && r.action != crate::model::Action::Accept {
+                        self.err(
+                            format!("{rp}.limit"),
+                            "a rule that drops or rejects on a schedule can't have a limit",
+                        );
+                    }
+                }
                 if to == SELF_ZONE && wan_zone(doc, from) {
                     self.wan_services(&rp, r);
                     self.wan_management(&rp, r);
@@ -2068,8 +2091,24 @@ impl Validator<'_> {
     /// something; each MAC one device's.
     /// The time zone and the schedules (#331).
     fn schedules(&mut self) {
-        use crate::schedules::{clock, name_ok, zone};
+        use crate::schedules::{MAX_CUTTING, clock, name_ok, zone};
         let doc = self.doc;
+        // Each scheduled rule that drops or rejects marks the connections
+        // it would catch with a bit of their conntrack mark.
+        let cutting = doc
+            .policy
+            .values()
+            .flat_map(|p| p.rules.values())
+            .filter(|r| r.schedule.is_some() && r.action != crate::model::Action::Accept)
+            .count();
+        if cutting > MAX_CUTTING {
+            self.err(
+                "policy",
+                format!(
+                    "{cutting} rules drop or reject on a schedule: at most {MAX_CUTTING} can, as each marks the connections it would catch"
+                ),
+            );
+        }
         if let Some(Err(e)) = doc.timezone.as_deref().map(|n| zone(Some(n))) {
             self.err("timezone", e);
         }

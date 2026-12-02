@@ -721,6 +721,52 @@ jq -n '{devices: null, policy: {"lan->wan": {rules: {"no-tablet": null}}}}' | at
 at fw1 'sudo sparewall merge -f /tmp/dev.json --confirm 0' >/dev/null
 ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null || fail "the client can't reach the outside once the device is gone"
 
+log "a scheduled rule starts and ends on time, cutting the connections it catches (#331)"
+# A two-minute schedule from the next minute, in a zone that isn't the
+# node's default: the client's new connections and an established one
+# stop when it starts, another LAN host's don't, and both work again when
+# it ends.
+zone=America/Chicago
+start=$(( ($(date +%s) + 45 + 59) / 60 * 60 ))
+end=$(( start + 120 ))
+day=$(TZ=$zone date -d "@$start" +%a | tr A-Z a-z)
+from=$(TZ=$zone date -d "@$start" +%H:%M)
+to=$(TZ=$zone date -d "@$end" +%H:%M)
+c4=$(ns tclient ip -4 -br addr show dev eth0 | awk '{print $3}' | cut -d/ -f1)
+jq -n --arg z "$zone" --arg d "$day" --arg f "$from" --arg t "$to" --arg c "$c4" \
+    '{timezone: $z, schedules: {soon: [{days: [$d], from: $f, to: $t}]},
+      policy: {"lan->wan": {rules: {bedtime: {order: 60, src: $c, schedule: "soon", action: "reject"}}}}}' \
+    | at fw1 'cat > /tmp/sch.json'
+at fw1 'sudo sparewall merge -f /tmp/sch.json --confirm 0' >/dev/null
+[ "$(at fw1 'timedatectl show --property=Timezone --value')" = "$zone" ] \
+    || fail "the node's time zone isn't $zone: $(at fw1 'timedatectl show --property=Timezone --value')"
+ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null || fail "the client lost the outside before its schedule started"
+at fw1 'sudo sparewall health -v' | grep -q 'schedules.*soon off until' \
+    || fail "health doesn't say the schedule is off: $(at fw1 'sudo sparewall health -v')"
+# An established connection, open before the schedule starts.
+ns tclient python3 "$HERE/echo.py" client 198.18.0.1 3 >/tmp/sch-stream.log 2>&1 &
+stream=$!
+sleep $(( start - $(date +%s) + 5 ))
+ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null 2>&1 \
+    && fail "the client made a new connection once its schedule started"
+n1=$(tail -n 1 /tmp/sch-stream.log)
+sleep 5
+n2=$(tail -n 1 /tmp/sch-stream.log)
+[ "$n1" = "$n2" ] || fail "the established connection kept going once the schedule started ($n1, then $n2)"
+# The cut resets it, so it may have ended already.
+kill "$stream" 2>/dev/null || true
+wait "$stream" 2>/dev/null || true
+ns tother ip route replace default via 192.168.1.2
+ns tother python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null || fail "another LAN host lost the outside during the schedule"
+ns tother ip route del default
+at fw1 'sudo sparewall health -v' | grep -q 'schedules.*soon on until' \
+    || fail "health doesn't say the schedule is on: $(at fw1 'sudo sparewall health -v')"
+sleep $(( end - $(date +%s) + 5 ))
+ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null || fail "the client can't reach the outside once its schedule ended"
+jq -n '{timezone: null, schedules: null, policy: {"lan->wan": {rules: {bedtime: null}}}}' | at fw1 'cat > /tmp/sch.json'
+at fw1 'sudo sparewall merge -f /tmp/sch.json --confirm 0' >/dev/null
+[ "$(at fw1 'timedatectl show --property=Timezone --value')" = UTC ] || fail "the node didn't go back to UTC"
+
 log "a rule names a host by its suffix in the delegated prefix (#245)"
 # The client is also a server at ::20 in the LAN's /64, an address it
 # sets itself (a static token), and the ISP may reach its echo port there

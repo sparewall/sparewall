@@ -701,6 +701,13 @@ pub struct Rule {
     pub log: bool,
     /// What to do with matching packets.
     pub action: Action,
+    /// A schedule's name (#331): the rule applies only while the schedule
+    /// is on. One that drops or rejects also ends the connections it
+    /// would have caught that are already open when the schedule starts.
+    /// Forwarded traffic only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 10))]
+    pub schedule: Option<String>,
     /// Free-form note, not rendered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
