@@ -3277,6 +3277,7 @@ fn caps_build_trees_and_classify() {
              update @caps_mac { ether saddr timeout 1h : meta priority } meta priority set 0",
             "iifname \"lan0\" ip6 saddr != { ::, fe80::/10 } \
              meta priority set ether saddr map @caps_mac \
+             update @caps_mac { ether saddr timeout 1h : meta priority } \
              update @caps_6 { ip6 saddr timeout 1h : meta priority } meta priority set 0",
         ]
     );

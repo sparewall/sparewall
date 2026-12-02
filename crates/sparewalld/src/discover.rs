@@ -306,8 +306,9 @@ pub fn learned_classes(json: &serde_json::Value) -> Vec<(String, u16)> {
 /// A `device_cap`'s learned MACs (#330) whose class isn't their lease's
 /// address's any more, and the IPv6 addresses learned in those classes:
 /// to remove, as nft keeps a learned class while the MAC sends, and both
-/// are learned again in the right class from the next packets. A MAC with
-/// no lease in a capped network keeps its class until it expires.
+/// are learned again in the right class from the next packets. A lease of
+/// an uncapped address counts: the MAC is no longer capped. A MAC with no
+/// lease at all keeps its class until it expires.
 pub fn caps_moved(
     classes: &BTreeMap<Ipv4Addr, u16>,
     leases: &[Lease],
@@ -317,12 +318,15 @@ pub fn caps_moved(
     let mut stale: BTreeSet<u16> = BTreeSet::new();
     let mut out_macs = Vec::new();
     for (mac, class) in macs {
-        let now: BTreeSet<u16> = leases
+        let theirs: Vec<&Lease> = leases
             .iter()
             .filter(|l| l.mac.eq_ignore_ascii_case(mac))
+            .collect();
+        let now: BTreeSet<u16> = theirs
+            .iter()
             .filter_map(|l| classes.get(&l.address).copied())
             .collect();
-        if !now.is_empty() && !now.contains(class) {
+        if !theirs.is_empty() && !now.contains(class) {
             stale.insert(*class);
             out_macs.push(mac.clone());
         }
@@ -577,7 +581,8 @@ mod tests {
             ["52:54:00:00:00:01", "5343:a"],
             [{"elem": {"val": "52:54:00:00:00:02", "timeout": 3600, "expires": 10}}, "5343:3"],
             [{"elem": {"val": "52:54:00:00:00:03", "timeout": 3600, "expires": 10}}, "5343:4"],
-            [{"elem": {"val": "52:54:00:00:00:04", "timeout": 3600, "expires": 10}}, "5343:5"]
+            [{"elem": {"val": "52:54:00:00:00:04", "timeout": 3600, "expires": 10}}, "5343:5"],
+            [{"elem": {"val": "52:54:00:00:00:05", "timeout": 3600, "expires": 10}}, "5343:7"]
         ]}}]});
         let macs = learned_classes(&m);
         assert_eq!(
@@ -586,12 +591,14 @@ mod tests {
                 ("52:54:00:00:00:02".to_string(), 3),
                 ("52:54:00:00:00:03".to_string(), 4),
                 ("52:54:00:00:00:04".to_string(), 5),
+                ("52:54:00:00:00:05".to_string(), 7),
             ]
         );
         let v6 = [
             ("2001:db8::2".to_string(), 3),
             ("2001:db8::3".to_string(), 4),
             ("2001:db8::4".to_string(), 5),
+            ("2001:db8::5".to_string(), 7),
         ];
         let classes: BTreeMap<Ipv4Addr, u16> = [
             ("192.0.2.100".parse().unwrap(), 3),
@@ -606,14 +613,16 @@ mod tests {
             hostname: None,
         };
         // :02 keeps its address; :03 moved to :102's class; :04 has no
-        // lease (it keeps its class until it expires).
+        // lease (it keeps its class until it expires); :05 moved to an
+        // address no cap covers.
         let leases = [
             lease("52:54:00:00:00:02", "192.0.2.100"),
             lease("52:54:00:00:00:03", "192.0.2.102"),
+            lease("52:54:00:00:00:05", "198.51.100.5"),
         ];
         let (m, a) = caps_moved(&classes, &leases, &macs, &v6);
-        assert_eq!(m, ["52:54:00:00:00:03"]);
-        assert_eq!(a, ["2001:db8::3"]);
+        assert_eq!(m, ["52:54:00:00:00:03", "52:54:00:00:00:05"]);
+        assert_eq!(a, ["2001:db8::3", "2001:db8::5"]);
     }
 
     #[test]

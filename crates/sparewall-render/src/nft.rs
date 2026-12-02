@@ -348,7 +348,8 @@ fn priority_chain(doc: &Document) -> String {
 /// capped IPv4 address in `caps_mac` with the address's class (a
 /// reservation's MAC is there from the start), and an IPv6 address a MAC
 /// in `caps_mac` sends from in `caps_6` with the MAC's class. Each stays
-/// an hour after its last packet. `meta priority` carries the class from
+/// an hour after its last packet; a MAC's IPv6 packets keep it too, so a
+/// host that stops sending IPv4 stays capped. `meta priority` carries the class from
 /// the lookup to the update, and is cleared after. A learned class isn't
 /// replaced by the next packet: sparewalld takes a MAC out once DHCP has
 /// leased it an address of another class, and its IPv6 addresses with it.
@@ -404,6 +405,7 @@ fn caps_chain(doc: &Document, sc: &mut Script) -> String {
                      meta priority set 0\n\
                      iifname {ifs} ip6 saddr != {{ ::, fe80::/10 }} \
                      meta priority set ether saddr map @caps_mac \
+                     update @caps_mac {{ ether saddr timeout {LEARN_TIMEOUT} : meta priority }} \
                      update @caps_6 {{ ip6 saddr timeout {LEARN_TIMEOUT} : meta priority }} \
                      meta priority set 0\n"
                 ),
