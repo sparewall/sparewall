@@ -1,5 +1,14 @@
 import { BreakpointObserver } from '@angular/cdk/layout';
-import { Component, OnDestroy, OnInit, computed, inject, signal } from '@angular/core';
+import {
+  Component,
+  ElementRef,
+  OnDestroy,
+  OnInit,
+  computed,
+  inject,
+  signal,
+  viewChild,
+} from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
@@ -55,6 +64,14 @@ export class Shell implements OnInit, OnDestroy {
     { initialValue: false },
   );
   protected readonly drawer = signal(false);
+  private readonly main = viewChild.required<ElementRef<HTMLElement>>('main');
+
+  /** The skip link: focus to the page, past the toolbar and the navigation.
+   * Not by its href, which the router's base would make a navigation. */
+  protected skip(e: Event): void {
+    e.preventDefault();
+    this.main().nativeElement.focus();
+  }
 
   private readonly allPages = [
     { path: '/status', icon: 'monitor_heart', label: 'Status', role: 'viewer' as Role },

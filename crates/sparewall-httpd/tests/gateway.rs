@@ -443,10 +443,13 @@ fn files_and_the_description() {
         (r.status, r.body.as_slice()),
         (200, &b"<html>ui</html>"[..])
     );
+    let csp = r.header("content-security-policy").unwrap();
+    assert!(csp.contains("default-src 'self'"), "{csp}");
     assert!(
-        r.header("content-security-policy")
-            .unwrap()
-            .contains("default-src 'self'")
+        csp.contains(
+            "require-trusted-types-for 'script'; trusted-types angular angular#components"
+        ),
+        "{csp}"
     );
     let r = request(&n, "GET", "/status/pair", &[], "");
     assert_eq!(

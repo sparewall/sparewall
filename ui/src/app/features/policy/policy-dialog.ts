@@ -47,7 +47,7 @@ export function withScheduleChoices(schema: JsonSchema7, names: string[]): JsonS
   const sched = (out.properties!['rules'].additionalProperties as JsonSchema7).properties![
     'schedule'
   ];
-  sched.enum = [...names].sort();
+  sched.enum = names.toSorted();
   return out;
 }
 

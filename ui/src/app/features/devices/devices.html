@@ -37,9 +37,9 @@
 }
 
 <section>
-  <h2>Devices</h2>
+  <h2 id="devices-heading">Devices</h2>
   @if (devices().length || removed().length) {
-    <div class="table">
+    <div class="table" tabindex="0" role="region" aria-labelledby="devices-heading">
       <table data-testid="devices">
         <thead>
           <tr>
@@ -112,7 +112,7 @@
 
 <section>
   <div class="section-header">
-    <h2>Seen on the inside networks</h2>
+    <h2 id="seen-heading">Seen on the inside networks</h2>
     <button matButton type="button" (click)="load()" [disabled]="loading()">
       <mat-icon>refresh</mat-icon>
       Refresh
@@ -123,7 +123,13 @@
     the master's view is the useful one).
   </p>
   @if (seen().length) {
-    <div class="table" [class.loading]="loading()">
+    <div
+      class="table"
+      [class.loading]="loading()"
+      tabindex="0"
+      role="region"
+      aria-labelledby="seen-heading"
+    >
       <table data-testid="discovered">
         <thead>
           <tr>

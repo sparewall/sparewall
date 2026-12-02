@@ -216,6 +216,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: API types match docs/api/openapi.json
         run: npm run api:check
+      - name: The icon font has every icon in use
+        run: npm run icons:check
       - run: npm run format:check
       - run: npm test
       - run: npm run build

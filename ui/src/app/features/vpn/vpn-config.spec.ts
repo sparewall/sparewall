@@ -88,10 +88,10 @@ describe('VpnConfig (#310)', () => {
       ['org.sparewall.Firewall.VpnClientConfig', { instance: 'ra', peer: 'alice', port: null }],
     ]);
     expect(el.querySelector('pre')!.textContent).toBe(CONF);
-    // The same SVG as the library draws for the text, as the DOM writes it.
-    const want = document.createElement('div');
-    want.innerHTML = qrSvg(CONF);
-    expect(el.querySelector('.qr')!.innerHTML).toBe(want.innerHTML);
+    // The library's SVG of the text, as an image with a text alternative.
+    const qr = el.querySelector<HTMLImageElement>('img.qr')!;
+    expect(qr.getAttribute('src')).toBe(`data:image/svg+xml,${encodeURIComponent(qrSvg(CONF))}`);
+    expect(qr.alt).toBe('QR code of the configuration');
     expect(el.textContent).toContain('ra-alice.conf');
   });
 

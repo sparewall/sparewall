@@ -5,7 +5,6 @@ import { MAT_DIALOG_DATA, MatDialogModule } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatIconModule } from '@angular/material/icon';
 import { MatSelectModule } from '@angular/material/select';
-import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 import { renderSVG } from 'uqr';
 
 import { ApiClient, CallFailed } from '../../api/api-client';
@@ -76,7 +75,7 @@ export function qrSvg(text: string): string {
         }
       } @else {
         @if (!data.site) {
-          <div class="qr" [innerHTML]="qr()" aria-label="QR code of the configuration"></div>
+          <img class="qr" [src]="qr()" alt="QR code of the configuration" />
         }
         <pre>{{ config() }}</pre>
       }
@@ -107,6 +106,7 @@ export function qrSvg(text: string): string {
       overflow-x: auto;
     }
     .qr {
+      display: block;
       width: min(320px, 100%);
       margin: 0 auto 8px;
       background: white;
@@ -122,15 +122,15 @@ export function qrSvg(text: string): string {
 export class VpnConfig {
   protected readonly data = inject<VpnConfigData>(MAT_DIALOG_DATA);
   private readonly api = inject(ApiClient);
-  private readonly sanitizer = inject(DomSanitizer);
   protected port = this.data.ports[0];
   protected readonly config = signal<string | null>(null);
   protected readonly busy = signal(false);
   protected readonly failure = signal<string | null>(null);
-  /** The library's own SVG of the text, which holds nothing but the code. */
-  protected readonly qr = computed<SafeHtml>(() => {
+  /** The library's SVG of the text, as an image: nothing of it is markup
+   * in the page, so there is nothing to trust past Angular's sanitizer. */
+  protected readonly qr = computed(() => {
     const c = this.config();
-    return c ? this.sanitizer.bypassSecurityTrustHtml(qrSvg(c)) : '';
+    return c ? `data:image/svg+xml,${encodeURIComponent(qrSvg(c))}` : '';
   });
   protected readonly fileName = computed(() => `${this.data.instance}-${this.data.peer}.conf`);
 
