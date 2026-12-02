@@ -11,7 +11,7 @@ const PLAIN = new Set(
   `action address addresses advert allow allowed anti at backup bandwidth block blocklists bond
   buckets cake certificate certificates challenge channel check checksum
   client clients cluster comment connections conntrack credentials daily
-  days delay destination devices direction directory discover domain dynamic elements email enabled endpoint
+  days delay destination devices direction directory discover domain download dynamic elements email enabled endpoint
   established extra fairness filters forwarders forwards from gateway generations group
   hairpin hash hold hook hostname hourly intercept interval kea keepalive key keys kill
   last lease length limit listen lists lockout log logging management max members name

@@ -2088,12 +2088,8 @@ impl Validator<'_> {
         }
     }
 
-    /// `blocklists` (#379).
-    /// Devices (#365): named like a blocklist (their sets' names follow),
-    /// never like an object, which rules name the same way; identified by
-    /// something; each MAC one device's.
-    /// A network's CAKE (#329): one rate by either name, each readable,
-    /// and an overhead networkd takes.
+    /// A network's CAKE (#329): an upload rate by either name, a download
+    /// rate, or both; each readable; and an overhead networkd takes.
     fn cake(&mut self, p: &str, cake: &crate::model::Cake) {
         use crate::qos::{OVERHEAD_BYTES, rate};
         match (&cake.upload, &cake.bandwidth) {
@@ -2101,10 +2097,16 @@ impl Validator<'_> {
                 format!("{p}.bandwidth"),
                 "bandwidth is upload's old name: set upload only",
             ),
-            (None, None) => self.err(p, "needs an upload rate"),
+            (None, None) if cake.download.is_none() => {
+                self.err(p, "needs a rate: upload, download or both")
+            }
             _ => {}
         }
-        for (k, v) in [("upload", &cake.upload), ("bandwidth", &cake.bandwidth)] {
+        for (k, v) in [
+            ("upload", &cake.upload),
+            ("bandwidth", &cake.bandwidth),
+            ("download", &cake.download),
+        ] {
             if let Some(v) = v
                 && rate(v).is_none()
             {
@@ -2176,6 +2178,9 @@ impl Validator<'_> {
         }
     }
 
+    /// Devices (#365): named like a blocklist (their sets' names follow),
+    /// never like an object, which rules name the same way; identified by
+    /// something; each MAC one device's.
     fn devices(&mut self) {
         use crate::devices::{MAX_FIXED, macs, name_ok, reservation};
         let doc = self.doc;
@@ -2255,6 +2260,7 @@ impl Validator<'_> {
         }
     }
 
+    /// `blocklists` (#379).
     fn blocklists(&mut self) {
         use crate::blocklists::{MIN_REFRESH_SECS, entry, name_ok};
         let doc = self.doc;

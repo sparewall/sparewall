@@ -11,6 +11,10 @@
 #   echo.py whoami            TCP on 7002: answers with the address the
 #                             connection came from, then closes
 #   echo.py ask HOST PORT     connect once and print the answer
+#   echo.py bulk              TCP on 7010: sends zeros to each connection
+#                             until it closes (a download, #329)
+#   echo.py drain HOST S N    N connections to HOST's bulk port, read for
+#                             S seconds, then print the bytes read
 import socket, sys, threading, time
 def serve(c):
     f = c.makefile("rwb", buffering=0)
@@ -28,6 +32,38 @@ elif sys.argv[1] == "whoami":
         c, a = s.accept()
         c.sendall(a[0].encode() + b"\n")
         c.close()
+elif sys.argv[1] == "bulk":
+    def pour(c):
+        chunk = bytes(65536)
+        try:
+            while True:
+                c.sendall(chunk)
+        except OSError:
+            c.close()
+    s = socket.create_server(("0.0.0.0", 7010))
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=pour, args=(c,), daemon=True).start()
+elif sys.argv[1] == "drain":
+    end = time.time() + float(sys.argv[3])
+    total = [0]
+    def drink():
+        c = socket.create_connection((sys.argv[2], 7010), timeout=5)
+        while time.time() < end:
+            try:
+                n = len(c.recv(65536))
+            except socket.timeout:
+                continue
+            if not n:
+                break
+            total[0] += n
+        c.close()
+    ts = [threading.Thread(target=drink) for _ in range(int(sys.argv[4]))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    print(total[0], flush=True)
 elif sys.argv[1] == "ask":
     c = socket.create_connection((sys.argv[2], int(sys.argv[3])), timeout=5)
     print(c.makefile().readline().strip(), flush=True)

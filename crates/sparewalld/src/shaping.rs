@@ -1,0 +1,401 @@
+//! Queue management on the WAN (#329) that networkd can't set: the
+//! redirect of the WAN's downloads to the IFB (a tc filter), and CAKE on
+//! the IFB in its `ingress` mode. networkd creates the IFB and puts CAKE
+//! on the WAN's uploads. Every round this compares what `tc` reports with
+//! what the document asks for and sets what differs, so a link networkd
+//! reconfigures, or an IFB it recreates, is shaped again within a round.
+//! It also removes what a document no longer asks for, which networkd
+//! leaves in place: the redirect, the IFB, and the uploads' CAKE.
+
+use std::time::Duration;
+
+use serde_json::Value;
+use sparewall_config::Document;
+use sparewall_config::model::NetworkRole;
+use sparewall_config::qos::{DSCP_MARK, DSCP_SET, IFB_IFACE, download_args};
+use sparewall_core::{Check, Level};
+use tokio::sync::broadcast;
+
+use crate::service::{Core, with_core_raw};
+
+const CHECK: &str = "shaping";
+const ROUND: Duration = Duration::from_secs(10);
+
+/// What the document asks of the WAN's link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+    /// The WAN's own link (a pair's lower link, under its macvlan).
+    pub link: String,
+    /// CAKE's arguments for the IFB, with a download rate.
+    pub download: Option<Vec<String>>,
+    /// Whether networkd puts CAKE on the link's uploads.
+    pub upload: bool,
+    /// The download rate as written, for health.
+    pub rate: Option<String>,
+}
+
+pub fn wanted(doc: &Document) -> Option<Wanted> {
+    let (name, net) = doc
+        .networks
+        .iter()
+        .find(|(_, n)| n.role == NetworkRole::Wan)?;
+    let link = doc.network_iface(name)?.to_string();
+    let cake = net.cake.as_ref();
+    Some(Wanted {
+        link,
+        download: cake.and_then(download_args),
+        upload: cake.is_some_and(|c| c.upload().is_some()),
+        rate: cake.and_then(|c| c.download.clone()),
+    })
+}
+
+/// What `tc` reports on the WAN's link and the IFB.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// The link has an ingress qdisc.
+    pub ingress: bool,
+    /// Its ingress filters redirect to the IFB.
+    pub redirect: bool,
+    /// Its root qdisc is CAKE (the uploads').
+    pub root_cake: bool,
+    /// The IFB exists.
+    pub ifb: bool,
+    /// The IFB's root qdisc is CAKE in ingress mode.
+    pub ifb_cake: bool,
+}
+
+/// From `tc -j qdisc show dev <link>`, `tc -j filter show dev <link>
+/// ingress` and `tc -j qdisc show dev swifb` (`None` if there's no IFB).
+pub fn seen(link_qdiscs: &Value, link_filters: &Value, ifb_qdiscs: Option<&Value>) -> Seen {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let qd = list(link_qdiscs);
+    let is_root_cake = |q: &Value| q["kind"] == "cake" && q["root"].as_bool() == Some(true);
+    Seen {
+        ingress: qd.iter().any(|q| q["kind"] == "ingress"),
+        redirect: list(link_filters).iter().any(|f| {
+            f.to_string()
+                .contains(&format!("\"to_dev\":\"{IFB_IFACE}\""))
+        }),
+        root_cake: qd.iter().any(is_root_cake),
+        ifb: ifb_qdiscs.is_some(),
+        ifb_cake: ifb_qdiscs.is_some_and(|v| {
+            list(v)
+                .iter()
+                .any(|q| is_root_cake(q) && q["options"]["ingress"].as_bool() == Some(true))
+        }),
+    }
+}
+
+/// The `tc` and `ip` commands that bring `seen` to `want`. `changed`:
+/// the document's download settings differ from the last ones set, so
+/// the IFB's CAKE is set again even though one is there.
+pub fn steps(want: &Wanted, seen: &Seen, changed: bool) -> Vec<Vec<String>> {
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    let link = want.link.as_str();
+    let mut out = Vec::new();
+    match &want.download {
+        Some(args) => {
+            if !seen.ingress {
+                out.push(v(&[
+                    "tc", "qdisc", "replace", "dev", link, "handle", "ffff:", "ingress",
+                ]));
+            }
+            if !seen.ingress || !seen.redirect {
+                // A connection's priority, in its mark, onto each
+                // download's DSCP, then on to the IFB.
+                let (mask, set) = (format!("{DSCP_MARK:#010x}"), format!("{DSCP_SET:#010x}"));
+                out.push(v(&[
+                    "tc", "filter", "replace", "dev", link, "parent", "ffff:", "prio", "10",
+                    "handle", "1", "protocol", "all", "matchall", "action", "ctinfo", "dscp",
+                    &mask, &set, "action", "mirred", "egress", "redirect", "dev", IFB_IFACE,
+                ]));
+            }
+            if seen.ifb && (!seen.ifb_cake || changed) {
+                let mut c = v(&["tc", "qdisc", "replace", "dev", IFB_IFACE, "root"]);
+                c.extend(args.iter().cloned());
+                out.push(c);
+            }
+        }
+        None => {
+            if seen.ingress {
+                out.push(v(&["tc", "qdisc", "del", "dev", link, "ingress"]));
+            }
+            if seen.ifb {
+                out.push(v(&["ip", "link", "del", "dev", IFB_IFACE]));
+            }
+        }
+    }
+    if !want.upload && seen.root_cake {
+        out.push(v(&["tc", "qdisc", "del", "dev", link, "root"]));
+    }
+    out
+}
+
+/// Health while downloads are to be shaped.
+pub fn assess(want: &Wanted, seen: &Seen, error: Option<&str>) -> Vec<Check> {
+    let Some(rate) = &want.rate else {
+        return vec![];
+    };
+    let missing: Vec<&str> = [
+        (!seen.ifb, "the IFB"),
+        (!(seen.ingress && seen.redirect), "the redirect to it"),
+        (seen.ifb && !seen.ifb_cake, "its CAKE"),
+    ]
+    .into_iter()
+    .filter_map(|(m, what)| m.then_some(what))
+    .collect();
+    let check = if missing.is_empty() {
+        Check::new(
+            CHECK,
+            Level::Ok,
+            format!("downloads shaped at {rate} on {IFB_IFACE}"),
+        )
+    } else {
+        let why = error.map(|e| format!(": {e}")).unwrap_or_default();
+        Check::new(
+            CHECK,
+            Level::Degraded,
+            format!(
+                "downloads aren't shaped, missing {}{why}",
+                missing.join(", ")
+            ),
+        )
+    };
+    vec![check]
+}
+
+async fn run(cmd: &[String]) -> Result<String, String> {
+    let out = tokio::process::Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("{}: {e}", cmd[0]))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!(
+            "{}: {}",
+            cmd.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+async fn tc_json(args: &[&str]) -> Result<Value, String> {
+    let mut cmd = vec!["tc".to_string(), "-j".to_string()];
+    cmd.extend(args.iter().map(|s| s.to_string()));
+    let out = run(&cmd).await?;
+    if out.trim().is_empty() {
+        return Ok(Value::Array(vec![]));
+    }
+    serde_json::from_str(&out).map_err(|e| format!("tc -j {}: {e}", args.join(" ")))
+}
+
+async fn look(link: &str) -> Result<Seen, String> {
+    let q = tc_json(&["qdisc", "show", "dev", link]).await?;
+    let f = tc_json(&["filter", "show", "dev", link, "ingress"]).await?;
+    // No IFB: tc says it can't find the device.
+    let ifb = tc_json(&["qdisc", "show", "dev", IFB_IFACE]).await.ok();
+    Ok(seen(&q, &f, ifb.as_ref()))
+}
+
+pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
+    let mut rx = events.subscribe();
+    let mut last: Option<Wanted> = None;
+    loop {
+        let want = with_core_raw(&core, &events, |c| {
+            Ok(c.active_document()?.as_ref().and_then(wanted))
+        })
+        .await
+        .ok()
+        .flatten();
+        let mut checks = vec![];
+        if let Some(want) = &want {
+            let changed = last.as_ref().is_some_and(|l| l.download != want.download);
+            let mut error = None;
+            match look(&want.link).await {
+                Ok(before) => {
+                    for cmd in steps(want, &before, changed) {
+                        if let Err(e) = run(&cmd).await {
+                            tracing::warn!(error = %e, "couldn't set the WAN's shaping");
+                            error = Some(e);
+                            break;
+                        }
+                    }
+                    if error.is_none() {
+                        last = Some(want.clone());
+                    }
+                    let after = look(&want.link).await.unwrap_or_default();
+                    checks = assess(want, &after, error.as_deref());
+                }
+                Err(e) => checks = assess(want, &Seen::default(), Some(&e)),
+            }
+        }
+        let _ = with_core_raw(&core, &events, move |c| {
+            c.set_named_checks(CHECK, checks);
+            Ok(())
+        })
+        .await;
+        let _ = tokio::time::timeout(ROUND, async {
+            loop {
+                match rx.recv().await {
+                    Ok(v)
+                        if ["applied", "rolled-back"]
+                            .contains(&v["type"].as_str().unwrap_or_default()) =>
+                    {
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn want(download: bool, upload: bool) -> Wanted {
+        Wanted {
+            link: "wan0".into(),
+            download: download.then(|| {
+                vec![
+                    "cake".into(),
+                    "bandwidth".into(),
+                    "400000000bit".into(),
+                    "ingress".into(),
+                ]
+            }),
+            upload,
+            rate: download.then(|| "400mbit".into()),
+        }
+    }
+
+    /// As tc 6.x prints them.
+    fn shaped() -> (Value, Value, Value) {
+        (
+            json!([
+                {"kind": "cake", "handle": "8001:", "root": true, "refcnt": 2, "options": {"bandwidth": 5000000, "ingress": false}},
+                {"kind": "ingress", "handle": "ffff:", "parent": "ffff:fff1", "options": {}}
+            ]),
+            json!([
+                {"protocol": "all", "pref": 10, "kind": "matchall", "chain": 0},
+                {"protocol": "all", "pref": 10, "kind": "matchall", "chain": 0, "options": {"handle": 1, "actions": [
+                    {"order": 1, "kind": "ctinfo"},
+                    {"order": 2, "kind": "mirred", "mirred_action": "redirect", "direction": "egress", "to_dev": "swifb"}
+                ]}}
+            ]),
+            json!([{"kind": "cake", "handle": "8002:", "root": true, "options": {"bandwidth": 50000000, "ingress": true}}]),
+        )
+    }
+
+    #[test]
+    fn reads_what_tc_reports() {
+        let (q, f, i) = shaped();
+        let s = seen(&q, &f, Some(&i));
+        assert_eq!(
+            s,
+            Seen {
+                ingress: true,
+                redirect: true,
+                root_cake: true,
+                ifb: true,
+                ifb_cake: true
+            }
+        );
+        assert!(steps(&want(true, true), &s, false).is_empty());
+        let check = &assess(&want(true, true), &s, None)[0];
+        assert_eq!(check.level, Level::Ok);
+        assert_eq!(check.message, "downloads shaped at 400mbit on swifb");
+    }
+
+    #[test]
+    fn sets_what_is_missing() {
+        // A fresh link: networkd made the IFB, nothing else is there.
+        let fresh = Seen {
+            ifb: true,
+            ..Seen::default()
+        };
+        let cmds: Vec<String> = steps(&want(true, false), &fresh, false)
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert_eq!(
+            cmds,
+            [
+                "tc qdisc replace dev wan0 handle ffff: ingress",
+                "tc filter replace dev wan0 parent ffff: prio 10 handle 1 protocol all matchall \
+                 action ctinfo dscp 0xfc000000 0x01000000 action mirred egress redirect dev swifb",
+                "tc qdisc replace dev swifb root cake bandwidth 400000000bit ingress",
+            ]
+        );
+        let check = &assess(&want(true, false), &fresh, Some("tc: busy"))[0];
+        assert_eq!(check.level, Level::Degraded);
+        assert_eq!(
+            check.message,
+            "downloads aren't shaped, missing the redirect to it, its CAKE: tc: busy"
+        );
+        // A changed rate: the IFB's CAKE again, nothing else.
+        let (q, f, i) = shaped();
+        let all = seen(&q, &f, Some(&i));
+        let cmds = steps(&want(true, true), &all, true);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0][..4], ["tc", "qdisc", "replace", "dev"]);
+        // No IFB yet: nothing to put CAKE on; the next round will.
+        let none = Seen::default();
+        assert!(
+            !steps(&want(true, false), &none, false)
+                .iter()
+                .any(|c| c.contains(&"swifb".to_string()) && c[1] == "qdisc")
+        );
+    }
+
+    #[test]
+    fn removes_what_is_no_longer_asked_for() {
+        let (q, f, i) = shaped();
+        let all = seen(&q, &f, Some(&i));
+        let cmds: Vec<String> = steps(&want(false, false), &all, false)
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert_eq!(
+            cmds,
+            [
+                "tc qdisc del dev wan0 ingress",
+                "ip link del dev swifb",
+                "tc qdisc del dev wan0 root",
+            ]
+        );
+        // Uploads only: the downloads' parts go, the uploads' CAKE stays.
+        let cmds = steps(&want(false, true), &all, false);
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| c.join(" ") == "tc qdisc del dev wan0 root")
+        );
+        assert!(assess(&want(false, true), &all, None).is_empty());
+    }
+
+    #[test]
+    fn the_document_says_which_link() {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/two-nic.yaml"
+        ))
+        .unwrap();
+        let mut doc = sparewall_config::parse(&text, sparewall_config::Format::Yaml).unwrap();
+        let w = wanted(&doc).unwrap();
+        assert_eq!((w.download, w.upload), (None, false));
+        doc.networks.get_mut("wan").unwrap().cake = Some(
+            serde_json::from_value(json!({"download": "400mbit", "upload": "40mbit"})).unwrap(),
+        );
+        let w = wanted(&doc).unwrap();
+        assert_eq!(w.link, doc.network_iface("wan").unwrap());
+        assert!(w.upload && w.download.is_some());
+    }
+}

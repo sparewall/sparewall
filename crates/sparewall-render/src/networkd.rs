@@ -191,6 +191,9 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
             vmac_link(doc, name, net, out);
         }
         ipv6_gateway_link(doc, name, net, out);
+        if net.cake.as_ref().is_some_and(|c| c.download.is_some()) {
+            download_ifb(out);
+        }
     }
     for (name, vpn) in &doc.vpn {
         remote_access(doc, name, vpn, out);
@@ -327,9 +330,40 @@ fn network_body(ini: &mut Ini, doc: &Document, node: &str, name: &str, net: &Net
     if let Some(v6) = inside {
         inside_ipv6_sections(ini, doc, name, v6, false);
     }
-    if let Some(cake) = &net.cake {
+    if let Some(cake) = net.cake.as_ref().filter(|c| c.upload().is_some()) {
         cake_section(ini, cake);
     }
+}
+
+/// The IFB the WAN's downloads are redirected to (#329): up, with no
+/// address and no qdisc of networkd's. sparewalld adds the redirect and
+/// the IFB's CAKE (`ingress` mode, which networkd's `[CAKE]` lacks).
+fn download_ifb(out: &mut Rendered) {
+    use sparewall_config::qos::IFB_IFACE;
+    let mut nd = Ini::new();
+    nd.section("NetDev")
+        .set("Name", IFB_IFACE)
+        .set("Kind", "ifb")
+        .set("Description", "Sparewall WAN downloads, for shaping");
+    out.add(
+        Subsystem::Networkd,
+        format!("40-sparewall-{IFB_IFACE}.netdev"),
+        nd.build(),
+    );
+    let mut nn = Ini::new();
+    nn.section("Match").set("Name", IFB_IFACE);
+    nn.section("Link")
+        .set("RequiredForOnline", "no")
+        .set("ActivationPolicy", "up");
+    nn.section("Network")
+        .set("LinkLocalAddressing", "no")
+        .set("IPv6AcceptRA", "no")
+        .set("ConfigureWithoutCarrier", "yes");
+    out.add(
+        Subsystem::Networkd,
+        format!("40-sparewall-{IFB_IFACE}.network"),
+        nn.build(),
+    );
 }
 
 /// The WAN's uploads through CAKE (#329), with its framing, fairness and

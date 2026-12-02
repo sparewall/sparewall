@@ -36,6 +36,59 @@ pub fn framing(o: Overhead) -> (i16, Option<u16>, Compensation) {
     }
 }
 
+/// The IFB downloads are redirected to, for CAKE on their way in.
+pub const IFB_IFACE: &str = "swifb";
+
+/// The conntrack mark bits that carry a connection's DSCP (the top six)
+/// and that it was set (the flag under them), for priorities: the WAN's
+/// ingress copies the DSCP onto each download before CAKE sees it.
+pub const DSCP_MARK: u32 = 0xfc00_0000;
+pub const DSCP_SET: u32 = 0x0100_0000;
+
+/// CAKE's arguments for the downloads, after `tc qdisc replace dev
+/// swifb root`: the rate, `ingress` (dropped packets count against it, as
+/// a shaper behind the bottleneck must), the framing, fairness by inside
+/// host behind the NAT, and the tins. `None` without a download rate.
+pub fn download_args(cake: &crate::model::Cake) -> Option<Vec<String>> {
+    use crate::model::{Fairness, OverheadPreset};
+    let bits = rate(cake.download.as_deref()?)?;
+    let mut a = vec![
+        "cake".into(),
+        "bandwidth".into(),
+        format!("{bits}bit"),
+        "ingress".into(),
+    ];
+    let (bytes, mpu, comp) = framing(
+        cake.overhead
+            .unwrap_or(Overhead::Preset(OverheadPreset::Ethernet)),
+    );
+    a.extend(["overhead".into(), bytes.to_string()]);
+    if let Some(m) = mpu {
+        a.extend(["mpu".into(), m.to_string()]);
+    }
+    a.push(
+        match comp {
+            Compensation::None => "noatm",
+            Compensation::Atm => "atm",
+            Compensation::Ptm => "ptm",
+        }
+        .into(),
+    );
+    match cake.fairness.unwrap_or_default() {
+        Fairness::Flows => a.push("flows".into()),
+        // Downloads: by the inside host they go to, found behind the NAT
+        // through conntrack.
+        Fairness::Hosts => a.extend(["dual-dsthost".into(), "nat".into()]),
+    }
+    a.push(
+        serde_json::to_value(cake.diffserv.unwrap_or_default())
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "besteffort".into()),
+    );
+    Some(a)
+}
+
 /// The bytes a framing may add: networkd's range for `OverheadBytes=`.
 pub const OVERHEAD_BYTES: std::ops::RangeInclusive<i16> = -64..=256;
 
@@ -74,6 +127,29 @@ pub fn networkd_rate(bits: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_args_say_what_networkd_says_for_uploads() {
+        let cake: crate::model::Cake = serde_json::from_value(serde_json::json!({
+            "download": "400mbit", "overhead": "docsis", "fairness": "hosts", "diffserv": "diffserv4"
+        }))
+        .unwrap();
+        assert_eq!(
+            download_args(&cake).unwrap().join(" "),
+            "cake bandwidth 400000000bit ingress overhead 18 mpu 64 noatm dual-dsthost nat diffserv4"
+        );
+        let cake: crate::model::Cake = serde_json::from_value(
+            serde_json::json!({"download": "20mbit", "overhead": "pppoe-vcmux"}),
+        )
+        .unwrap();
+        assert_eq!(
+            download_args(&cake).unwrap().join(" "),
+            "cake bandwidth 20000000bit ingress overhead 32 atm flows besteffort"
+        );
+        let up: crate::model::Cake =
+            serde_json::from_value(serde_json::json!({"upload": "20mbit"})).unwrap();
+        assert_eq!(download_args(&up), None);
+    }
 
     #[test]
     fn rates_read_as_tc_writes_them() {

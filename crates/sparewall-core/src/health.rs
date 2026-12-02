@@ -52,6 +52,7 @@ pub const ADVISORY: &[&str] = &[
     "seed",
     "selinux",
     "services",
+    "shaping",
     "tls",
     "upgrade",
 ];
