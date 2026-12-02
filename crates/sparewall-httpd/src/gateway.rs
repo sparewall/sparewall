@@ -77,7 +77,10 @@ fn unauthenticated(reason: &str) -> Response<Body> {
     )
 }
 
-/// The headers every response carries.
+/// The headers every response carries. Trusted Types (#479): the page's
+/// HTML and script sinks take only what Angular's own policies make
+/// (`angular` for its sanitizer, `angular#components` for the CDK's), so a
+/// string from anywhere else can't become markup or script.
 fn harden(r: &mut Response<Body>) {
     let h = r.headers_mut();
     for (k, v) in [
@@ -88,7 +91,8 @@ fn harden(r: &mut Response<Body>) {
         (
             "content-security-policy",
             "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
-             frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+             frame-ancestors 'none'; base-uri 'self'; form-action 'self'; \
+             require-trusted-types-for 'script'; trusted-types angular angular#components",
         ),
     ] {
         h.insert(k, HeaderValue::from_static(v));
