@@ -795,7 +795,7 @@ at fw1 'sudo sparewall merge -f /tmp/cake.json --confirm 0' >/dev/null
 shaping_ok() { at fw1 'sudo sparewall health -v' | grep -q 'shaping *ok *downloads shaped at 16mbit'; }
 wait_for 60 "the shaping check to say downloads are shaped" shaping_ok
 q=$(at fw1 'tc qdisc show dev wan0 root')
-for want in 'bandwidth 40Mbit' 'diffserv4' 'dual-srchost' ' nat ' 'overhead 18' 'mpu 64' 'noatm'; do
+for want in 'qdisc cake 5357: root' 'bandwidth 40Mbit' 'diffserv4' 'dual-srchost' ' nat ' 'overhead 18' 'mpu 64' 'noatm'; do
     grep -q -- "$want" <<<"$q" || fail "the WAN's uploads' CAKE lacks \"$want\": $q"
 done
 q=$(at fw1 'tc qdisc show dev swifb root')

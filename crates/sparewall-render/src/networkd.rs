@@ -372,7 +372,10 @@ fn download_ifb(out: &mut Rendered) {
 fn cake_section(ini: &mut Ini, cake: &sparewall_config::model::Cake) {
     use sparewall_config::model::{Fairness, Overhead, OverheadPreset};
     use sparewall_config::qos::{framing, networkd_rate, rate};
-    let s = ini.section("CAKE").set("Parent", "root");
+    let s = ini.section("CAKE").set("Parent", "root").set(
+        "Handle",
+        format!("{:x}", sparewall_config::qos::UPLOAD_HANDLE),
+    );
     if let Some(r) = cake.upload().and_then(rate) {
         s.set("Bandwidth", networkd_rate(r));
     }

@@ -36,6 +36,11 @@ pub fn framing(o: Overhead) -> (i16, Option<u16>, Compensation) {
     }
 }
 
+/// The handle networkd gives the uploads' CAKE on the WAN ("SW"), so
+/// sparewalld tells it from a root qdisc that isn't Sparewall's and
+/// removes only its own once no document asks for it.
+pub const UPLOAD_HANDLE: u16 = 0x5357;
+
 /// The IFB downloads are redirected to, for CAKE on their way in.
 pub const IFB_IFACE: &str = "swifb";
 

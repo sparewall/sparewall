@@ -6,16 +6,15 @@
 //! reconfigures, or an IFB it recreates, is shaped again within a round.
 //! It also removes what a document no longer asks for, which networkd
 //! leaves in place: the redirect, the IFB, and the uploads' CAKE. Only
-//! what is Sparewall's: a redirect to `swifb`, and a root CAKE while a
-//! marker in the state directory says a document put it there.
+//! what is Sparewall's: a redirect to `swifb`, and a root CAKE with the
+//! handle networkd gives the uploads' ([`UPLOAD_HANDLE`]).
 
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
 use sparewall_config::Document;
 use sparewall_config::model::NetworkRole;
-use sparewall_config::qos::{DSCP_MARK, DSCP_SET, IFB_IFACE, download_args};
+use sparewall_config::qos::{DSCP_MARK, DSCP_SET, IFB_IFACE, UPLOAD_HANDLE, download_args};
 use sparewall_core::{Check, Level};
 use tokio::sync::broadcast;
 
@@ -23,9 +22,6 @@ use crate::service::{Core, with_core_raw};
 
 const CHECK: &str = "shaping";
 const ROUND: Duration = Duration::from_secs(10);
-/// Present while the WAN's root CAKE is the one a document asked
-/// networkd for, so it is the only one this removes.
-const UPLOAD_MARK: &str = "shaping-upload";
 
 /// What the document asks of the WAN's link.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +58,7 @@ pub struct Seen {
     pub ingress: bool,
     /// Its ingress filters redirect to the IFB.
     pub redirect: bool,
-    /// Its root qdisc is CAKE (the uploads').
+    /// Its root qdisc is the uploads' CAKE, by its handle.
     pub root_cake: bool,
     /// The IFB exists.
     pub ifb: bool,
@@ -82,7 +78,9 @@ pub fn seen(link_qdiscs: &Value, link_filters: &Value, ifb_qdiscs: Option<&Value
             f.to_string()
                 .contains(&format!("\"to_dev\":\"{IFB_IFACE}\""))
         }),
-        root_cake: qd.iter().any(is_root_cake),
+        root_cake: qd
+            .iter()
+            .any(|q| is_root_cake(q) && q["handle"] == format!("{UPLOAD_HANDLE:x}:")),
         ifb: ifb_qdiscs.is_some(),
         ifb_cake: ifb_qdiscs.is_some_and(|v| {
             list(v)
@@ -95,9 +93,8 @@ pub fn seen(link_qdiscs: &Value, link_filters: &Value, ifb_qdiscs: Option<&Value
 /// The `tc` and `ip` commands that bring `seen` to `want`. `changed`:
 /// the download settings differ from what this sparewalld last set (or
 /// it hasn't set any since it started), so the IFB's CAKE is set again
-/// even though one is there, as it may be another's. `ours`: the WAN's
-/// root CAKE is a document's, and may go when none asks for it.
-pub fn steps(want: &Wanted, seen: &Seen, changed: bool, ours: bool) -> Vec<Vec<String>> {
+/// even though one is there, as it may be another's.
+pub fn steps(want: &Wanted, seen: &Seen, changed: bool) -> Vec<Vec<String>> {
     let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
     let link = want.link.as_str();
     let mut out = Vec::new();
@@ -134,7 +131,7 @@ pub fn steps(want: &Wanted, seen: &Seen, changed: bool, ours: bool) -> Vec<Vec<S
             }
         }
     }
-    if !want.upload && seen.root_cake && ours {
+    if !want.upload && seen.root_cake {
         out.push(v(&["tc", "qdisc", "del", "dev", link, "root"]));
     }
     out
@@ -209,19 +206,7 @@ async fn look(link: &str) -> Result<Seen, String> {
     Ok(seen(&q, &f, ifb.as_ref()))
 }
 
-/// Keeps the marker in step with what is on the link after a round.
-fn mark_upload(mark: &Path, want: &Wanted, seen: &Seen) {
-    if want.upload && seen.root_cake {
-        if !mark.exists() {
-            let _ = std::fs::write(mark, b"");
-        }
-    } else if !seen.root_cake {
-        let _ = std::fs::remove_file(mark);
-    }
-}
-
-pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>, state: PathBuf) {
-    let mark = state.join(UPLOAD_MARK);
+pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
     let mut rx = events.subscribe();
     let mut last: Option<Wanted> = None;
     // A document with no shaping, once a look found nothing to remove:
@@ -240,7 +225,7 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>, state: P
             let mut error = None;
             match look(&want.link).await {
                 Ok(before) => {
-                    for cmd in steps(want, &before, changed, mark.exists()) {
+                    for cmd in steps(want, &before, changed) {
                         if let Err(e) = run(&cmd).await {
                             tracing::warn!(error = %e, "couldn't set the WAN's shaping");
                             error = Some(e);
@@ -253,7 +238,6 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>, state: P
                     let idle = want.download.is_none() && !want.upload;
                     clean = (idle && error.is_none()).then(|| want.clone());
                     let after = look(&want.link).await.unwrap_or_default();
-                    mark_upload(&mark, want, &after);
                     checks = assess(want, &after, error.as_deref());
                 }
                 Err(e) => checks = assess(want, &Seen::default(), Some(&e)),
@@ -307,7 +291,7 @@ mod tests {
     fn shaped() -> (Value, Value, Value) {
         (
             json!([
-                {"kind": "cake", "handle": "8001:", "root": true, "refcnt": 2, "options": {"bandwidth": 5000000, "ingress": false}},
+                {"kind": "cake", "handle": "5357:", "root": true, "refcnt": 2, "options": {"bandwidth": 5000000, "ingress": false}},
                 {"kind": "ingress", "handle": "ffff:", "parent": "ffff:fff1", "options": {}}
             ]),
             json!([
@@ -335,7 +319,7 @@ mod tests {
                 ifb_cake: true
             }
         );
-        assert!(steps(&want(true, true), &s, false, true).is_empty());
+        assert!(steps(&want(true, true), &s, false).is_empty());
         let check = &assess(&want(true, true), &s, None)[0];
         assert_eq!(check.level, Level::Ok);
         assert_eq!(check.message, "downloads shaped at 400mbit on swifb");
@@ -348,7 +332,7 @@ mod tests {
             ifb: true,
             ..Seen::default()
         };
-        let cmds: Vec<String> = steps(&want(true, false), &fresh, false, false)
+        let cmds: Vec<String> = steps(&want(true, false), &fresh, false)
             .iter()
             .map(|c| c.join(" "))
             .collect();
@@ -370,13 +354,13 @@ mod tests {
         // A changed rate: the IFB's CAKE again, nothing else.
         let (q, f, i) = shaped();
         let all = seen(&q, &f, Some(&i));
-        let cmds = steps(&want(true, true), &all, true, true);
+        let cmds = steps(&want(true, true), &all, true);
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0][..4], ["tc", "qdisc", "replace", "dev"]);
         // No IFB yet: nothing to put CAKE on; the next round will.
         let none = Seen::default();
         assert!(
-            !steps(&want(true, false), &none, false, false)
+            !steps(&want(true, false), &none, false)
                 .iter()
                 .any(|c| c.contains(&"swifb".to_string()) && c[1] == "qdisc")
         );
@@ -386,7 +370,7 @@ mod tests {
     fn removes_what_is_no_longer_asked_for() {
         let (q, f, i) = shaped();
         let all = seen(&q, &f, Some(&i));
-        let cmds: Vec<String> = steps(&want(false, false), &all, false, true)
+        let cmds: Vec<String> = steps(&want(false, false), &all, false)
             .iter()
             .map(|c| c.join(" "))
             .collect();
@@ -399,43 +383,23 @@ mod tests {
             ]
         );
         // Uploads only: the downloads' parts go, the uploads' CAKE stays.
-        let cmds = steps(&want(false, true), &all, false, true);
+        let cmds = steps(&want(false, true), &all, false);
         assert!(
             !cmds
                 .iter()
                 .any(|c| c.join(" ") == "tc qdisc del dev wan0 root")
         );
         assert!(assess(&want(false, true), &all, None).is_empty());
-        // A root CAKE no document put there, and an ingress qdisc without
-        // the redirect: neither is Sparewall's, so both stay.
+        // An ingress qdisc without the redirect isn't Sparewall's: it stays.
         let theirs = Seen {
             ingress: true,
-            root_cake: true,
             ..Seen::default()
         };
-        assert!(steps(&want(false, false), &theirs, false, false).is_empty());
-    }
-
-    #[test]
-    fn the_marker_follows_the_uploads_cake() {
-        let dir = tempfile::tempdir().unwrap();
-        let mark = dir.path().join(UPLOAD_MARK);
-        let on = Seen {
-            root_cake: true,
-            ..Seen::default()
-        };
-        // Asked for, and there: the document's.
-        mark_upload(&mark, &want(false, true), &on);
-        assert!(mark.exists());
-        // No longer asked for, still there (the next round removes it).
-        mark_upload(&mark, &want(false, false), &on);
-        assert!(mark.exists());
-        // Gone: so is the marker.
-        mark_upload(&mark, &want(false, false), &Seen::default());
-        assert!(!mark.exists());
-        // There, but never asked for: not the document's.
-        mark_upload(&mark, &want(false, false), &on);
-        assert!(!mark.exists());
+        assert!(steps(&want(false, false), &theirs, false).is_empty());
+        // Nor is a root CAKE with another handle: it doesn't count as the
+        // uploads', so it isn't removed.
+        let other = json!([{"kind": "cake", "handle": "8001:", "root": true, "options": {}}]);
+        assert!(!seen(&other, &json!([]), None).root_cake);
     }
 
     #[test]

@@ -3036,6 +3036,7 @@ fn cake_sets_each_option_defaults_too() {
         cake_lines(&r),
         [
             "Parent=root",
+            "Handle=5357",
             "Bandwidth=900M",
             "OverheadBytes=38",
             "MPUBytes=84",
@@ -3051,6 +3052,7 @@ fn cake_sets_each_option_defaults_too() {
         cake_lines(&r),
         [
             "Parent=root",
+            "Handle=5357",
             "Bandwidth=40M",
             "OverheadBytes=30",
             "CompensationMode=ptm",
