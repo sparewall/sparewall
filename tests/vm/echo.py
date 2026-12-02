@@ -3,7 +3,8 @@
 #
 #   echo.py server            TCP echo on 7000 (IPv4 and IPv6), a thread
 #                             per connection
-#   echo.py udpserver         UDP echo on 7001
+#   echo.py udpserver [ADDR]  UDP echo on 7001 (bound to ADDR, so the
+#                             replies come from it on a multi-address host)
 #   echo.py client HOST [T]   a line every 0.5 s on one connection,
 #                             printing the count of echoes ("broken" if
 #                             one comes back wrong; T is the read timeout)
@@ -83,7 +84,7 @@ elif sys.argv[1] == "ask":
     print(c.makefile().readline().strip(), flush=True)
 elif sys.argv[1] == "udpserver":
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("0.0.0.0", 7001))
+    s.bind((sys.argv[2] if len(sys.argv) > 2 else "0.0.0.0", 7001))
     while True:
         d, a = s.recvfrom(64)
         s.sendto(d, a)

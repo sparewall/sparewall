@@ -827,7 +827,9 @@ echo "downloads with fairness: hosts: ${many:-?} bytes over 8 connections, ${one
 # A rule's priority (#329): the connection's packets land in CAKE's voice
 # tin, the uploads' on wan0 and the replies' on swifb (diffserv4: bulk,
 # best effort, video, voice, in that order).
-ns tisp python3 "$HERE/echo.py" udpserver &
+# Bound to the address the client sends to: unbound, its replies would
+# leave from eth0's address, and match no connection.
+ns tisp python3 "$HERE/echo.py" udpserver 198.18.0.1 &
 udp=$!
 jq -n '{policy: {"lan->wan": {rules: {calls: {order: 40, proto: "udp", dport: 7001,
                                               priority: "voice", action: "accept"}}}}}' \
