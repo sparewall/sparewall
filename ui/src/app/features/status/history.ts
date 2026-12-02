@@ -113,7 +113,7 @@ export function toSeries(result: unknown, name: (l: Record<string, string>) => s
   const total = (s: Series) => s.points.reduce((a, [, v]) => a + (Number.isFinite(v) ? v : 0), 0);
   const byName = (a: Series, b: Series) => a.name.localeCompare(b.name);
   if (all.length <= SLOTS) return all.sort(byName);
-  const ranked = [...all].sort((a, b) => total(b) - total(a));
+  const ranked = all.toSorted((a, b) => total(b) - total(a));
   const kept = ranked.slice(0, SLOTS - 1).sort(byName);
   const sums = new Map<number, number>();
   for (const s of ranked.slice(SLOTS - 1))

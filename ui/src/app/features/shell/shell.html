@@ -1,50 +1,58 @@
-<mat-toolbar>
-  <button
-    matIconButton
-    (click)="toggleNav()"
-    [attr.aria-label]="
-      narrow() ? 'Navigation' : rail() ? 'Show page names' : 'Show page icons only'
-    "
-    [attr.aria-expanded]="narrow() ? drawer() : !rail()"
-    class="menu"
-  >
-    <mat-icon>{{ (narrow() ? !drawer() : rail()) ? 'menu' : 'menu_open' }}</mat-icon>
-  </button>
-  <span class="brand">
-    <img class="mark" src="favicon.svg" alt="" />
-    <span class="title">Sparewall</span>
-  </span>
-  @if (node.node(); as name) {
-    <a routerLink="/status" [class]="'node level-' + (node.level() ?? 'unknown')">
-      <span class="dot" aria-hidden="true"></span>
-      {{ name }}
-      <span class="cdk-visually-hidden">: {{ node.level() }}</span>
-      @if (node.version(); as v) {
-        <span class="version" data-testid="version">{{ v }}</span>
-      }
-    </a>
-  }
-  @if (node.update(); as u) {
-    <a routerLink="/status" class="update-badge" [matTooltip]="u.title" [attr.aria-label]="u.title">
-      <mat-icon>system_update_alt</mat-icon>
-    </a>
-  }
-  @if (!events.connected()) {
-    <span class="offline" role="status"> <mat-icon>cloud_off</mat-icon> Reconnecting </span>
-  }
-  <span class="spacer"></span>
-  <button matButton [matMenuTriggerFor]="account">
-    <mat-icon>account_circle</mat-icon>
-    {{ session.user() }}
-  </button>
-  <mat-menu #account="matMenu">
-    <div mat-menu-item disabled>Role: {{ session.role() }}</div>
-    <button mat-menu-item (click)="signOut()">
-      <mat-icon>logout</mat-icon>
-      Sign out
+<a class="skip-link" href="#content" (click)="skip($event)">Skip to main content</a>
+<header>
+  <mat-toolbar>
+    <button
+      matIconButton
+      (click)="toggleNav()"
+      [attr.aria-label]="
+        narrow() ? 'Navigation' : rail() ? 'Show page names' : 'Show page icons only'
+      "
+      [attr.aria-expanded]="narrow() ? drawer() : !rail()"
+      class="menu"
+    >
+      <mat-icon>{{ (narrow() ? !drawer() : rail()) ? 'menu' : 'menu_open' }}</mat-icon>
     </button>
-  </mat-menu>
-</mat-toolbar>
+    <span class="brand">
+      <img class="mark" src="favicon.svg" alt="" />
+      <span class="title">Sparewall</span>
+    </span>
+    @if (node.node(); as name) {
+      <a routerLink="/status" [class]="'node level-' + (node.level() ?? 'unknown')">
+        <span class="dot" aria-hidden="true"></span>
+        {{ name }}
+        <span class="cdk-visually-hidden">: {{ node.level() }}</span>
+        @if (node.version(); as v) {
+          <span class="version" data-testid="version">{{ v }}</span>
+        }
+      </a>
+    }
+    @if (node.update(); as u) {
+      <a
+        routerLink="/status"
+        class="update-badge"
+        [matTooltip]="u.title"
+        [attr.aria-label]="u.title"
+      >
+        <mat-icon>system_update_alt</mat-icon>
+      </a>
+    }
+    @if (!events.connected()) {
+      <span class="offline" role="status"> <mat-icon>cloud_off</mat-icon> Reconnecting </span>
+    }
+    <span class="spacer"></span>
+    <button matButton [matMenuTriggerFor]="account">
+      <mat-icon>account_circle</mat-icon>
+      {{ session.user() }}
+    </button>
+    <mat-menu #account="matMenu">
+      <div mat-menu-item disabled>Role: {{ session.role() }}</div>
+      <button mat-menu-item (click)="signOut()">
+        <mat-icon>logout</mat-icon>
+        Sign out
+      </button>
+    </mat-menu>
+  </mat-toolbar>
+</header>
 <mat-sidenav-container autosize>
   <mat-sidenav
     [mode]="narrow() ? 'over' : 'side'"
@@ -76,19 +84,21 @@
     }
   </mat-sidenav>
   <mat-sidenav-content>
-    @if (pending.id(); as id) {
-      <div class="pending" role="status">
-        <mat-icon>timer</mat-icon>
-        <span>
-          Generation {{ id }} reverts in {{ countdown(pending.secondsLeft()) }} unless it is
-          confirmed.
-        </span>
-        @if (session.can('operator')) {
-          <button matButton (click)="revert()">Revert now</button>
-          <button matButton="filled" (click)="keep()">Confirm</button>
-        }
-      </div>
-    }
-    <router-outlet />
+    <main id="content" tabindex="-1" #main>
+      @if (pending.id(); as id) {
+        <div class="pending" role="status">
+          <mat-icon>timer</mat-icon>
+          <span>
+            Generation {{ id }} reverts in {{ countdown(pending.secondsLeft()) }} unless it is
+            confirmed.
+          </span>
+          @if (session.can('operator')) {
+            <button matButton (click)="revert()">Revert now</button>
+            <button matButton="filled" (click)="keep()">Confirm</button>
+          }
+        </div>
+      }
+      <router-outlet />
+    </main>
   </mat-sidenav-content>
 </mat-sidenav-container>

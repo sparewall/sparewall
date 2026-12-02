@@ -80,7 +80,7 @@ const SECTIONS: { key: string; label: string; role?: Role }[] = [
       <div class="tables" [class.loading]="loading()">
         @switch (shown().key) {
           @case ('neighbours') {
-            <div class="table">
+            <div class="table" tabindex="0" role="region" aria-label="Neighbours">
               <table data-testid="neighbours">
                 <thead>
                   <tr>
@@ -118,7 +118,7 @@ const SECTIONS: { key: string; label: string; role?: Role }[] = [
             }
           }
           @case ('routes') {
-            <div class="table">
+            <div class="table" tabindex="0" role="region" aria-label="Routes">
               <table data-testid="routes">
                 <thead>
                   <tr>

@@ -92,7 +92,12 @@ const H = 160;
     @if (series().length) {
       <details>
         <summary>Table</summary>
-        <div class="table">
+        <div
+          class="table"
+          tabindex="0"
+          role="region"
+          [attr.aria-label]="label() ? label() + ', as a table' : 'The chart as a table'"
+        >
           <table>
             <thead>
               <tr>

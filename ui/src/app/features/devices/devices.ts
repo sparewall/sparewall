@@ -145,7 +145,7 @@ export class Devices extends DraftPage implements OnInit {
               readonly: !this.session.can('operator'),
             },
             width: '640px',
-            maxHeight: '90vh',
+            maxHeight: '90dvh',
           })
           .afterClosed(),
       );

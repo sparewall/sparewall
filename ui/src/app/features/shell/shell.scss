@@ -1,7 +1,37 @@
 :host {
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  height: 100dvh;
+}
+
+// Before the toolbar and the navigation, for the keyboard: hidden until
+// it has focus.
+.skip-link:where(:not(:focus-visible)) {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  white-space: nowrap;
+}
+
+.skip-link:focus-visible {
+  position: fixed;
+  inset-block-start: 8px;
+  inset-inline-start: 8px;
+  z-index: 1000;
+  padding: 8px 16px;
+  border-radius: 8px;
+  font: var(--mat-sys-label-large);
+  color: var(--mat-sys-on-primary);
+  background: var(--mat-sys-primary);
+}
+
+// The skip link's target: focused so the next Tab starts in the page, but
+// not a control, so no ring around the whole page.
+main:focus {
+  outline: none;
 }
 
 mat-toolbar {
@@ -161,7 +191,7 @@ mat-sidenav-content {
 }
 
 // Pages keep to a readable width on wide screens.
-:host ::ng-deep mat-sidenav-content > :not(.pending):not(router-outlet) {
+:host ::ng-deep main > :not(.pending):not(router-outlet) {
   display: block;
   max-width: 1280px;
 }

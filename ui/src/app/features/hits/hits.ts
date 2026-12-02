@@ -72,7 +72,13 @@ export type RuleHit = Schemas['org.sparewall.Diagnostics.RuleHit'];
     @if (problem(); as p) {
       <p class="problem" role="alert">{{ p }}</p>
     }
-    <div class="table" [class.loading]="loading()">
+    <div
+      class="table"
+      [class.loading]="loading()"
+      tabindex="0"
+      role="region"
+      aria-label="Logged traffic"
+    >
       <table data-testid="hits">
         <thead>
           <tr>

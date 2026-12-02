@@ -67,7 +67,7 @@ export class PolicyMatrix extends DraftPage {
               readonly: !this.session.can('operator'),
             },
             width: '720px',
-            maxHeight: '90vh',
+            maxHeight: '90dvh',
           })
           .afterClosed(),
       );
