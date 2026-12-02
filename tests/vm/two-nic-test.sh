@@ -804,6 +804,7 @@ for want in 'bandwidth 16Mbit' ' ingress' 'diffserv4' 'dual-dsthost' ' nat ' 'ov
 done
 at fw1 'tc filter show dev wan0 ingress' | grep -q 'Egress Redirect to device swifb' \
     || fail "no redirect to swifb: $(at fw1 'tc filter show dev wan0 ingress')"
+echo "the redirect, as tc -j reports it: $(at fw1 'tc -j filter show dev wan0 ingress')"
 shaped=$(under_load)
 echo "ping under load: ${bloat} ms unshaped, ${shaped:-?} ms shaped"
 [ -n "$shaped" ] && [ "$shaped" -lt 60 ] && [ "$shaped" -lt $(( bloat / 3 )) ] \

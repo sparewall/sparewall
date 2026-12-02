@@ -62,6 +62,9 @@ pub struct Seen {
     /// It has Sparewall's filter, whatever it redirects to now: once the
     /// IFB is gone, tc shows no target (`*`), and it is still ours.
     pub ours: bool,
+    /// It has other filters too, someone else's: then only Sparewall's
+    /// filter goes, not the ingress qdisc they share.
+    pub others: bool,
     /// Its root qdisc is the uploads' CAKE, by its handle.
     pub root_cake: bool,
     /// The IFB exists.
@@ -70,18 +73,37 @@ pub struct Seen {
     pub ifb_cake: bool,
 }
 
-/// Sparewall's ingress filter: a matchall whose actions are the
-/// priority's ctinfo and a mirred redirect, which nothing else sets.
+/// The ingress filter Sparewall sets, as `steps` sets it: a matchall at
+/// pref 10 with handle 1, whose actions are ctinfo, then a mirred egress
+/// redirect. Its target isn't part of it: once the IFB is gone, tc shows
+/// none (`*`), and the filter is still Sparewall's.
+const FILTER_PREF: u64 = 10;
+const FILTER_HANDLE: u64 = 1;
+
+/// A filter's handle as tc prints it: a number, or hex (`"0x1"`).
+fn handle(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        let s = v.as_str()?;
+        match s.strip_prefix("0x") {
+            Some(h) => u64::from_str_radix(h, 16).ok(),
+            None => s.parse().ok(),
+        }
+    })
+}
+
 fn is_ours(f: &Value) -> bool {
     let acts = f["options"]["actions"]
         .as_array()
         .cloned()
         .unwrap_or_default();
     f["kind"] == "matchall"
-        && acts.iter().any(|a| a["kind"] == "ctinfo")
-        && acts
-            .iter()
-            .any(|a| a["kind"] == "mirred" && a["mirred_action"] == "redirect")
+        && f["pref"].as_u64() == Some(FILTER_PREF)
+        && handle(&f["options"]["handle"]) == Some(FILTER_HANDLE)
+        && acts.len() == 2
+        && acts[0]["kind"] == "ctinfo"
+        && acts[1]["kind"] == "mirred"
+        && acts[1]["mirred_action"] == "redirect"
+        && acts[1]["direction"] == "egress"
 }
 
 /// From `tc -j qdisc show dev <link>`, `tc -j filter show dev <link>
@@ -97,6 +119,10 @@ pub fn seen(link_qdiscs: &Value, link_filters: &Value, ifb_qdiscs: Option<&Value
                 .contains(&format!("\"to_dev\":\"{IFB_IFACE}\""))
         }),
         ours: list(link_filters).iter().any(is_ours),
+        // tc lists a line per pref without options, then the filters.
+        others: list(link_filters)
+            .iter()
+            .any(|f| f.get("options").is_some() && !is_ours(f)),
         root_cake: qd
             .iter()
             .any(|q| is_root_cake(q) && q["handle"] == format!("{UPLOAD_HANDLE:x}:")),
@@ -129,9 +155,31 @@ pub fn steps(want: &Wanted, seen: &Seen, changed: bool) -> Vec<Vec<String>> {
                 // download's DSCP, then on to the IFB.
                 let (mask, set) = (format!("{DSCP_MARK:#010x}"), format!("{DSCP_SET:#010x}"));
                 out.push(v(&[
-                    "tc", "filter", "replace", "dev", link, "parent", "ffff:", "prio", "10",
-                    "handle", "1", "protocol", "all", "matchall", "action", "ctinfo", "dscp",
-                    &mask, &set, "action", "mirred", "egress", "redirect", "dev", IFB_IFACE,
+                    "tc",
+                    "filter",
+                    "replace",
+                    "dev",
+                    link,
+                    "parent",
+                    "ffff:",
+                    "prio",
+                    &FILTER_PREF.to_string(),
+                    "handle",
+                    &FILTER_HANDLE.to_string(),
+                    "protocol",
+                    "all",
+                    "matchall",
+                    "action",
+                    "ctinfo",
+                    "dscp",
+                    &mask,
+                    &set,
+                    "action",
+                    "mirred",
+                    "egress",
+                    "redirect",
+                    "dev",
+                    IFB_IFACE,
                 ]));
             }
             if seen.ifb && (!seen.ifb_cake || changed) {
@@ -141,9 +189,29 @@ pub fn steps(want: &Wanted, seen: &Seen, changed: bool) -> Vec<Vec<String>> {
             }
         }
         None => {
-            // An ingress qdisc with someone else's filters stays.
+            // An ingress qdisc with someone else's filters stays; only
+            // Sparewall's filter goes from it.
             if seen.ingress && seen.ours {
-                out.push(v(&["tc", "qdisc", "del", "dev", link, "ingress"]));
+                if seen.others {
+                    out.push(v(&[
+                        "tc",
+                        "filter",
+                        "del",
+                        "dev",
+                        link,
+                        "parent",
+                        "ffff:",
+                        "prio",
+                        &FILTER_PREF.to_string(),
+                        "handle",
+                        &FILTER_HANDLE.to_string(),
+                        "protocol",
+                        "all",
+                        "matchall",
+                    ]));
+                } else {
+                    out.push(v(&["tc", "qdisc", "del", "dev", link, "ingress"]));
+                }
             }
             if seen.ifb {
                 out.push(v(&["ip", "link", "del", "dev", IFB_IFACE]));
@@ -339,6 +407,7 @@ mod tests {
                 ingress: true,
                 redirect: true,
                 ours: true,
+                others: false,
                 root_cake: true,
                 ifb: true,
                 ifb_cake: true
@@ -436,6 +505,31 @@ mod tests {
             .map(|c| c.join(" "))
             .collect();
         assert_eq!(cmds, ["tc qdisc del dev wan0 ingress"]);
+        assert_eq!(handle(&json!("0x1")), Some(1));
+        assert_eq!(handle(&json!(1)), Some(1));
+        assert_eq!(handle(&json!("x")), None);
+        // Shared with someone else's filter: only Sparewall's goes.
+        let mut shared = dangling.as_array().unwrap().clone();
+        shared.push(json!({"protocol": "ip", "pref": 20, "kind": "u32", "chain": 0, "options": {"fh": "800::800"}}));
+        let s2 = seen(&q, &Value::Array(shared), None);
+        assert!(s2.ours && s2.others);
+        let cmds: Vec<String> = steps(&want(false, false), &s2, false)
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert_eq!(
+            cmds,
+            ["tc filter del dev wan0 parent ffff: prio 10 handle 1 protocol all matchall"]
+        );
+        // A matchall redirect at another pref, or without ctinfo, isn't ours.
+        let theirs = json!([{"pref": 10, "kind": "matchall", "options": {"handle": 2, "actions": [
+            {"order": 1, "kind": "ctinfo"},
+            {"order": 2, "kind": "mirred", "mirred_action": "redirect", "direction": "egress"}]}},
+            {"pref": 10, "kind": "matchall", "options": {"handle": 1, "actions": [
+            {"order": 1, "kind": "mirred", "mirred_action": "redirect", "direction": "egress"}]}}]);
+        let s3 = seen(&q, &theirs, None);
+        assert!(!s3.ours && s3.others);
+        assert!(steps(&want(false, false), &s3, false).is_empty());
         // With the IFB back, a dangling redirect is set again.
         let back = Seen {
             ifb: true,
