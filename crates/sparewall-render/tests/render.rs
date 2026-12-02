@@ -2960,3 +2960,38 @@ fn devices_are_learned_from_their_packets() {
     assert!(script.contains("ip6 saddr @dev_kids_tablet_6"), "{script}");
     assert_nft_ok(&r);
 }
+
+/// Scheduled rules that cut take bits 8 to 23 of the conntrack mark, one
+/// each, clear of the top byte, which QoS's priorities take (#329), and of
+/// the low byte; and the ruleset they render loads.
+#[test]
+fn schedule_marks_leave_the_priority_byte_alone() {
+    let mut v = sparewall_config::to_value(&example("standalone.yaml"));
+    v["schedules"] =
+        serde_json::json!({"bedtime": [{"days": ["mon"], "from": "21:00", "to": "07:00"}]});
+    let rules: serde_json::Map<String, serde_json::Value> = (0..16)
+        .map(|i| {
+            (
+                format!("r{i:02}"),
+                serde_json::json!({"order": 100 + i, "proto": "tcp", "dport": 1000 + i,
+                    "schedule": "bedtime", "action": if i % 2 == 0 { "drop" } else { "reject" }}),
+            )
+        })
+        .collect();
+    v["policy"]["users->wan"]["rules"] = serde_json::Value::Object(rules);
+    let doc: sparewall_config::Document = serde_json::from_value(v).unwrap();
+    let errs = validate::errors(&validate(&doc));
+    assert!(errs.is_empty(), "{errs:#?}");
+    let marks: Vec<u32> = nft::scheduled(&doc).iter().filter_map(|x| x.mark).collect();
+    assert_eq!(marks.len(), 16);
+    assert_eq!(marks.iter().fold(0, |a, m| a | m), nft::SCHEDULE_MARKS);
+    assert_eq!(nft::SCHEDULE_MARKS, 0x00ff_ff00);
+    assert!(marks.iter().all(|m| m.count_ones() == 1));
+    let r = render(&doc, "fw1").unwrap();
+    assert_nft_ok(&r);
+    let script = &r.files[&format!("nftables/{}", nft::SCRIPT)];
+    assert!(
+        script.contains("ct mark and 0x00ffff00 != 0 jump sched_cut"),
+        "{script}"
+    );
+}

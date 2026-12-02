@@ -276,8 +276,9 @@ pub struct Scheduled<'a> {
     pub action: Action,
 }
 
-/// The conntrack mark's bits that scheduled rules use.
-pub const SCHEDULE_MARKS: u32 = 0xffff_0000;
+/// The conntrack mark's bits that scheduled rules use: 8 to 23, clear of
+/// the top byte, which QoS's priorities take (#329), and of the low byte.
+pub const SCHEDULE_MARKS: u32 = 0x00ff_ff00;
 
 /// The chains whose rules change as schedules start and end, by prefix:
 /// the drift check leaves their contents alone.
@@ -297,7 +298,7 @@ pub fn scheduled(doc: &Document) -> Vec<Scheduled<'_>> {
                 && bit < sparewall_config::schedules::MAX_CUTTING)
                 .then(|| {
                     bit += 1;
-                    1u32 << (15 + bit)
+                    1u32 << (7 + bit)
                 });
             out.push(Scheduled {
                 schedule,

@@ -576,10 +576,13 @@ fn schedule_gates_open_and_shut() {
     // The accept rule cuts nothing, so it has no second gate.
     assert!(!nft(&["list", "table", "inet", "sparewall"]).contains("sched_cut_1"));
     let pair = chain("fwd_users_wan");
-    assert!(pair.contains("ct mark set ct mark | 0x00010000"), "{pair}");
+    assert!(pair.contains("ct mark set ct mark | 0x00000100"), "{pair}");
     assert!(pair.contains("jump sched_on_0"), "{pair}");
     let fwd = chain("forward");
-    assert!(fwd.contains("jump sched_cut"), "{fwd}");
+    assert!(
+        fwd.contains("ct mark & 0x00ffff00 != 0x00000000 jump sched_cut"),
+        "{fwd}"
+    );
     assert_eq!(c.health().unwrap().check("nft").unwrap().level, Level::Ok);
     // Shut, as at a schedule's end: still no drift.
     let doc = c.live_document().unwrap().unwrap();

@@ -9,7 +9,8 @@ use crate::model::{Span, Weekday};
 
 /// How many scheduled rules may drop or reject: each marks the
 /// connections it would catch with one bit of their conntrack mark, the
-/// mark's upper 16 bits.
+/// mark's bits 8 to 23. The top byte is QoS's (#329: the DSCP and a set
+/// flag), and the low byte is left free.
 pub const MAX_CUTTING: usize = 16;
 
 /// A schedule's name: up to 32 lower-case letters, digits and `-`,
