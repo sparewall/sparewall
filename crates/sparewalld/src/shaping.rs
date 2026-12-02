@@ -374,7 +374,22 @@ fn uploads_missing<'a>(want: &'a Wanted, seen: &Seen) -> Option<&'a Vec<String>>
 }
 
 /// Health while downloads are to be shaped.
+/// Health. A round that failed to set something is degraded whatever tc
+/// shows: a failed update can leave a tree as built in shape with its old
+/// rates, or CAKE with its old options. The next round tries again.
 pub fn assess(want: &Wanted, seen: &Seen, error: Option<&str>) -> Vec<Check> {
+    let checks = assess_seen(want, seen, error);
+    match error {
+        Some(e) if checks.iter().all(|c| c.level == Level::Ok) => vec![Check::new(
+            CHECK,
+            Level::Degraded,
+            format!("shaping couldn't be set: {e}"),
+        )],
+        _ => checks,
+    }
+}
+
+fn assess_seen(want: &Wanted, seen: &Seen, error: Option<&str>) -> Vec<Check> {
     let up = uploads_missing(want, seen).is_some();
     let trees: Vec<String> = trees_missing(want, seen)
         .iter()
@@ -721,6 +736,13 @@ mod tests {
         seen.shapes.insert("lan0".into(), shape(&nested, &qd));
         assert!(tree_steps(&w, &seen, &[]).is_empty());
         assert!(assess(&w, &seen, None).is_empty());
+        // A round that failed: degraded, though the tree looks as built.
+        let check = &assess(&w, &seen, Some("tc: RTNETLINK answers: Invalid argument"))[0];
+        assert_eq!(check.level, Level::Degraded);
+        assert_eq!(
+            check.message,
+            "shaping couldn't be set: tc: RTNETLINK answers: Invalid argument"
+        );
         let t = tree_steps(&w, &seen, &["lan0".into()]);
         assert_eq!(t.len(), 1);
         assert!(!t[0].rebuild);
