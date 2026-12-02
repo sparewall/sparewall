@@ -9,6 +9,8 @@
     "test": "ng test --watch=false",
     "api": "node scripts/api-types.mjs",
     "api:check": "node scripts/api-types.mjs --check",
+    "icons": "node scripts/icons.mjs",
+    "icons:check": "node scripts/icons.mjs --check",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "licenses": "node scripts/licenses.mjs"
