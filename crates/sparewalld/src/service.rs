@@ -2228,6 +2228,9 @@ pub fn status(
         }
         _ => None,
     };
+    let schedules = c.active_document()?.and_then(|doc| {
+        Coordinator::<Box<dyn System>>::schedule_status(&doc, jiff::Timestamp::now())
+    });
     let sync_key = c.system().sync_public_key().ok();
     let ct = |c: &mut Coordinator<Box<dyn System>>, k: &str| {
         c.system()
@@ -2274,6 +2277,7 @@ pub fn status(
         update: Some(crate::update::status()),
         dynamic_dns: crate::ddns::status(),
         ipv6,
+        schedules,
     })
 }
 

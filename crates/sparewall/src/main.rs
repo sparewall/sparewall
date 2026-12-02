@@ -1706,6 +1706,12 @@ impl App {
                                 println!("  {name:<10} {}", ddns_line(st, now));
                             }
                         }
+                        if let Some(d) = s.schedules.as_ref().and_then(|v| v.as_object()) {
+                            println!("schedules:");
+                            for (name, st) in d {
+                                println!("  {name:<10} {}", schedule_line(st));
+                            }
+                        }
                     }
                 }
             }
@@ -2949,6 +2955,33 @@ fn ddns_line(st: &serde_json::Value, now: i64) -> String {
     out
 }
 
+/// A schedule in status (#331): `on until Tue 07:00: kids->wan:bedtime`,
+/// the time as the node's zone has it.
+fn schedule_line(st: &serde_json::Value) -> String {
+    let when = st["until"]
+        .as_str()
+        .and_then(|u| u.get(..19)?.parse::<jiff::civil::DateTime>().ok())
+        .map_or_else(
+            || "further notice".to_string(),
+            |t| t.strftime("%a %H:%M").to_string(),
+        );
+    let rules: Vec<&str> = st["rules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.as_str())
+        .collect();
+    format!(
+        "{} until {when}: {}",
+        if st["on"].as_bool() == Some(true) {
+            "on"
+        } else {
+            "off"
+        },
+        rules.join(", ")
+    )
+}
+
 fn ipv6_line(st: &serde_json::Value) -> String {
     let lifetimes = |a: &serde_json::Value| match (
         a["preferred_seconds"].as_u64(),
@@ -3009,7 +3042,7 @@ mod tests {
     use super::{
         Cli, LogEntry, Neighbour, QueryReply, Route, RuleHit, ddns_line, duration_secs, entry_line,
         fingerprint, hash_password, hit_line, neighbour_table, node_only, parse_size, paste_slip,
-        query_table, route_table,
+        query_table, route_table, schedule_line,
     };
 
     /// `sparewall health`'s exit codes, and what `--strict` calls ready.
@@ -3309,6 +3342,18 @@ mod tests {
             ddns_line(&st, 0),
             "duckdns x.duckdns.org (the master updates it)"
         );
+    }
+
+    #[test]
+    fn schedule_status_line() {
+        let st = serde_json::json!({"on": true, "until": "2026-12-08T07:00:00-06:00",
+            "rules": ["kids->wan:bedtime", "kids->wan:homework"]});
+        assert_eq!(
+            schedule_line(&st),
+            "on until Tue 07:00: kids->wan:bedtime, kids->wan:homework"
+        );
+        let st = serde_json::json!({"on": false, "until": null, "rules": ["a->b:c"]});
+        assert_eq!(schedule_line(&st), "off until further notice: a->b:c");
     }
 
     #[test]

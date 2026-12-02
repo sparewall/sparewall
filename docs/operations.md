@@ -741,6 +741,7 @@ policy:
 - **Limits:** at most 16 rules may drop or reject on a schedule. Each marks the connections it would catch with a bit of their conntrack mark. Such a rule can't have a `limit`: what it marks isn't counted against the limit, so it would cut connections the limit lets through.
 - **On a pair:** each node switches by its own clock, kept by NTP, and both take the schedules and the time zone from the document. A failover needs nothing moved.
 - **Health:** the `schedules` check says whether each schedule in use is on, and until when. It is degraded while the clock isn't synchronised, as the rules then follow a wrong clock. It never blocks a failover or a scheduled upgrade.
+- **Status:** `sparewall status` lists each schedule a rule uses, whether it's on, until when (in the node's time zone), and its rules, and the web UI's status page has the same as a Schedules card. In the web UI, `schedules` is under Firewall and `timezone` under System, and a rule's schedule is picked from the document's schedules in the policy editor.
 - **The log:** sparewalld logs each start and end (`sparewall logs -u sparewalld -g schedule`).
 - **How:** sparewalld opens and shuts each scheduled rule's place in the ruleset at each start and end, in one small transaction, and right after every apply. Nothing else in the ruleset changes. nftables' own time matches aren't used: in the kernel they compare the hour in UTC and the weekday in a fixed offset, so they'd be wrong around midnight and after every clock change.
 

@@ -163,6 +163,12 @@ pub struct StatusReply {
     /// Absent without entries, and from nodes older than 0.8.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_dns: Option<Value>,
+    /// Each schedule a rule uses (#331), by name: whether it is `on`,
+    /// `until` when (RFC 3339, with the offset of the document's time
+    /// zone; null if it never changes), and its `rules`, as `pair:rule`.
+    /// Absent when no rule has a schedule, and from nodes older than 0.11.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedules: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]

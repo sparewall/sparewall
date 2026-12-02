@@ -219,6 +219,27 @@
         </mat-card-content>
       </mat-card>
     }
+
+    @if (schedules().length) {
+      <mat-card appearance="outlined" data-testid="schedules">
+        <mat-card-header>
+          <mat-icon matCardAvatar>schedule</mat-icon>
+          <mat-card-title>Schedules</mat-card-title>
+        </mat-card-header>
+        <mat-card-content>
+          <dl class="schedules">
+            @for (s of schedules(); track s[0]) {
+              <dt>
+                {{ s[0] }}
+                <span [class]="s[1].on ? 'on' : 'off'">{{ s[1].on ? 'on' : 'off' }}</span>
+                <span class="detail">until {{ wallTime(s[1].until) }}</span>
+              </dt>
+              <dd>{{ s[1].rules.join(', ') }}</dd>
+            }
+          </dl>
+        </mat-card-content>
+      </mat-card>
+    }
   </div>
   <app-metrics-history />
 }

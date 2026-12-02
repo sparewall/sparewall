@@ -8,7 +8,7 @@ import { NodeEvents } from '../../core/node-events';
 import { Session } from '../../core/session';
 import { BackupCard } from './backup-card';
 import { MetricsHistory } from './history';
-import { Status, withoutHint } from './status';
+import { Status, wallTime, withoutHint } from './status';
 
 /** The history's own tests are in history.spec.ts. */
 @Component({ selector: 'app-metrics-history', template: '' })
@@ -219,6 +219,45 @@ describe('Status, IPv6', () => {
     });
     const missing = [...el.querySelectorAll('.ipv6 .missing')].map((e) => e.textContent!.trim());
     expect(missing).toEqual(['Advertises no prefix', 'No default route']);
+  });
+});
+
+describe('Status, schedules (#331)', () => {
+  it('shows no schedules card without schedules', async () => {
+    const { el } = await render(reply(undefined));
+    expect(el.querySelector('[data-testid="schedules"]')).toBeNull();
+  });
+
+  it('says whether each schedule is on, until when on the node, and its rules', async () => {
+    const { el } = await render({
+      ...reply(undefined),
+      schedules: {
+        bedtime: {
+          on: true,
+          until: '2026-12-08T07:00:00-06:00',
+          rules: ['kids->wan:bedtime', 'kids->wan:late-ok'],
+        },
+        homework: { on: false, until: '2026-12-08T16:00:00-06:00', rules: ['kids->wan:games'] },
+      },
+    });
+    const card = el.querySelector('[data-testid="schedules"]')!;
+    const words = (e: Element) => e.textContent!.replace(/\s+/g, ' ').trim();
+    const dts = [...card.querySelectorAll('dt')];
+    expect(dts.map((d) => d.firstChild!.textContent!.trim())).toEqual(['bedtime', 'homework']);
+    expect(dts.map((d) => words(d.querySelector('.on, .off')!))).toEqual(['on', 'off']);
+    expect(dts.map((d) => words(d.querySelector('.detail')!))).toEqual([
+      'until Tue 07:00',
+      'until Tue 16:00',
+    ]);
+    expect([...card.querySelectorAll('dd')].map(words)).toEqual([
+      'kids->wan:bedtime, kids->wan:late-ok',
+      'kids->wan:games',
+    ]);
+  });
+
+  it('reads the time as the node has it, whatever the browser zone', () => {
+    expect(wallTime('2026-12-13T23:30:00+13:00')).toBe('Sun 23:30');
+    expect(wallTime(null)).toBe('further notice');
   });
 });
 

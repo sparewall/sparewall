@@ -20,6 +20,7 @@ import {
   HealthState,
   Ipv6Network,
   Lifetimed,
+  ScheduleState,
   SyncState,
   UpdateState,
 } from '../../api/status.model';
@@ -172,6 +173,11 @@ export class Status {
     Object.entries((this.value()?.ipv6 ?? {}) as Record<string, Ipv6Network>),
   );
 
+  protected readonly schedules = computed(() =>
+    Object.entries((this.value()?.schedules ?? {}) as Record<string, ScheduleState>),
+  );
+  protected readonly wallTime = wallTime;
+
   protected readonly levelIcon = (level: string) => LEVEL_ICON[level] ?? 'help';
 
   protected levelText(level: string): string {
@@ -206,4 +212,18 @@ export class Status {
   private value() {
     return this.status.hasValue() ? this.status.value() : undefined;
   }
+}
+
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+/**
+ * When a schedule next changes, as the node's clock says it: `Tue 07:00`.
+ * The time is the node's local one (#331), not the browser's, as that's
+ * the time the schedule is written in.
+ */
+export function wallTime(until?: string | null): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(until ?? '');
+  if (!m) return 'further notice';
+  const day = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay();
+  return `${DAYS[day]} ${m[4]}:${m[5]}`;
 }

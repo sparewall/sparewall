@@ -8,7 +8,7 @@ import { firstValueFrom } from 'rxjs';
 
 import { DraftPage } from '../config/draft-page';
 import { Cell, matrix, natLabel, withPolicy, zones } from './matrix';
-import { PolicyData, PolicyDialog, PolicyResult } from './policy-dialog';
+import { PolicyData, PolicyDialog, PolicyResult, withScheduleChoices } from './policy-dialog';
 
 /**
  * The zone policy matrix (design: "The UI"): from each zone (rows) to
@@ -63,7 +63,7 @@ export class PolicyMatrix extends DraftPage {
               key: c.key,
               policy: c.policy,
               fallback: c.fallback,
-              schema,
+              schema: withScheduleChoices(schema, Object.keys(d.schedules ?? {})),
               readonly: !this.session.can('operator'),
             },
             width: '720px',
