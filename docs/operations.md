@@ -480,7 +480,7 @@ A node runs on UTC unless the document names its time zone. `timezone` takes an 
 timezone: America/Chicago
 ```
 
-- **What follows it:** the journal's times, the update `window`, and schedules (#331). On a pair, both nodes take it from the document.
+- **What follows it:** the journal's times, the update `window`, and [schedules](#schedules). On a pair, both nodes take it from the document.
 - **Daylight saving time:** handled by the zone, so `America/Chicago` is on CST in winter and CDT in summer. A zone such as `Etc/GMT+6` stays on one offset all year.
 - **Validation:** a name the node's tzdata doesn't know is refused. Without `timezone`, or once it's removed, the node goes back to UTC.
 - **If it can't be set:** the change still applies, and sparewalld logs why. Schedules don't depend on it: they're worked out in the document's zone either way.
@@ -716,6 +716,33 @@ policy:
 - **After a change is applied, or a failover,** the learned addresses start over (on a pair, each node learns from the packets it routes), and each device is learned again from its next packet. Until then, a `dst` rule for it doesn't match traffic that reaches it first: an allow rule fails closed, and a deny rule fails open, for those few packets.
 - **An address that moves:** when DHCP leases an IPv4 address the device was learned from to another device, it leaves the device's set within a minute, so the old device's rules don't follow the address (#456).
 - **Not access control against a hostile device:** another device on the same network can send with a device's MAC or address. A per-device rule is no stronger than an address rule, and a device can't be a `management.sources` entry.
+
+## Schedules
+
+A rule can apply only at set times, such as no internet for the children's devices after bedtime. A schedule is a name for one or more spans of local time, in the node's [time zone](#time-zone):
+
+```yaml
+timezone: America/Chicago
+schedules:
+  bedtime:
+    - { days: [sun, mon, tue, wed, thu], from: "21:30", to: "07:00" }   # to the next morning
+    - { days: [fri, sat], from: "23:00", to: "08:00" }
+policy:
+  kids->wan:
+    action: accept
+    rules:
+      bedtime: { order: 100, src: "@kids-tablet", schedule: bedtime, action: reject }
+```
+
+- **Spans:** `days` are the days a span starts on (`mon` to `sun`), and `from` and `to` are `HH:MM`, 24-hour. A `to` at or before `from` ends the next day, so Thursday's bedtime above ends on Friday at 07:00. Spans that overlap or meet are one. A span can't end when it starts.
+- **Daylight saving time:** a span follows the wall clock. On the night the clocks go forward, a time that doesn't exist moves on by the gap (02:30 becomes 03:30), and on the night they go back, a time that comes twice is the first.
+- **Which rules:** any rule between two zones the firewall routes between, so not to or from `self`. A rule on a schedule keeps its `order`: while its schedule is off, it's as if it weren't there.
+- **Open connections:** a rule that drops or rejects also ends the connections it would have caught that are already open when its schedule starts, so a call or a game stops at bedtime, not at its next connection. Only those: a connection an earlier rule accepted, such as one to a homework site allowed at `order: 50`, keeps going. A rule that accepts lets its connections run on after its schedule ends, as any established connection does.
+- **Limits:** at most 16 rules may drop or reject on a schedule. Each marks the connections it would catch with a bit of their conntrack mark.
+- **On a pair:** each node switches by its own clock, kept by NTP, and both take the schedules and the time zone from the document. A failover needs nothing moved.
+- **Health:** the `schedules` check says whether each schedule in use is on, and until when. It is degraded while the clock isn't synchronised, as the rules then follow a wrong clock. It never blocks a failover or a scheduled upgrade.
+- **The log:** sparewalld logs each start and end (`sparewall logs -u sparewalld -g schedule`).
+- **How:** sparewalld opens and shuts each scheduled rule's place in the ruleset at each start and end, in one small transaction, and right after every apply. Nothing else in the ruleset changes. nftables' own time matches aren't used: in the kernel they compare the hour in UTC and the weekday in a fixed offset, so they'd be wrong around midnight and after every clock change.
 
 ## IP blocklists
 
@@ -1621,7 +1648,7 @@ there, starts the upgrade. It skips the window, and records why, unless:
 - health is `ok`, counting only the checks that bear on the node's
   fitness (#452). A degraded `blocklists`, `dns-filters`, `devices`,
   `tls`, `ddns`, `backup`, `upgrade`, `selinux`, `services` (degraded
-  only for the web UI and metrics units), `reach`, `ntp-nts`,
+  only for the web UI and metrics units), `reach`, `ntp-nts`, `schedules`,
   `log-forwarding` or `seed` doesn't skip a window: an outside
   service's answer, the peer's fault seen from here, or, for SELinux
   denials, a condition the upgrade may be what fixes. A failed check

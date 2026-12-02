@@ -757,6 +757,10 @@ impl System for Linux {
         Ok(created)
     }
 
+    fn nft_script(&mut self, script: &str) -> Result<(), Error> {
+        run("nft", &["-f", "-"], Some(script)).map(|_| ())
+    }
+
     fn nft_chains(&mut self) -> Result<Option<Vec<String>>, Error> {
         let t = live_table()?;
         Ok(t.exists.then_some(t.chains))

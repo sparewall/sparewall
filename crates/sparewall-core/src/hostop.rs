@@ -80,6 +80,9 @@ pub enum HostOp {
     Timezone,
     /// `timedatectl set-timezone NAME`.
     SetTimezone { name: String },
+    /// `timedatectl show --property=NTPSynchronized --value`: whether the
+    /// kernel's clock is synchronised (`yes`), for schedules (#331).
+    ClockSynchronized,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +341,12 @@ impl HostOp {
                 vec!["hostnamectl".into(), "set-hostname".into(), name.clone()]
             }
             HostOp::Timezone => v(&["timedatectl", "show", "--property=Timezone", "--value"]),
+            HostOp::ClockSynchronized => v(&[
+                "timedatectl",
+                "show",
+                "--property=NTPSynchronized",
+                "--value",
+            ]),
             HostOp::SetTimezone { name } => {
                 timezone_ok(name)?;
                 vec!["timedatectl".into(), "set-timezone".into(), name.clone()]

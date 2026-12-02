@@ -4590,3 +4590,45 @@ fn the_time_zone_follows_the_document() {
     t.c.apply(example(), &opts(1, None)).unwrap();
     assert_eq!(t.c.system().timezone.as_deref(), Some("UTC"));
 }
+
+/// #331: a scheduled rule's gates follow its schedule, in the document's
+/// zone: set when the table loads, and changed only when a schedule
+/// starts or ends.
+#[test]
+fn scheduled_rules_follow_the_clock() {
+    let mut t = setup();
+    let mut v = example();
+    v["timezone"] = json!("America/Chicago");
+    v["schedules"] = json!({"bedtime": [{"days": ["mon"], "from": "21:30", "to": "07:00"}]});
+    v["policy"]["users->wan"]["rules"] =
+        json!({"bedtime": {"order": 100, "schedule": "bedtime", "action": "reject"}});
+    t.c.apply(v, &opts(0, None)).unwrap();
+    // The load shut or opened the gates as the clock said then.
+    assert_eq!(t.c.system().nft_scripts.len(), 1);
+    let at = |s: &str| -> jiff::Timestamp { s.parse().unwrap() };
+    // Monday 2026-12-07, 22:00 in Chicago (04:00Z on the 8th): on.
+    let next = t.c.apply_schedules(at("2026-12-08T04:00:00Z")).unwrap();
+    assert_eq!(next, Some(at("2026-12-08T13:00:00Z")));
+    let on = t.c.system().nft_scripts.last().unwrap().clone();
+    assert!(
+        on.contains("add rule inet sparewall sched_on_0 jump sched_rule_0"),
+        "{on}"
+    );
+    assert!(
+        on.contains("add rule inet sparewall sched_cut_0 counter reject"),
+        "{on}"
+    );
+    // Still on a minute later: nothing to change, nothing run.
+    let n = t.c.system().nft_scripts.len();
+    t.c.apply_schedules(at("2026-12-08T04:01:00Z")).unwrap();
+    assert_eq!(t.c.system().nft_scripts.len(), n);
+    // Tuesday 07:00 there: off, until next Monday 21:30.
+    let next = t.c.apply_schedules(at("2026-12-08T13:00:00Z")).unwrap();
+    assert_eq!(next, Some(at("2026-12-15T03:30:00Z")));
+    let off = t.c.system().nft_scripts.last().unwrap();
+    assert!(
+        off.contains("flush chain inet sparewall sched_on_0"),
+        "{off}"
+    );
+    assert!(!off.contains("add rule"), "{off}");
+}

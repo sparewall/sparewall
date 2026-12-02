@@ -252,6 +252,9 @@ impl System for RealNft {
     ) -> Result<Vec<String>, sparewall_core::Error> {
         self.nft.nft_load(body, preserved)
     }
+    fn nft_script(&mut self, script: &str) -> Result<(), sparewall_core::Error> {
+        self.nft.nft_script(script)
+    }
     fn nft_chains(&mut self) -> Result<Option<Vec<String>>, sparewall_core::Error> {
         self.nft.nft_chains()
     }
@@ -527,4 +530,64 @@ fn quota_use_is_not_drift() {
 fn sh(cmd: &str) {
     let st = Command::new("sh").args(["-ec", cmd]).status().unwrap();
     assert!(st.success(), "{cmd}");
+}
+
+/// #331: scheduled rules load, their gates open and shut as their
+/// schedules say, and neither state counts as drift.
+#[test]
+fn schedule_gates_open_and_shut() {
+    use sparewall_core::Level;
+    if reexec("schedule_gates_open_and_shut") {
+        return;
+    }
+    let mut doc = sparewall_config::parse_value(&example(), Format::Yaml).unwrap();
+    // Always on (every day, 00:00 to 23:59 and on to 00:00) and never on
+    // (a span on no day this test runs isn't possible, so one far ahead
+    // is checked by its gate staying shut until it starts).
+    sparewall_config::merge_patch(
+        &mut doc,
+        &serde_json::json!({
+            "schedules": {
+                "always": [{"days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+                            "from": "00:00", "to": "23:59"},
+                           {"days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+                            "from": "23:59", "to": "00:00"}],
+            },
+            "policy": {"users->wan": {"action": "accept", "nat": "masquerade", "rules": {
+                "bedtime": {"order": 100, "src": "192.0.2.0/24", "schedule": "always", "action": "reject"},
+                "games": {"order": 200, "proto": "udp", "dport": 3074, "schedule": "always", "action": "accept"},
+            }}},
+        }),
+    );
+    let (_dir, mut c) = applied(doc);
+    let chain = |n: &str| nft(&["list", "chain", "inet", "sparewall", n]);
+    // The apply opened both gates, as the schedule is on.
+    assert!(
+        chain("sched_on_0").contains("jump sched_rule_0"),
+        "{}",
+        chain("sched_on_0")
+    );
+    assert!(chain("sched_on_1").contains("jump sched_rule_1"));
+    assert!(
+        chain("sched_cut_0").contains("reject"),
+        "{}",
+        chain("sched_cut_0")
+    );
+    // The accept rule cuts nothing, so it has no second gate.
+    assert!(!nft(&["list", "table", "inet", "sparewall"]).contains("sched_cut_1"));
+    let pair = chain("fwd_users_wan");
+    assert!(pair.contains("ct mark set ct mark | 0x00010000"), "{pair}");
+    assert!(pair.contains("jump sched_on_0"), "{pair}");
+    let fwd = chain("forward");
+    assert!(fwd.contains("jump sched_cut"), "{fwd}");
+    assert_eq!(c.health().unwrap().check("nft").unwrap().level, Level::Ok);
+    // Shut, as at a schedule's end: still no drift.
+    let doc = c.live_document().unwrap().unwrap();
+    let shut = sparewall_render::nft::schedule_script(&doc, |_| false);
+    c.system().nft_script(&shut).unwrap();
+    assert!(!chain("sched_on_0").contains("jump"));
+    assert!(!chain("sched_cut_0").contains("reject"));
+    let h = c.health().unwrap();
+    let n = h.check("nft").unwrap();
+    assert_eq!(n.level, Level::Ok, "{}", n.message);
 }

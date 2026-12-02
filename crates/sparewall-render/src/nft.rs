@@ -145,9 +145,9 @@ impl Script {
 /// verdict, a packet is of one family, and one that matches a line ends
 /// there. A `limit` would be each line's, so validation refuses one on a
 /// rule that needs more than a line per family.
-fn rule_lines(doc: &Document, pair: &str, name: &str, r: &Rule) -> Vec<String> {
+fn rule_lines(doc: &Document, pair: &str, name: &str, r: &Rule, tail: Option<&str>) -> Vec<String> {
     if r.src.is_none() && r.dst.is_none() {
-        return vec![rule_line(doc, pair, name, r, None, None)];
+        return vec![rule_line(doc, pair, name, r, None, None, tail)];
     }
     let split = |m: &Option<Match>| m.as_ref().map(|m| doc.split_families(m));
     let (src, dst) = (split(&r.src), split(&r.dst));
@@ -179,13 +179,15 @@ fn rule_lines(doc: &Document, pair: &str, name: &str, r: &Rule) -> Vec<String> {
             }
         };
         for (s, d) in cross(&addr("saddr", s), &addr("daddr", d)) {
-            lines.push(rule_line(doc, pair, name, r, s, d));
+            lines.push(rule_line(doc, pair, name, r, s, d, tail));
         }
     }
     lines
 }
 
 /// One rendered rule line, with its source and destination matches.
+/// With a `tail`, the line ends with it in place of the rule's limit,
+/// counter, log and verdict: the same matches, another action.
 fn rule_line(
     doc: &Document,
     pair: &str,
@@ -193,6 +195,7 @@ fn rule_line(
     r: &Rule,
     src: Option<String>,
     dst: Option<String>,
+    tail: Option<&str>,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     let proto = r.proto.as_deref();
@@ -226,6 +229,10 @@ fn rule_line(
             set_lit(r.icmp_type.iter().cloned())
         ));
     }
+    if let Some(t) = tail {
+        parts.push(t.into());
+        return parts.join(" ");
+    }
     if let Some(l) = &r.limit {
         parts.push(limit_expr(l));
     }
@@ -240,6 +247,99 @@ fn rule_line(
     parts.push(verdict(r.action).into());
     parts.push(format!("comment {}", q(&format!("rule:{pair}:{name}"))));
     parts.join(" ")
+}
+
+/// A rule on a schedule (#331). Its lines are in its own chain,
+/// `sched_rule_N`, which its place in the zone pair's chain reaches
+/// through a gate, `sched_on_N`: empty while the schedule is off, a jump
+/// to the rule's chain while it is on ([`schedule_script`]). Only the
+/// gates change when a schedule starts or ends.
+///
+/// One that drops or rejects also cuts the connections already open
+/// when its schedule starts, but only those it would have caught: each
+/// connection that reaches its place in the pair's chain and matches it
+/// is marked with the rule's bit of the conntrack mark (`mark`), so one
+/// an earlier rule accepted is left alone. The forward chain sends the
+/// established packets of marked connections, before it accepts them,
+/// to the rule's second gate, `sched_cut_N`, which drops or rejects them
+/// while the schedule is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scheduled<'a> {
+    pub schedule: &'a str,
+    /// The zone pair, `from->to`, and the rule's name.
+    pub pair: &'a str,
+    pub rule: &'a str,
+    /// The number in its chains' names.
+    pub n: usize,
+    /// For one that drops or rejects, its bit of the conntrack mark.
+    pub mark: Option<u32>,
+    pub action: Action,
+}
+
+/// The conntrack mark's bits that scheduled rules use.
+pub const SCHEDULE_MARKS: u32 = 0xffff_0000;
+
+/// The chains whose rules change as schedules start and end, by prefix:
+/// the drift check leaves their contents alone.
+pub const SCHEDULE_GATES: [&str; 2] = ["sched_on_", "sched_cut_"];
+
+/// The document's rules on a schedule, in the order of `policy` and its
+/// rules' names, numbered.
+pub fn scheduled(doc: &Document) -> Vec<Scheduled<'_>> {
+    let mut out = Vec::new();
+    let mut bit = 0;
+    for (pair, pol) in &doc.policy {
+        for (rule, r) in &pol.rules {
+            let Some(schedule) = r.schedule.as_deref() else {
+                continue;
+            };
+            let mark = (r.action != Action::Accept
+                && bit < sparewall_config::schedules::MAX_CUTTING)
+                .then(|| {
+                    bit += 1;
+                    1u32 << (15 + bit)
+                });
+            out.push(Scheduled {
+                schedule,
+                pair,
+                rule,
+                n: out.len(),
+                mark,
+                action: r.action,
+            });
+        }
+    }
+    out
+}
+
+/// The `nft -f` script that sets every scheduled rule's gates, in one
+/// transaction: open for the schedules `on` says are on, shut for the
+/// rest.
+pub fn schedule_script(doc: &Document, on: impl Fn(&str) -> bool) -> String {
+    let mut s = String::new();
+    for x in scheduled(doc) {
+        let n = x.n;
+        writeln!(s, "flush chain inet {TABLE} sched_on_{n}").unwrap();
+        if on(x.schedule) {
+            writeln!(s, "add rule inet {TABLE} sched_on_{n} jump sched_rule_{n}").unwrap();
+        }
+        if x.mark.is_some() {
+            writeln!(s, "flush chain inet {TABLE} sched_cut_{n}").unwrap();
+            if on(x.schedule) {
+                writeln!(
+                    s,
+                    "add rule inet {TABLE} sched_cut_{n} counter {} comment {}",
+                    verdict(x.action),
+                    q(&format!(
+                        "schedule:{}:{}:{}:open",
+                        x.schedule, x.pair, x.rule
+                    ))
+                )
+                .unwrap();
+            }
+        }
+    }
+    s
 }
 
 fn raw_line(name: &str, e: &RawEntry) -> String {
@@ -604,6 +704,7 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
         sets: String::new(),
         chains: Vec::new(),
     };
+    let sched = scheduled(doc);
 
     // --- named sets ---------------------------------------------------------
     for (name, o) in &doc.objects {
@@ -1123,6 +1224,24 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
         fwd.push_str(&ipv6_off(doc, "oifname", &[]));
     }
     fwd.push_str(&intercept_refusals(&intercepts));
+    // Connections a scheduled rule would have caught (#331): before
+    // they're accepted as established, to its gate.
+    let cutting: Vec<&Scheduled> = sched.iter().filter(|x| x.mark.is_some()).collect();
+    if !cutting.is_empty() {
+        writeln!(
+            fwd,
+            "ct mark and {SCHEDULE_MARKS:#010x} != 0 jump sched_cut comment \"schedule:open\""
+        )
+        .unwrap();
+        let body: String = cutting
+            .iter()
+            .filter_map(|x| {
+                x.mark
+                    .map(|m| format!("ct mark and {m:#010x} != 0 jump sched_cut_{}\n", x.n))
+            })
+            .collect();
+        sc.chain("sched_cut", body);
+    }
     fwd.push_str(CT_STATE);
     if !v6 {
         fwd.push_str("meta nfproto ipv6 drop\n");
@@ -1358,7 +1477,29 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
         let mut rules: Vec<(&String, &Rule)> = pol.rules.iter().collect();
         rules.sort_by_key(|(n, r)| (r.order, n.as_str()));
         for (name, r) in rules {
-            for line in rule_lines(doc, key, name, r) {
+            // A scheduled rule (#331): mark what it would catch, then
+            // its gate.
+            if let Some(x) = sched
+                .iter()
+                .find(|x| x.pair == key.as_str() && x.rule == name.as_str())
+            {
+                if let Some(m) = x.mark {
+                    let tail = format!("ct mark set ct mark or {m:#010x}");
+                    for line in rule_lines(doc, key, name, r, Some(&tail)) {
+                        body.push_str(&line);
+                        body.push('\n');
+                    }
+                }
+                writeln!(
+                    body,
+                    "jump sched_on_{} comment {}",
+                    x.n,
+                    q(&format!("schedule:{}:{key}:{name}", x.schedule))
+                )
+                .unwrap();
+                continue;
+            }
+            for line in rule_lines(doc, key, name, r, None) {
                 body.push_str(&line);
                 body.push('\n');
             }
@@ -1409,6 +1550,22 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
         )
         .unwrap();
         sc.chain(&pair_chain(from, to), body);
+    }
+
+    // --- scheduled rules (#331) ---------------------------------------------
+    // Each rule's lines, and its gates, shut: sparewalld opens the gates of
+    // the schedules that are on as soon as the table is loaded.
+    for x in &sched {
+        let r = &doc.policy[x.pair].rules[x.rule];
+        let body: String = rule_lines(doc, x.pair, x.rule, r, None)
+            .into_iter()
+            .map(|l| l + "\n")
+            .collect();
+        sc.chain(&format!("sched_rule_{}", x.n), body);
+        sc.chain(&format!("sched_on_{}", x.n), String::new());
+        if x.mark.is_some() {
+            sc.chain(&format!("sched_cut_{}", x.n), String::new());
+        }
     }
 
     out.add(Subsystem::Nft, SCRIPT, sc.build());

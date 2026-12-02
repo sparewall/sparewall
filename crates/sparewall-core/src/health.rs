@@ -48,6 +48,7 @@ pub const ADVISORY: &[&str] = &[
     "log-forwarding",
     "ntp-nts",
     "reach",
+    "schedules",
     "seed",
     "selinux",
     "services",

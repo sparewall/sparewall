@@ -3102,3 +3102,44 @@ fn schedules_are_checked() {
     assert!(day("sun").is_ok());
     assert!(day("someday").is_err());
 }
+
+/// #331: a rule's schedule must exist, on forwarded traffic, and at most
+/// 16 rules may drop or reject on one.
+#[test]
+fn scheduled_rules_are_checked() {
+    let with = |rules: serde_json::Value| {
+        edit(
+            STANDALONE,
+            json!({
+                "schedules": {"bedtime": [{"days": ["mon"], "from": "21:00", "to": "07:00"}]},
+                "policy": {"users->wan": {"rules": rules}, "users->self": {"rules": {
+                    "ping": {"order": 100, "proto": "icmp", "action": "accept"}}}},
+            }),
+        )
+    };
+    let ok = with(json!({"bedtime": {"order": 100, "schedule": "bedtime", "action": "reject"}}));
+    assert_valid(&ok);
+    assert_eq!(crate::schema::revision(&crate::to_value(&ok)), 10);
+    assert!(has_error(
+        &with(json!({"x": {"order": 100, "schedule": "nope", "action": "drop"}})),
+        "policy.'users->wan'.rules.x.schedule: no schedule named \"nope\""
+    ));
+    let to_self = edit(
+        &serde_json::to_string(&crate::to_value(&ok)).unwrap(),
+        json!({"policy": {"users->self": {"rules": {
+            "ssh-at-night": {"order": 300, "proto": "tcp", "dport": 22, "schedule": "bedtime", "action": "drop"}}}}}),
+    );
+    assert!(has_error(&to_self, "schedules apply to forwarded traffic"));
+    let many: serde_json::Map<String, serde_json::Value> = (0..17)
+        .map(|i| {
+            (
+                format!("r{i}"),
+                json!({"order": 100 + i, "schedule": "bedtime", "action": "drop"}),
+            )
+        })
+        .collect();
+    assert!(has_error(
+        &with(serde_json::Value::Object(many)),
+        "17 rules drop or reject on a schedule: at most 16"
+    ));
+}

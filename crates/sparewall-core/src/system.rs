@@ -20,6 +20,10 @@ pub trait System: Send {
     /// for networkd to fill them).
     fn nft_load(&mut self, body: &str, preserved: &[String]) -> Result<Vec<String>, Error>;
 
+    /// Run a small `nft -f` script against the live table, in one
+    /// transaction: a schedule's gates (#331).
+    fn nft_script(&mut self, script: &str) -> Result<(), Error>;
+
     /// Chains in the live `inet sparewall` table, or `None` if it is absent.
     fn nft_chains(&mut self) -> Result<Option<Vec<String>>, Error>;
 
@@ -168,6 +172,8 @@ pub fn parse_wg_dump(text: &str) -> Vec<WgPeer> {
 pub struct Fake {
     pub log: Vec<String>,
     pub nft_body: Option<String>,
+    /// Scripts run against the table ([`System::nft_script`]), in order.
+    pub nft_scripts: Vec<String>,
     pub network: Files,
     pub sysctl: Option<String>,
     pub links: BTreeMap<String, String>,
@@ -252,6 +258,11 @@ impl System for Fake {
             .collect();
         self.existing_sets.extend(new.iter().cloned());
         Ok(new)
+    }
+
+    fn nft_script(&mut self, script: &str) -> Result<(), Error> {
+        self.nft_scripts.push(script.to_string());
+        Ok(())
     }
 
     fn nft_chains(&mut self) -> Result<Option<Vec<String>>, Error> {
@@ -482,6 +493,10 @@ impl System for Box<dyn System> {
     fn nft_load(&mut self, body: &str, preserved: &[String]) -> Result<Vec<String>, Error> {
         (**self).nft_load(body, preserved)
     }
+    fn nft_script(&mut self, script: &str) -> Result<(), Error> {
+        (**self).nft_script(script)
+    }
+
     fn nft_chains(&mut self) -> Result<Option<Vec<String>>, Error> {
         (**self).nft_chains()
     }

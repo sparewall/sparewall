@@ -668,6 +668,11 @@ export interface Schemas {
      * `icmp` is IPv4's and `icmpv6` IPv6's, so either limits the rule to
      * its family. */
     "proto"?: string | null;
+    /** A schedule's name (#331): the rule applies only while the schedule
+     * is on. One that drops or rejects also ends the connections it
+     * would have caught that are already open when the schedule starts.
+     * Forwarded traffic only. */
+    "schedule"?: string | null;
     /** Source port(s): a number, `low-high`, a list, or `@object`. */
     "sport"?: Schemas["Document.Match"] | null;
     /** Source: an address, a prefix, a range, a list of them, or

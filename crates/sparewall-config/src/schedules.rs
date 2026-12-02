@@ -7,6 +7,11 @@ use jiff::{Timestamp, ToSpan};
 
 use crate::model::{Span, Weekday};
 
+/// How many scheduled rules may drop or reject: each marks the
+/// connections it would catch with one bit of their conntrack mark, the
+/// mark's upper 16 bits.
+pub const MAX_CUTTING: usize = 16;
+
 /// A schedule's name: up to 32 lower-case letters, digits and `-`,
 /// starting with a letter, as a device's.
 pub fn name_ok(name: &str) -> bool {

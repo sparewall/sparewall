@@ -77,6 +77,14 @@ pub fn normalize(live: &Value, preserved: &[String]) -> Components {
         match kind.as_str() {
             "rule" => {
                 let chain = body["chain"].as_str().unwrap_or_default().to_string();
+                // A schedule's gates open and shut as it starts and ends
+                // (#331): their rules are not the policy.
+                if sparewall_render::nft::SCHEDULE_GATES
+                    .iter()
+                    .any(|p| chain.starts_with(p))
+                {
+                    continue;
+                }
                 rules.entry(chain).or_default().push(body);
             }
             "set" | "map" => {

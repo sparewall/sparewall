@@ -29,6 +29,7 @@ mod reach;
 mod remote;
 mod rules;
 mod schedule;
+mod scheduled;
 mod seed;
 mod selinux;
 mod service;
@@ -575,6 +576,7 @@ fn run(args: Args) -> Result<(), String> {
                 }
                 ntp_nts::ntp_nts_loop(core.clone(), tx.clone()).await
             } => Ok(()),
+            () = scheduled::schedules_loop(core.clone(), tx.clone()) => Ok(()),
             () = async {
                 // A fake system has no WireGuard interfaces.
                 if args.fake_system {
