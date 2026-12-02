@@ -6,7 +6,8 @@
 //! reconfigures, or an IFB it recreates, is shaped again within a round.
 //! It also removes what a document no longer asks for, which networkd
 //! leaves in place: the redirect, the IFB, and the uploads' CAKE. Only
-//! what is Sparewall's: a redirect to `swifb`, and a root CAKE with the
+//! what is Sparewall's: its ingress filter (a matchall with the
+//! priority's ctinfo and a redirect), and a root CAKE with the
 //! handle networkd gives the uploads' ([`UPLOAD_HANDLE`]).
 
 use std::time::Duration;
@@ -58,12 +59,29 @@ pub struct Seen {
     pub ingress: bool,
     /// Its ingress filters redirect to the IFB.
     pub redirect: bool,
+    /// It has Sparewall's filter, whatever it redirects to now: once the
+    /// IFB is gone, tc shows no target (`*`), and it is still ours.
+    pub ours: bool,
     /// Its root qdisc is the uploads' CAKE, by its handle.
     pub root_cake: bool,
     /// The IFB exists.
     pub ifb: bool,
     /// The IFB's root qdisc is CAKE in ingress mode.
     pub ifb_cake: bool,
+}
+
+/// Sparewall's ingress filter: a matchall whose actions are the
+/// priority's ctinfo and a mirred redirect, which nothing else sets.
+fn is_ours(f: &Value) -> bool {
+    let acts = f["options"]["actions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    f["kind"] == "matchall"
+        && acts.iter().any(|a| a["kind"] == "ctinfo")
+        && acts
+            .iter()
+            .any(|a| a["kind"] == "mirred" && a["mirred_action"] == "redirect")
 }
 
 /// From `tc -j qdisc show dev <link>`, `tc -j filter show dev <link>
@@ -78,6 +96,7 @@ pub fn seen(link_qdiscs: &Value, link_filters: &Value, ifb_qdiscs: Option<&Value
             f.to_string()
                 .contains(&format!("\"to_dev\":\"{IFB_IFACE}\""))
         }),
+        ours: list(link_filters).iter().any(is_ours),
         root_cake: qd
             .iter()
             .any(|q| is_root_cake(q) && q["handle"] == format!("{UPLOAD_HANDLE:x}:")),
@@ -123,7 +142,7 @@ pub fn steps(want: &Wanted, seen: &Seen, changed: bool) -> Vec<Vec<String>> {
         }
         None => {
             // An ingress qdisc with someone else's filters stays.
-            if seen.ingress && seen.redirect {
+            if seen.ingress && seen.ours {
                 out.push(v(&["tc", "qdisc", "del", "dev", link, "ingress"]));
             }
             if seen.ifb {
@@ -319,6 +338,7 @@ mod tests {
             Seen {
                 ingress: true,
                 redirect: true,
+                ours: true,
                 root_cake: true,
                 ifb: true,
                 ifb_cake: true
@@ -401,6 +421,32 @@ mod tests {
             ..Seen::default()
         };
         assert!(steps(&want(false, false), &theirs, false).is_empty());
+        // Sparewall's filter after the IFB went (networkd removes it with
+        // its .netdev): no target any more, still Sparewall's to remove.
+        let dangling = json!([{"protocol": "all", "pref": 10, "kind": "matchall", "chain": 0,
+        "options": {"handle": 1, "actions": [
+            {"order": 1, "kind": "ctinfo"},
+            {"order": 2, "kind": "mirred", "mirred_action": "redirect", "direction": "egress"}
+        ]}}]);
+        let q = json!([{"kind": "ingress", "handle": "ffff:", "parent": "ffff:fff1"}]);
+        let left = seen(&q, &dangling, None);
+        assert!(left.ours && !left.redirect);
+        let cmds: Vec<String> = steps(&want(false, false), &left, false)
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert_eq!(cmds, ["tc qdisc del dev wan0 ingress"]);
+        // With the IFB back, a dangling redirect is set again.
+        let back = Seen {
+            ifb: true,
+            ifb_cake: true,
+            ..left
+        };
+        assert!(
+            steps(&want(true, false), &back, false)
+                .iter()
+                .any(|c| c[1] == "filter")
+        );
         // Nor is a root CAKE with another handle: it doesn't count as the
         // uploads', so it isn't removed.
         let other = json!([{"kind": "cake", "handle": "8001:", "root": true, "options": {}}]);
