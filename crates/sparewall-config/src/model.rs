@@ -374,6 +374,13 @@ pub struct Network {
     /// WAN shaping with CAKE (#329), e.g. `{ upload: 40mbit, overhead: docsis }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cake: Option<Cake>,
+    /// A bandwidth cap for each device on this inside network, each its
+    /// own (#330): every address in its DHCP pool and reservations, and
+    /// the IPv6 addresses of the host holding one. A device's own `cap`
+    /// takes its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 10))]
+    pub device_cap: Option<Cap>,
     /// Emit and receive LLDP on this network. Default true on untagged ports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lldp: Option<bool>,
@@ -662,6 +669,24 @@ pub struct Device {
     /// from (behind another router, across a tunnel), or always its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
+    /// Its bandwidth cap (#330), in place of its network's `device_cap`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 10))]
+    pub cap: Option<Cap>,
+}
+
+/// A bandwidth cap (#330): the most a device may download and upload, in
+/// the units of `cake`'s rates (`25mbit`). At least one of the two.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Cap {
+    /// What it may download: traffic to it, leaving the firewall on its
+    /// network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down: Option<String>,
+    /// What it may upload: traffic from it, leaving by the WAN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up: Option<String>,
 }
 
 /// One span of a schedule (#331): from `from` to `to`, local time, on

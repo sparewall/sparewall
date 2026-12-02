@@ -330,7 +330,14 @@ fn network_body(ini: &mut Ini, doc: &Document, node: &str, name: &str, net: &Net
     if let Some(v6) = inside {
         inside_ipv6_sections(ini, doc, name, v6, false);
     }
-    if let Some(cake) = net.cake.as_ref().filter(|c| c.upload().is_some()) {
+    // A link with caps (#330) gets its tree from sparewalld, which sets
+    // the uploads' CAKE as each class's queue: networkd adds a tree's
+    // classes in no set order, and a class whose parent isn't there yet
+    // becomes a root class that can't borrow.
+    let caps = sparewall_config::caps::trees(doc)
+        .iter()
+        .any(|t| t.network == name);
+    if let Some(cake) = net.cake.as_ref().filter(|c| c.upload().is_some() && !caps) {
         cake_section(ini, cake);
     }
 }

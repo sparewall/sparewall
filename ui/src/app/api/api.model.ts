@@ -183,6 +183,15 @@ export interface Schemas {
      * second, units of 1000). */
     "upload"?: string | null;
   };
+  /** A bandwidth cap (#330): the most a device may download and upload, in
+   * the units of `cake`'s rates (`25mbit`). At least one of the two. */
+  "Document.Cap": {
+    /** What it may download: traffic to it, leaving the firewall on its
+     * network. */
+    "down"?: string | null;
+    /** What it may upload: traffic from it, leaving by the WAN. */
+    "up"?: string | null;
+  };
   "Document.Certificate": {
     "acme"?: Schemas["Document.Acme"] | null;
     "names": Array<string>;
@@ -222,6 +231,8 @@ export interface Schemas {
     /** Fixed IPv4 or IPv6 addresses: for a device with no MAC to learn
      * from (behind another router, across a tunnel), or always its own. */
     "addresses"?: Array<string>;
+    /** Its bandwidth cap (#330), in place of its network's `device_cap`. */
+    "cap"?: Schemas["Document.Cap"] | null;
     /** Its MAC addresses (`aa:bb:cc:dd:ee:01`): the firewall learns the
      * addresses it sends from on an Ethernet inside network. */
     "mac"?: Array<string>;
@@ -465,6 +476,11 @@ export interface Schemas {
     "addresses"?: Record<string, Schemas["Document.Cidr"]>;
     /** WAN shaping with CAKE (#329), e.g. `{ upload: 40mbit, overhead: docsis }`. */
     "cake"?: Schemas["Document.Cake"] | null;
+    /** A bandwidth cap for each device on this inside network, each its
+     * own (#330): every address in its DHCP pool and reservations, and
+     * the IPv6 addresses of the host holding one. A device's own `cap`
+     * takes its place. */
+    "device_cap"?: Schemas["Document.Cap"] | null;
     /** Obtain this node's address by DHCP (WAN or management only). */
     "dhcp_client"?: boolean;
     /** Upstream DNS servers learned statically on this network. */

@@ -4,3 +4,4 @@
 *.iso
 /.vm/
 *.snap.new
+__pycache__/

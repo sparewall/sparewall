@@ -3193,6 +3193,95 @@ fn cake_is_checked() {
 }
 
 #[test]
+fn caps_are_checked() {
+    let with = |v: serde_json::Value| edit(STANDALONE, v);
+    let ok = with(json!({
+        "networks": {"wan": {"cake": {"upload": "40mbit", "download": "400mbit"}},
+                     "guests": {"device_cap": {"down": "10mbit", "up": "2mbit"}}},
+        "devices": {"tablet": {"mac": ["52:54:00:12:34:20"], "cap": {"down": "25mbit"}}},
+    }));
+    assert_valid(&ok);
+    assert_eq!(crate::schema::revision(&crate::to_value(&ok)), 10);
+    // The guests' pool and the tablet: one class each.
+    assert_eq!(crate::caps::capped(&ok).len(), 152);
+    assert!(has_error(
+        &with(json!({"devices": {"tablet": {"mac": ["52:54:00:12:34:20"], "cap": {}}}})),
+        "devices.tablet.cap: needs a rate: down, up or both"
+    ));
+    assert!(has_error(
+        &with(json!({"networks": {"guests": {"device_cap": {"down": "lots"}}}})),
+        "networks.guests.device_cap.down: \"lots\" isn't a rate"
+    ));
+    assert!(has_error(
+        &with(json!({"networks": {"wan": {"cake": {"upload": "40mbit"}},
+                                  "guests": {"device_cap": {"up": "50mbit"}}}})),
+        "networks.guests.device_cap.up: 50mbit is more than the WAN's upload rate"
+    ));
+    assert!(has_error(
+        &with(json!({"devices": {"tablet": {"mac": ["52:54:00:12:34:20"], "cap": {"up": "500"}}}})),
+        "devices.tablet.cap.up: 500 is too little to hold: a cap is at least 8kbit"
+    ));
+    // A guarantee is never above its ceiling, however many share the link.
+    let many = with(json!({
+        "networks": {"wan": {"cake": {"upload": "40mbit"}},
+                     "guests": {"device_cap": {"up": "8kbit"}}},
+    }));
+    assert_valid(&many);
+    // Nor do the guarantees add up to more than the link, even on a slow
+    // one with many classes.
+    let slow = with(json!({
+        "networks": {"wan": {"cake": {"upload": "1mbit"}},
+                     "guests": {"device_cap": {"up": "8kbit"}}},
+    }));
+    assert_valid(&slow);
+    for doc in [&many, &slow] {
+        for t in crate::caps::trees(doc) {
+            let all: Vec<_> = t.classes.iter().chain([&t.default]).collect();
+            assert!(
+                all.iter().all(|c| c.rate > 0 && c.rate <= c.ceil),
+                "{all:?}"
+            );
+            assert!(all.iter().map(|c| c.rate).sum::<u64>() <= t.rate, "{t:?}");
+        }
+    }
+    assert!(has_error(
+        &with(json!({
+            "networks": {"wan": {"cake": {"upload": "1k"}},
+                         "guests": {"device_cap": {"up": "8kbit"}}},
+        })),
+        "networks.guests.device_cap.up: 8kbit is more than the WAN's upload rate"
+    ));
+    assert!(has_error(
+        &with(json!({"networks": {"wan": {"device_cap": {"down": "5mbit"}}}})),
+        "networks.wan.device_cap: device_cap is for an inside network's devices"
+    ));
+    // No pool: nothing to cap.
+    assert!(
+        warnings(&with(
+            json!({"networks": {"mgmt": {"device_cap": {"down": "5mbit"}}}})
+        ))
+        .iter()
+        .any(|w| w.contains("networks.mgmt.device_cap: caps nothing")),
+    );
+    // A /19's worth is too many classes for a link.
+    assert!(has_error(
+        &with(
+            json!({"networks": {"users": {"addresses": {"fw1": "192.0.0.2/19"}, "vip": "192.0.0.1/19",
+                                            "device_cap": {"down": "5mbit"}}},
+                     "dhcp": {"users": {"pool": "192.0.0.100-192.0.31.250"}}})
+        ),
+        "networks.users.device_cap: more than 4096 capped devices and addresses"
+    ));
+    // A network's link holds either its caps or a cake.
+    assert!(has_error(
+        &with(
+            json!({"networks": {"guests": {"device_cap": {"down": "5mbit"}, "cake": {"upload": "20mbit"}}}})
+        ),
+        "networks.guests.cake: the network's link caps its devices' downloads"
+    ));
+}
+
+#[test]
 fn priorities_are_checked() {
     let with = |cake: serde_json::Value, rules: serde_json::Value| {
         edit(

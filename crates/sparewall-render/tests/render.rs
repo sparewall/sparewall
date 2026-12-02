@@ -3151,3 +3151,165 @@ fn priorities_mark_connections_beside_schedules() {
     }
     assert!(!chain.contains("af41"), "only the classes used: {chain}");
 }
+
+/// Caps (#330): a named device's own, and a network's for each address in
+/// its pool, as HTB trees on the LAN's link (downloads) and the WAN's
+/// (uploads), with nft putting each packet in its class.
+#[test]
+fn caps_build_trees_and_classify() {
+    let text = std::fs::read_to_string(format!(
+        "{}/../../examples/two-nic.yaml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut v = sparewall_config::to_value(&parse(&text, Format::Yaml).unwrap());
+    sparewall_config::merge_patch(
+        &mut v,
+        &serde_json::json!({
+            "networks": {
+                "wan": {"cake": {"upload": "40mbit", "download": "400mbit", "diffserv": "diffserv4"}},
+                "lan": {"device_cap": {"down": "10mbit", "up": "2mbit"}},
+            },
+            "devices": {"tablet": {"mac": ["52:54:00:12:34:20"], "cap": {"down": "25mbit", "up": "5mbit"}}},
+        }),
+    );
+    let doc = sparewall_config::from_value(v).unwrap();
+    let errs = validate::errors(&validate(&doc));
+    assert!(errs.is_empty(), "{errs:#?}");
+    let r = render(&doc, "fw1").unwrap();
+    // networkd sets no tree, nor the uploads' CAKE at the WAN's root:
+    // sparewalld builds each tree, parents first.
+    let wan = wan_network(&r);
+    assert!(
+        !wan.contains("[CAKE]") && !wan.contains("HierarchyTokenBucket"),
+        "{wan}"
+    );
+    let builds = sparewall_config::caps::builds(&doc);
+    let link = |l: &str| builds.iter().find(|b| b.link == l).unwrap();
+    let (w, l) = (link("wan0"), link("lan0"));
+    // The WAN: HTB at the upload rate, counting the framing's overhead;
+    // 103 classes under its root class: the default, the tablet, and the
+    // LAN's 101 addresses (its pool and its reservation).
+    assert_eq!(
+        w.lines[0],
+        "qdisc replace dev wan0 root handle 5343: htb default 2"
+    );
+    assert_eq!(
+        w.lines[1],
+        "class replace dev wan0 parent 5343: classid 5343:1 htb rate 40000000bit ceil 40000000bit quantum 5000 overhead 38 mpu 84"
+    );
+    assert_eq!(w.classes.len(), 104);
+    assert!(
+        w.classes
+            .iter()
+            .all(|(&m, &p)| if m == 1 { p == 0 } else { p == 1 })
+    );
+    let has = |b: &sparewall_config::caps::Build, line: &str| {
+        assert!(
+            b.lines.iter().any(|x| x == line),
+            "{line}\n{:#?}",
+            &b.lines[..8]
+        );
+    };
+    has(
+        w,
+        "class replace dev wan0 parent 5343:1 classid 5343:3 htb rate 388000bit ceil 5000000bit quantum 1514 overhead 38 mpu 84",
+    );
+    // The tablet's and the default class's queues: CAKE, unshaped, with
+    // the WAN's settings; an address's, a small fq_codel.
+    has(
+        w,
+        "qdisc replace dev wan0 parent 5343:3 cake unlimited overhead 38 mpu 84 noatm flows diffserv4",
+    );
+    has(
+        w,
+        "qdisc replace dev wan0 parent 5343:2 cake unlimited overhead 38 mpu 84 noatm flows diffserv4",
+    );
+    has(w, "qdisc replace dev wan0 parent 5343:4 fq_codel flows 64");
+    // Each class after its parent, each queue after its class.
+    let at = |b: &sparewall_config::caps::Build, p: &str| {
+        b.lines.iter().position(|x| x.contains(p)).unwrap()
+    };
+    assert!(at(w, "classid 5343:1 ") < at(w, "classid 5343:3 "));
+    assert!(at(w, "classid 5343:3 ") < at(w, "parent 5343:3 cake"));
+    // The LAN: HTB at the download rate, the tablet's queue CAKE with the
+    // WAN's tins, the default class's fq_codel; no overhead.
+    has(
+        l,
+        "class replace dev lan0 parent 5343: classid 5343:1 htb rate 400000000bit ceil 400000000bit quantum 50000",
+    );
+    has(
+        l,
+        "class replace dev lan0 parent 5343:1 classid 5343:3 htb rate 3883000bit ceil 25000000bit quantum 1514",
+    );
+    has(
+        l,
+        "qdisc replace dev lan0 parent 5343:3 cake unlimited flows diffserv4",
+    );
+    has(l, "qdisc replace dev lan0 parent 5343:2 fq_codel");
+    assert_eq!(l.leaves[&3], "cake");
+    assert_eq!(l.leaves[&4], "fq_codel");
+    let script = &r.files[&format!("nftables/{}", nft::SCRIPT)];
+    // Addresses by their class, the reservation's first; the tablet by
+    // its sets, after the map, so its own cap wins.
+    assert!(
+        script.contains("type ipv4_addr : classid\n\t\telements = { 192.168.1.10 : 5343:4, 192.168.1.100 : 5343:5,"),
+        "{script}"
+    );
+    let at = script.find("chain caps {").expect("a caps chain");
+    let chain = &script[at..at + script[at..].find("\n\t}").unwrap()];
+    let lines: Vec<&str> = chain.lines().skip(1).map(str::trim).collect();
+    assert_eq!(
+        lines,
+        [
+            "type filter hook postrouting priority mangle; policy accept;",
+            "oifname \"lan0\" meta priority set ip daddr map @caps_4",
+            "oifname \"lan0\" ip daddr @dev_tablet_4 meta priority set 5343:3",
+            "oifname \"lan0\" ip6 daddr @dev_tablet_6 meta priority set 5343:3",
+            "oifname \"wan0\" meta priority set ip saddr map @caps_4",
+            "oifname \"wan0\" ip saddr @dev_tablet_4 meta priority set 5343:3",
+            "oifname \"wan0\" ip6 saddr @dev_tablet_6 meta priority set 5343:3",
+        ]
+    );
+    if let Some(Err(e)) = nft_check(script) {
+        panic!("nft rejected the ruleset:\n{e}");
+    }
+}
+
+/// A named device capped one way only (#330): its own cap takes its
+/// network's place both ways, so the other way it goes to the default
+/// class, not its address's.
+#[test]
+fn a_partial_device_cap_replaces_the_networks_both_ways() {
+    let text = std::fs::read_to_string(format!(
+        "{}/../../examples/two-nic.yaml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut v = sparewall_config::to_value(&parse(&text, Format::Yaml).unwrap());
+    sparewall_config::merge_patch(
+        &mut v,
+        &serde_json::json!({
+            "networks": {"lan": {"device_cap": {"down": "10mbit", "up": "2mbit"}}},
+            "devices": {"admin": {"reservation": "lan/admin", "cap": {"down": "25mbit"}}},
+        }),
+    );
+    let doc = sparewall_config::from_value(v).unwrap();
+    let errs = validate::errors(&validate(&doc));
+    assert!(errs.is_empty(), "{errs:#?}");
+    let r = render(&doc, "fw1").unwrap();
+    let script = &r.files[&format!("nftables/{}", nft::SCRIPT)];
+    let at = script.find("chain caps {").expect("a caps chain");
+    let chain = &script[at..at + script[at..].find("\n\t}").unwrap()];
+    for line in [
+        "oifname \"lan0\" ip daddr @dev_admin_4 meta priority set 5343:3",
+        "oifname \"wan0\" meta priority set ip saddr map @caps_4",
+        "oifname \"wan0\" ip saddr @dev_admin_4 meta priority set 5343:2",
+        "oifname \"wan0\" ip6 saddr @dev_admin_6 meta priority set 5343:2",
+    ] {
+        assert!(chain.contains(line), "{line}\n{chain}");
+    }
+    if let Some(Err(e)) = nft_check(script) {
+        panic!("nft rejected the ruleset:\n{e}");
+    }
+}

@@ -565,6 +565,27 @@
         },
         "type": "object"
       },
+      "Document.Cap": {
+        "additionalProperties": false,
+        "description": "A bandwidth cap (#330): the most a device may download and upload, in\nthe units of `cake`'s rates (`25mbit`). At least one of the two.",
+        "properties": {
+          "down": {
+            "description": "What it may download: traffic to it, leaving the firewall on its\nnetwork.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "up": {
+            "description": "What it may upload: traffic from it, leaving by the WAN.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "Document.Certificate": {
         "additionalProperties": false,
         "properties": {
@@ -704,6 +725,18 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "cap": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Document.Cap"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its bandwidth cap (#330), in place of its network's `device_cap`.",
+            "x-since": 10
           },
           "mac": {
             "description": "Its MAC addresses (`aa:bb:cc:dd:ee:01`): the firewall learns the\naddresses it sends from on an Ethernet inside network.",
@@ -1440,6 +1473,18 @@
               }
             ],
             "description": "WAN shaping with CAKE (#329), e.g. `{ upload: 40mbit, overhead: docsis }`."
+          },
+          "device_cap": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Document.Cap"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A bandwidth cap for each device on this inside network, each its\nown (#330): every address in its DHCP pool and reservations, and\nthe IPv6 addresses of the host holding one. A device's own `cap`\ntakes its place.",
+            "x-since": 10
           },
           "dhcp_client": {
             "description": "Obtain this node's address by DHCP (WAN or management only).",

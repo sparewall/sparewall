@@ -3,6 +3,7 @@
 //! operations the CLI and coordinator share.
 
 pub mod blocklists;
+pub mod caps;
 pub mod devices;
 pub mod filters;
 pub mod identity;

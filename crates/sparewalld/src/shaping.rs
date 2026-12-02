@@ -7,15 +7,20 @@
 //! It also removes what a document no longer asks for, which networkd
 //! leaves in place: the redirect, the IFB, and the uploads' CAKE. Only
 //! what is Sparewall's: its ingress filter (a matchall with the
-//! priority's ctinfo and a redirect), and a root CAKE with the
-//! handle networkd gives the uploads' ([`UPLOAD_HANDLE`]).
+//! priority's ctinfo and a redirect), a root CAKE with the
+//! handle networkd gives the uploads' ([`UPLOAD_HANDLE`]), and a root HTB
+//! with the handle of the caps' trees (#330, [`caps::HANDLE`]).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::Value;
 use sparewall_config::Document;
+use sparewall_config::caps;
 use sparewall_config::model::NetworkRole;
-use sparewall_config::qos::{DSCP_MARK, DSCP_SET, IFB_IFACE, UPLOAD_HANDLE, download_args};
+use sparewall_config::qos::{
+    DSCP_MARK, DSCP_SET, IFB_IFACE, UPLOAD_HANDLE, download_args, upload_args,
+};
 use sparewall_core::{Check, Level};
 use tokio::sync::broadcast;
 
@@ -33,8 +38,16 @@ pub struct Wanted {
     pub download: Option<Vec<String>>,
     /// Whether networkd puts CAKE on the link's uploads.
     pub upload: bool,
+    /// CAKE's arguments for them, for when it's missing: where a tree of
+    /// caps was, which networkd doesn't replace once it's gone.
+    pub upload_args: Option<Vec<String>>,
     /// The download rate as written, for health.
     pub rate: Option<String>,
+    /// The links that may hold a tree of caps, and those that should
+    /// (#330), with what to build there.
+    pub links: Vec<String>,
+    pub trees: Vec<String>,
+    pub builds: Vec<caps::Build>,
 }
 
 pub fn wanted(doc: &Document) -> Option<Wanted> {
@@ -44,11 +57,26 @@ pub fn wanted(doc: &Document) -> Option<Wanted> {
         .find(|(_, n)| n.role == NetworkRole::Wan)?;
     let link = doc.network_iface(name)?.to_string();
     let cake = net.cake.as_ref();
+    let iface = |n: &str| doc.network_iface(n).map(str::to_string);
+    let mut links: Vec<String> = doc
+        .networks
+        .iter()
+        // The WAN's and the inside networks': not a sync network's.
+        .filter(|(_, net)| net.role != NetworkRole::Sync)
+        .filter_map(|(n, _)| iface(n))
+        .collect();
+    links.sort();
+    links.dedup();
+    let builds = caps::builds(doc);
     Some(Wanted {
         link,
         download: cake.and_then(download_args),
         upload: cake.is_some_and(|c| c.upload().is_some()),
+        upload_args: cake.and_then(upload_args),
         rate: cake.and_then(|c| c.download.clone()),
+        links,
+        trees: builds.iter().map(|b| b.link.clone()).collect(),
+        builds,
     })
 }
 
@@ -71,6 +99,97 @@ pub struct Seen {
     pub ifb: bool,
     /// The IFB's root qdisc is CAKE in ingress mode.
     pub ifb_cake: bool,
+    /// The links whose root qdisc is a tree of caps, by its handle.
+    pub trees: Vec<String>,
+    /// What each holds: its classes, with their parents, and their queues.
+    pub shapes: BTreeMap<String, Shape>,
+}
+
+/// A tree's classes as tc reports them, by minor, with their parent's (0
+/// for none: a root class), and each class's queue's kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shape {
+    pub classes: BTreeMap<u16, u16>,
+    pub leaves: BTreeMap<u16, String>,
+}
+
+/// A class or qdisc id's minor, if its major is the trees' handle.
+fn minor_of(id: &Value) -> Option<u16> {
+    let (major, minor) = id.as_str()?.split_once(':')?;
+    (u16::from_str_radix(major, 16).ok()? == caps::HANDLE)
+        .then(|| u16::from_str_radix(if minor.is_empty() { "0" } else { minor }, 16).ok())?
+}
+
+/// From `tc -j class show dev <link>` and `tc -j qdisc show dev <link>`.
+pub fn shape(classes: &Value, qdiscs: &Value) -> Shape {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    Shape {
+        classes: list(classes)
+            .iter()
+            .filter(|c| c["class"] == "htb")
+            .filter_map(|c| Some((minor_of(&c["handle"])?, minor_of(&c["parent"]).unwrap_or(0))))
+            .collect(),
+        leaves: list(qdiscs)
+            .iter()
+            .filter_map(|q| Some((minor_of(&q["parent"])?, q["kind"].as_str()?.to_string())))
+            .collect(),
+    }
+}
+
+/// What to do for a link's tree: build it, after taking off what's there
+/// when its classes aren't the tree's (one under the wrong parent, or one
+/// too many), or set its classes and queues again in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeStep {
+    pub link: String,
+    pub rebuild: bool,
+    pub lines: Vec<String>,
+}
+
+/// The trees to set. `changed`: the links whose build differs from what
+/// this sparewalld last set there (or it hasn't set one since it
+/// started), so their classes and queues are set again in place.
+pub fn tree_steps(want: &Wanted, seen: &Seen, changed: &[String]) -> Vec<TreeStep> {
+    let mut out = Vec::new();
+    for b in &want.builds {
+        let there = seen.trees.contains(&b.link);
+        let shape = seen.shapes.get(&b.link).cloned().unwrap_or_default();
+        let rebuild = there && shape.classes != b.classes;
+        if !there || rebuild || shape.leaves != b.leaves || changed.contains(&b.link) {
+            out.push(TreeStep {
+                link: b.link.clone(),
+                rebuild,
+                lines: b.lines.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// The links whose tree isn't as built.
+fn trees_missing<'a>(want: &'a Wanted, seen: &Seen) -> Vec<&'a str> {
+    want.builds
+        .iter()
+        .filter(|b| {
+            !seen.trees.contains(&b.link)
+                || seen
+                    .shapes
+                    .get(&b.link)
+                    .is_none_or(|s| s.classes != b.classes || s.leaves != b.leaves)
+        })
+        .map(|b| b.link.as_str())
+        .collect()
+}
+
+/// From `tc -j qdisc show dev <link>`: its root is a tree of caps.
+pub fn has_tree(qdiscs: &Value) -> bool {
+    qdiscs.as_array().is_some_and(|qs| {
+        qs.iter().any(|q| {
+            q["kind"] == "htb"
+                && q["root"].as_bool() == Some(true)
+                && q["handle"] == format!("{:x}:", caps::HANDLE)
+        })
+    })
 }
 
 /// The ingress filter Sparewall sets, as `steps` sets it: a matchall at
@@ -127,6 +246,8 @@ pub fn seen(link_qdiscs: &Value, link_filters: &Value, ifb_qdiscs: Option<&Value
             .iter()
             .any(|q| is_root_cake(q) && q["handle"] == format!("{UPLOAD_HANDLE:x}:")),
         ifb: ifb_qdiscs.is_some(),
+        trees: vec![],
+        shapes: BTreeMap::new(),
         ifb_cake: ifb_qdiscs.is_some_and(|v| {
             list(v)
                 .iter()
@@ -219,24 +340,90 @@ pub fn steps(want: &Wanted, seen: &Seen, changed: bool) -> Vec<Vec<String>> {
         }
     }
     if !want.upload && seen.root_cake {
-        out.push(v(&["tc", "qdisc", "del", "dev", link, "root"]));
+        let h = format!("{UPLOAD_HANDLE:x}:");
+        out.push(v(&[
+            "tc", "qdisc", "del", "dev", link, "root", "handle", &h,
+        ]));
+    }
+    let handle = format!("{:x}:", caps::HANDLE);
+    for l in seen.trees.iter().filter(|l| !want.trees.contains(l)) {
+        // Only the tree: the kernel refuses a handle that isn't the root's
+        // any more, as when networkd has put its own qdisc there since.
+        // On the WAN with uploads to shape, their CAKE in its place.
+        if *l != link || want.upload_args.is_none() {
+            out.push(v(&[
+                "tc", "qdisc", "del", "dev", l, "root", "handle", &handle,
+            ]));
+        }
+    }
+    if let Some(args) = uploads_missing(want, seen) {
+        let mut c = v(&["tc", "qdisc", "replace", "dev", link, "root", "handle"]);
+        c.push(format!("{UPLOAD_HANDLE:x}:"));
+        c.extend(args.iter().cloned());
+        out.push(c);
     }
     out
 }
 
+/// The uploads' CAKE, when the WAN should have it at its root and hasn't:
+/// not under a tree of caps, which takes the root instead.
+fn uploads_missing<'a>(want: &'a Wanted, seen: &Seen) -> Option<&'a Vec<String>> {
+    want.upload_args
+        .as_ref()
+        .filter(|_| !want.trees.contains(&want.link) && !seen.root_cake)
+}
+
 /// Health while downloads are to be shaped.
+/// Health. A round that failed to set something is degraded whatever tc
+/// shows: a failed update can leave a tree as built in shape with its old
+/// rates, or CAKE with its old options. The next round tries again.
 pub fn assess(want: &Wanted, seen: &Seen, error: Option<&str>) -> Vec<Check> {
+    let checks = assess_seen(want, seen, error);
+    match error {
+        Some(e) if checks.iter().all(|c| c.level == Level::Ok) => vec![Check::new(
+            CHECK,
+            Level::Degraded,
+            format!("shaping couldn't be set: {e}"),
+        )],
+        _ => checks,
+    }
+}
+
+fn assess_seen(want: &Wanted, seen: &Seen, error: Option<&str>) -> Vec<Check> {
+    let up = uploads_missing(want, seen).is_some();
+    let trees: Vec<String> = trees_missing(want, seen)
+        .iter()
+        .map(|l| format!("the caps' tree on {l}"))
+        .collect();
     let Some(rate) = &want.rate else {
-        return vec![];
+        // No downloads to shape: a check only while something is missing.
+        let mut missing: Vec<String> = up
+            .then(|| "the uploads' CAKE".to_string())
+            .into_iter()
+            .collect();
+        missing.extend(trees);
+        return if missing.is_empty() {
+            vec![]
+        } else {
+            let why = error.map(|e| format!(": {e}")).unwrap_or_default();
+            vec![Check::new(
+                CHECK,
+                Level::Degraded,
+                format!("shaping is incomplete, missing {}{why}", missing.join(", ")),
+            )]
+        };
     };
-    let missing: Vec<&str> = [
+    let mut missing: Vec<String> = [
         (!seen.ifb, "the IFB"),
         (!(seen.ingress && seen.redirect), "the redirect to it"),
         (seen.ifb && !seen.ifb_cake, "its CAKE"),
+        (up, "the uploads' CAKE"),
     ]
     .into_iter()
-    .filter_map(|(m, what)| m.then_some(what))
+    .filter(|(m, _)| *m)
+    .map(|(_, what)| what.to_string())
     .collect();
+    missing.extend(trees);
     let check = if missing.is_empty() {
         Check::new(
             CHECK,
@@ -258,10 +445,31 @@ pub fn assess(want: &Wanted, seen: &Seen, error: Option<&str>) -> Vec<Check> {
 }
 
 async fn run(cmd: &[String]) -> Result<String, String> {
-    let out = tokio::process::Command::new(&cmd[0])
+    run_with(cmd, None).await
+}
+
+/// `cmd`, with `input` on its standard input (`tc -batch -`).
+async fn run_with(cmd: &[String], input: Option<String>) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(&cmd[0])
         .args(&cmd[1..])
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(if input.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", cmd[0]))?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        stdin
+            .write_all(text.as_bytes())
+            .await
+            .map_err(|e| format!("{}: {e}", cmd[0]))?;
+    }
+    let out = child
+        .wait_with_output()
         .await
         .map_err(|e| format!("{}: {e}", cmd[0]))?;
     if out.status.success() {
@@ -285,12 +493,26 @@ async fn tc_json(args: &[&str]) -> Result<Value, String> {
     serde_json::from_str(&out).map_err(|e| format!("tc -j {}: {e}", args.join(" ")))
 }
 
-async fn look(link: &str) -> Result<Seen, String> {
+async fn look(want: &Wanted) -> Result<Seen, String> {
+    let link = want.link.as_str();
     let q = tc_json(&["qdisc", "show", "dev", link]).await?;
     let f = tc_json(&["filter", "show", "dev", link, "ingress"]).await?;
     // No IFB: tc says it can't find the device.
     let ifb = tc_json(&["qdisc", "show", "dev", IFB_IFACE]).await.ok();
-    Ok(seen(&q, &f, ifb.as_ref()))
+    let mut s = seen(&q, &f, ifb.as_ref());
+    for l in &want.links {
+        // A link that isn't there (yet) holds no tree.
+        if let Ok(q) = tc_json(&["qdisc", "show", "dev", l]).await
+            && has_tree(&q)
+        {
+            s.trees.push(l.clone());
+            if want.trees.contains(l) {
+                let c = tc_json(&["class", "show", "dev", l]).await?;
+                s.shapes.insert(l.clone(), shape(&c, &q));
+            }
+        }
+    }
+    Ok(s)
 }
 
 pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
@@ -309,8 +531,14 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
         let mut checks = vec![];
         if let Some(want) = want.as_ref().filter(|w| clean.as_ref() != Some(*w)) {
             let changed = last.as_ref().map(|l| &l.download) != Some(&want.download);
+            let rebuilt: Vec<String> = want
+                .builds
+                .iter()
+                .filter(|b| last.as_ref().is_none_or(|l| !l.builds.contains(b)))
+                .map(|b| b.link.clone())
+                .collect();
             let mut error = None;
-            match look(&want.link).await {
+            match look(want).await {
                 Ok(before) => {
                     let todo = steps(want, &before, changed);
                     for cmd in &todo {
@@ -321,15 +549,43 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
                             break;
                         }
                     }
-                    if error.is_none() {
-                        last = Some(want.clone());
+                    let trees = tree_steps(want, &before, &rebuilt);
+                    for t in &trees {
+                        if error.is_some() {
+                            break;
+                        }
+                        if t.rebuild {
+                            // Its classes aren't the tree's: from nothing.
+                            let del = ["tc", "qdisc", "del", "dev", &t.link, "root", "handle"];
+                            let mut del: Vec<String> = del.iter().map(|s| s.to_string()).collect();
+                            del.push(format!("{:x}:", caps::HANDLE));
+                            tracing::info!("shaping: {}", del.join(" "));
+                            let _ = run(&del).await;
+                        }
+                        tracing::info!(
+                            "shaping: the caps' tree on {}, {} tc lines",
+                            t.link,
+                            t.lines.len()
+                        );
+                        let batch: Vec<String> = ["tc", "-batch", "-"]
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect();
+                        if let Err(e) = run_with(&batch, Some(t.lines.join("\n") + "\n")).await {
+                            tracing::warn!("couldn't set the caps' tree on {}: {e}", t.link);
+                            error = Some(e);
+                        }
                     }
+                    // After a failure nothing counts as set: a batch that
+                    // stopped partway may have put back a tree's shape with
+                    // its old rates, so the next round sets it all again.
+                    last = error.is_none().then(|| want.clone());
                     // Clean once a round finds nothing to remove: right
                     // after an apply, networkd may still be reloading,
                     // and put back what this round took off.
-                    let idle = want.download.is_none() && !want.upload;
+                    let idle = want.download.is_none() && !want.upload && want.trees.is_empty();
                     clean = (idle && todo.is_empty()).then(|| want.clone());
-                    let after = look(&want.link).await.unwrap_or_default();
+                    let after = look(want).await.unwrap_or_default();
                     checks = assess(want, &after, error.as_deref());
                 }
                 Err(e) => checks = assess(want, &Seen::default(), Some(&e)),
@@ -375,7 +631,12 @@ mod tests {
                 ]
             }),
             upload,
+            upload_args: upload
+                .then(|| vec!["cake".into(), "bandwidth".into(), "40000000bit".into()]),
             rate: download.then(|| "400mbit".into()),
+            links: vec!["lan0".into(), "wan0".into()],
+            trees: vec![],
+            builds: vec![],
         }
     }
 
@@ -410,13 +671,138 @@ mod tests {
                 others: false,
                 root_cake: true,
                 ifb: true,
-                ifb_cake: true
+                ifb_cake: true,
+                trees: vec![],
+                shapes: BTreeMap::new(),
             }
         );
         assert!(steps(&want(true, true), &s, false).is_empty());
         let check = &assess(&want(true, true), &s, None)[0];
         assert_eq!(check.level, Level::Ok);
         assert_eq!(check.message, "downloads shaped at 400mbit on swifb");
+    }
+
+    fn build() -> caps::Build {
+        caps::Build {
+            link: "lan0".into(),
+            lines: vec!["qdisc replace dev lan0 root handle 5343: htb default 2".into()],
+            classes: [(1, 0), (2, 1), (3, 1)].into_iter().collect(),
+            leaves: [(2, "fq_codel".to_string()), (3, "cake".to_string())]
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn builds_a_tree_parents_first_and_again_when_flat() {
+        // As tc 6.x prints a tree networkd made, its classes added before
+        // their parent: every one a root class.
+        let flat = json!([
+            {"class": "htb", "handle": "5343:1", "root": true, "prio": 0, "rate": 50000000},
+            {"class": "htb", "handle": "5343:2", "root": true, "leaf": "8002:", "rate": 25000000},
+            {"class": "htb", "handle": "5343:3", "root": true, "leaf": "8003:", "rate": 250000}
+        ]);
+        let qd = json!([
+            {"kind": "htb", "handle": "5343:", "root": true, "options": {"default": "0x2"}},
+            {"kind": "fq_codel", "handle": "8002:", "parent": "5343:2"},
+            {"kind": "cake", "handle": "8003:", "parent": "5343:3"},
+            {"kind": "ingress", "handle": "ffff:", "parent": "ffff:fff1"}
+        ]);
+        let s = shape(&flat, &qd);
+        assert_eq!(s.classes, [(1, 0), (2, 0), (3, 0)].into_iter().collect());
+        assert_eq!(s.leaves, build().leaves);
+        let mut w = want(false, false);
+        w.builds = vec![build()];
+        w.trees = vec!["lan0".into()];
+        let mut seen = Seen {
+            trees: vec!["lan0".into()],
+            shapes: [("lan0".to_string(), s)].into_iter().collect(),
+            ..Seen::default()
+        };
+        // Flat: taken off and built again.
+        let t = tree_steps(&w, &seen, &[]);
+        assert_eq!(t.len(), 1);
+        assert!(t[0].rebuild);
+        assert_eq!(
+            assess(&w, &seen, None)[0].message,
+            "shaping is incomplete, missing the caps' tree on lan0"
+        );
+        // Nested as built: nothing to do, nothing to say; set again in
+        // place when what's wanted there changed.
+        let nested = json!([
+            {"class": "htb", "handle": "5343:1", "root": true},
+            {"class": "htb", "handle": "5343:2", "parent": "5343:1", "leaf": "8002:"},
+            {"class": "htb", "handle": "5343:3", "parent": "5343:1", "leaf": "8003:"}
+        ]);
+        seen.shapes.insert("lan0".into(), shape(&nested, &qd));
+        assert!(tree_steps(&w, &seen, &[]).is_empty());
+        assert!(assess(&w, &seen, None).is_empty());
+        // A round that failed: degraded, though the tree looks as built.
+        let check = &assess(&w, &seen, Some("tc: RTNETLINK answers: Invalid argument"))[0];
+        assert_eq!(check.level, Level::Degraded);
+        assert_eq!(
+            check.message,
+            "shaping couldn't be set: tc: RTNETLINK answers: Invalid argument"
+        );
+        let t = tree_steps(&w, &seen, &["lan0".into()]);
+        assert_eq!(t.len(), 1);
+        assert!(!t[0].rebuild);
+        // A queue gone: set again in place.
+        let mut s = shape(&nested, &qd);
+        s.leaves.remove(&3);
+        seen.shapes.insert("lan0".into(), s);
+        assert!(!tree_steps(&w, &seen, &[])[0].rebuild);
+        // No tree there: built, nothing to take off.
+        let t = tree_steps(&w, &Seen::default(), &[]);
+        assert!(!t[0].rebuild);
+        assert_eq!(t[0].lines, build().lines);
+    }
+
+    #[test]
+    fn removes_a_tree_no_longer_asked_for() {
+        let htb = json!([{"kind": "htb", "handle": "5343:", "root": true, "options": {"r2q": 10, "default": "0x2"}}]);
+        assert!(has_tree(&htb));
+        // Someone else's HTB isn't a tree of Sparewall's.
+        assert!(!has_tree(
+            &json!([{"kind": "htb", "handle": "1:", "root": true}])
+        ));
+        let s = Seen {
+            trees: vec!["lan0".into(), "wan0".into()],
+            ..Seen::default()
+        };
+        let mut w = want(false, false);
+        w.trees = vec!["wan0".into()];
+        let cmds: Vec<String> = steps(&w, &s, false).iter().map(|c| c.join(" ")).collect();
+        assert_eq!(cmds, ["tc qdisc del dev lan0 root handle 5343:"]);
+        w.trees = vec!["lan0".into(), "wan0".into()];
+        assert!(steps(&w, &s, false).is_empty());
+        // The WAN's tree gone while it still shapes uploads: their CAKE
+        // takes its place, as networkd won't put it back.
+        let mut w = want(false, true);
+        w.trees = vec!["lan0".into()];
+        let cmds: Vec<String> = steps(&w, &s, false).iter().map(|c| c.join(" ")).collect();
+        assert_eq!(
+            cmds,
+            ["tc qdisc replace dev wan0 root handle 5357: cake bandwidth 40000000bit"]
+        );
+        let check = &assess(&w, &s, None)[0];
+        assert_eq!(check.level, Level::Degraded);
+        assert_eq!(
+            check.message,
+            "shaping is incomplete, missing the uploads' CAKE"
+        );
+        // With it there, nothing to do and nothing to say.
+        let done = Seen {
+            root_cake: true,
+            trees: vec!["lan0".into()],
+            ..Seen::default()
+        };
+        assert!(steps(&w, &done, false).is_empty());
+        assert!(assess(&w, &done, None).is_empty());
+        // Under a tree of caps, the uploads' CAKE is each class's queue:
+        // none at the root.
+        w.trees = vec!["lan0".into(), "wan0".into()];
+        assert!(steps(&w, &s, false).is_empty());
     }
 
     #[test]
@@ -473,7 +859,7 @@ mod tests {
             [
                 "tc qdisc del dev wan0 ingress",
                 "ip link del dev swifb",
-                "tc qdisc del dev wan0 root",
+                "tc qdisc del dev wan0 root handle 5357:",
             ]
         );
         // Uploads only: the downloads' parts go, the uploads' CAKE stays.
@@ -481,7 +867,7 @@ mod tests {
         assert!(
             !cmds
                 .iter()
-                .any(|c| c.join(" ") == "tc qdisc del dev wan0 root")
+                .any(|c| c.join(" ").starts_with("tc qdisc del dev wan0 root"))
         );
         assert!(assess(&want(false, true), &all, None).is_empty());
         // An ingress qdisc without the redirect isn't Sparewall's: it stays.

@@ -866,6 +866,89 @@ kill "$bulk" 2>/dev/null || true
 wait "$bulk" 2>/dev/null || true
 ns tisp tc qdisc del dev eth0 root
 
+log "caps: a device held to its rates beside one at full speed, its priorities kept, a network's cap for each device, and all of it removed (#330)"
+ns tisp python3 "$HERE/echo.py" bulk &
+bulk=$!
+ns tisp python3 "$HERE/echo.py" sink &
+sink=$!
+ns tisp python3 "$HERE/echo.py" udpserver 198.18.0.1 &
+udp=$!
+ns tother ip route replace default via 192.168.1.2
+sleep 1
+# The WAN shaped well above the caps, with priority tins; the client capped
+# by its MAC, and a voice rule.
+jq -n --arg m "$cmac" '{networks: {wan: {cake: {upload: "400mbit", download: "400mbit", diffserv: "diffserv4"}}},
+        devices: {laptop: {mac: [$m], cap: {down: "4mbit", up: "2mbit"}}},
+        policy: {"lan->wan": {rules: {calls: {order: 40, proto: "udp", dport: 7001,
+                                              priority: "voice", action: "accept"}}}}}' \
+    | at fw1 'cat > /tmp/caps.json'
+at fw1 'sudo sparewall merge -f /tmp/caps.json --confirm 0' >/dev/null
+tree() { at fw1 "tc qdisc show dev $1 root" | grep -q 'qdisc htb 5343: root'; }
+trees() { tree wan0 && tree lan0 && at fw1 'tc class show dev wan0; tc class show dev lan0' | grep -c 'parent 5343:1' | grep -qx 4; }
+wait_for 60 "the caps' trees on wan0 and lan0" trees
+at fw1 'tc class show dev wan0' | grep -q 'class htb 5343:3 parent 5343:1 .*ceil 2Mbit' \
+    || fail "no upload class at the laptop's cap: $(at fw1 'tc class show dev wan0')"
+at fw1 'tc class show dev lan0' | grep -q 'class htb 5343:3 parent 5343:1 .*ceil 4Mbit' \
+    || fail "no download class at the laptop's cap: $(at fw1 'tc class show dev lan0')"
+# Downloads at once: the capped client near 4 Mbit/s (5 MB in 10 s), the
+# other host well beyond it.
+ns tclient python3 "$HERE/echo.py" drain 198.18.0.1 10 4 > "$WORK/capped.txt" &
+m=$!
+ns tother python3 "$HERE/echo.py" drain 198.18.0.1 10 4 > "$WORK/free.txt" &
+o=$!
+wait "$m" || true
+wait "$o" || true
+capped=$(cat "$WORK/capped.txt") free=$(cat "$WORK/free.txt")
+echo "downloads with a 4 Mbit/s cap: ${capped:-?} bytes capped, ${free:-?} uncapped in 10 s"
+[ -n "$capped" ] && [ -n "$free" ] \
+    && awk -v c="$capped" -v f="$free" 'BEGIN { exit !(c > 3500000 && c < 6000000 && f > 3 * c) }' \
+    || fail "the download cap didn't hold: ${capped:-?} bytes capped (about 5000000 expected), ${free:-?} uncapped"
+up=$(ns tclient python3 "$HERE/echo.py" upload 198.18.0.1 10)
+upfree=$(ns tother python3 "$HERE/echo.py" upload 198.18.0.1 10)
+echo "uploads with a 2 Mbit/s cap: ${up:-?} bytes capped, ${upfree:-?} uncapped in 10 s"
+[ -n "$up" ] && [ -n "$upfree" ] \
+    && awk -v c="$up" -v f="$upfree" 'BEGIN { exit !(c > 1700000 && c < 3000000 && f > 3 * c) }' \
+    || fail "the upload cap didn't hold: ${up:-?} bytes capped (about 2500000 expected), ${upfree:-?} uncapped"
+# Its voice traffic keeps its tin within the cap: the laptop's class's
+# CAKE counts it, both ways.
+voice() { # dev: packets the laptop's class's CAKE sent in its voice tin
+    at fw1 "tc -s -j qdisc show dev $1" | jq '[.[] | select(.kind == "cake" and .parent == "5343:3") | .tins[3].sent_packets] | first // 0'
+}
+up0=$(voice wan0) down0=$(voice lan0)
+got=$(ns tclient python3 "$HERE/echo.py" udpburst 198.18.0.1 200)
+up1=$(voice wan0) down1=$(voice lan0)
+echo "capped voice: ${got:-?} of 200 echoed; uploads $up0 -> $up1, downloads $down0 -> $down1"
+[ "${got:-0}" -ge 150 ] || fail "the UDP echo answered only ${got:-0} of 200"
+[ $(( up1 - up0 )) -ge 150 ] && [ $(( down1 - down0 )) -ge 150 ] \
+    || fail "a capped device's voice traffic didn't land in its class's voice tin: uploads $up0 -> $up1, downloads $down0 -> $down1
+$(at fw1 'tc -s qdisc show dev wan0; tc -s qdisc show dev lan0' 2>&1)"
+# A network's cap, for each address in its pool: the client, by its lease,
+# with no device named.
+jq -n '{devices: null, networks: {lan: {device_cap: {down: "3mbit"}}}}' | at fw1 'cat > /tmp/caps.json'
+at fw1 'sudo sparewall merge -f /tmp/caps.json --confirm 0' >/dev/null
+# Its lease renewed after the apply: a client's class is there already.
+c=$(lease tclient)
+cls=$(at fw1 'sudo nft list map inet sparewall caps_4' | grep -o "$c : 5343:[0-9a-f]*" | sed 's/.*: //')
+[ -n "$cls" ] || fail "the client's lease $c isn't in caps_4: $(at fw1 'sudo nft list map inet sparewall caps_4' | head -20)"
+class_ok() { at fw1 'tc class show dev lan0' | grep -q "class htb $cls parent 5343:1 .*ceil 3Mbit"; }
+wait_for 60 "the client's address's class at 3 Mbit/s" class_ok
+capped=$(ns tclient python3 "$HERE/echo.py" drain 198.18.0.1 10 4)
+echo "downloads with the network's 3 Mbit/s cap: ${capped:-?} bytes in 10 s"
+[ -n "$capped" ] && [ "$capped" -gt 2600000 ] && [ "$capped" -lt 4500000 ] \
+    || fail "the network's cap didn't hold for the client: ${capped:-?} bytes (about 3750000 expected)"
+tree wan0 && fail "a download-only cap left a tree on the WAN"
+# Removed, the trees go.
+jq -n '{networks: {wan: {cake: null}, lan: {device_cap: null}}, policy: {"lan->wan": {rules: {calls: null}}}}' \
+    | at fw1 'cat > /tmp/caps.json'
+at fw1 'sudo sparewall merge -f /tmp/caps.json --confirm 0' >/dev/null
+untreed() { ! tree lan0 && ! tree wan0; }
+for _ in $(seq 1 10); do untreed && break; sleep 3; done
+untreed || fail "the caps' trees are still there once removed:
+$(at fw1 'tc qdisc show dev lan0; tc qdisc show dev wan0' 2>&1)
+$(at fw1 'sudo journalctl -u sparewalld -g shaping --no-pager -n 20' 2>&1)"
+ns tother ip route del default
+for p in "$bulk" "$sink" "$udp"; do kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; done
+
 log "a rule names a host by its suffix in the delegated prefix (#245)"
 # The client is also a server at ::20 in the LAN's /64, an address it
 # sets itself (a static token), and the ISP may reach its echo port there

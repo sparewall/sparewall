@@ -78,7 +78,7 @@ back to one of them keeps its configuration.
 | 7 | `dns.intercept`, `dns.filters`, `dns.dynamic`, `provider_options` | 0.8.0 |
 | 8 | `dns.tls_forwarders`, `dns.tls_ca`, `ntp.nts`, `ntp.nts_ca`, `blocklists` | 0.9.0 |
 | 9 | `devices` | 0.10.0 |
-| 10 | `timezone`, `schedules`; `cake`'s `upload`, `download`, `overhead`, `fairness` and `diffserv`; a rule's `schedule` and `priority` | 0.11.0 |
+| 10 | `timezone`, `schedules`; `cake`'s `upload`, `download`, `overhead`, `fairness` and `diffserv`; a rule's `schedule` and `priority`; a device's `cap` and a network's `device_cap` | 0.11.0 |
 
 In a pair, a change, rollback included, that needs a newer revision than
 the peer reads is refused until the peer is upgraded: each node reports
@@ -727,6 +727,27 @@ networks:
   ```
 
   The rule marks the connection, not just the packet it sees: the rest of the connection is accepted before any rule, and keeps the mark. Its packets leave the WAN with the priority's DSCP (EF for voice, AF41 video, CS0 best effort, CS1 bulk), and its downloads get the same DSCP as they arrive, before CAKE sees them. A connection no rule gave a priority keeps the DSCP its packets carry. Only on forwarded traffic, and only on a rule that accepts. In a pair, the mark goes to the peer with the connection, so priorities survive a failover.
+
+## Bandwidth caps
+
+A cap holds a device to a download and upload rate, so one tablet or a guest's laptop can't take more than its share. Cap a [device](#devices) by name, or every device on an inside network, each to its own rate:
+
+```yaml
+devices:
+  kids-tablet: { mac: ["aa:bb:cc:dd:ee:01"], cap: { down: 25mbit, up: 5mbit } }
+networks:
+  guests:
+    device_cap: { down: 10mbit, up: 2mbit }   # each device on the network
+```
+
+- **Rates** are written as a `cake`'s are (`25mbit`, `900K`), at least `8kbit`. A cap needs `down`, `up` or both. With the WAN's `cake` setting `download` or `upload`, a cap above it is refused, as it could never be reached.
+- **Each its own:** a network's `device_cap` caps each address of its DHCP pool and reservations by itself, not the network as a whole. A named device's own `cap` takes its network's place, wherever it is, both ways: a device with only a `down` cap isn't capped on its uploads.
+- **IPv6:** a named device's cap covers the IPv6 addresses it's learned from, as its rules do. A network's `device_cap` covers IPv4 only for now: an unnamed host's IPv6 traffic isn't capped yet, so name a device to cap its IPv6 too.
+- **How:** downloads are held on the inside network's link, uploads on the WAN's, each in an HTB tree that sparewalld builds and checks every 10 seconds (the `shaping` check is degraded while one isn't as built), with a class per capped device or address and a default class for everything else; nft puts each packet in its class. Under contention each class is guaranteed an equal share of the link, and none takes more than its cap. A tree's rate is the WAN's `upload` (uploads) or `download` (downloads), when they're set, so caps and the WAN's shaping compose: downloads pass the WAN's CAKE first, then the device's cap.
+- **Priorities still hold** for a named device: its class's queue is CAKE, with the WAN's tins, so its `voice` traffic goes first within its cap. On the WAN, everything uncapped shares a CAKE with the WAN's settings, as without caps. A network's addresses each get a small fq_codel instead, without tins: there may be thousands, and CAKE takes most of a megabyte of memory each.
+- **Limits:** at most 4096 capped devices and addresses in all; a `device_cap` on a /19's pool is too many. A network's link holds its caps or a `cake`, not both. The WAN's tree counts each packet's `overhead` bytes, and an ATM link's cells, but HTB has no PTM compensation.
+- **Traffic between inside networks** counts too: a capped device's downloads are whatever leaves the firewall to it, from the internet or from another network.
+- **Removing** the last cap on a link removes its tree, by its handle (`5343:`), as a `cake` is removed. On the WAN, while its `cake` still has an `upload`, the uploads' CAKE goes back in the tree's place, and the `shaping` check is degraded while it's missing.
 
 ## Devices
 
