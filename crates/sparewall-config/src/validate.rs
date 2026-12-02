@@ -2183,11 +2183,23 @@ impl Validator<'_> {
         }
         if capped(doc).len() > MAX_CLASSES {
             self.err(
-                first.unwrap_or_else(|| "devices".into()),
+                first.clone().unwrap_or_else(|| "devices".into()),
                 format!(
                     "more than {MAX_CLASSES} capped devices and addresses, a link's most: cap a smaller pool, or fewer devices"
                 ),
             );
+        }
+        for t in trees(doc) {
+            if crate::caps::share(t.rate, t.classes.len()) == 0 {
+                self.err(
+                    first.clone().unwrap_or_else(|| "devices".into()),
+                    format!(
+                        "{} caps on {}'s link are too many for its rate: each needs a byte a second",
+                        t.classes.len(),
+                        t.network
+                    ),
+                );
+            }
         }
         for t in trees(doc).iter().filter(|t| !t.wan) {
             if doc

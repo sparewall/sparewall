@@ -3227,11 +3227,30 @@ fn caps_are_checked() {
                      "guests": {"device_cap": {"up": "8kbit"}}},
     }));
     assert_valid(&many);
-    for t in crate::caps::trees(&many) {
-        for c in t.classes.iter().chain([&t.default]) {
-            assert!(c.rate <= c.ceil, "{c:?}");
+    // Nor do the guarantees add up to more than the link, even on a slow
+    // one with many classes.
+    let slow = with(json!({
+        "networks": {"wan": {"cake": {"upload": "1mbit"}},
+                     "guests": {"device_cap": {"up": "8kbit"}}},
+    }));
+    assert_valid(&slow);
+    for doc in [&many, &slow] {
+        for t in crate::caps::trees(doc) {
+            let all: Vec<_> = t.classes.iter().chain([&t.default]).collect();
+            assert!(
+                all.iter().all(|c| c.rate > 0 && c.rate <= c.ceil),
+                "{all:?}"
+            );
+            assert!(all.iter().map(|c| c.rate).sum::<u64>() <= t.rate, "{t:?}");
         }
     }
+    assert!(has_error(
+        &with(json!({
+            "networks": {"wan": {"cake": {"upload": "1k"}},
+                         "guests": {"device_cap": {"up": "8kbit"}}},
+        })),
+        "networks.guests.device_cap.up: 8kbit is more than the WAN's upload rate"
+    ));
     assert!(has_error(
         &with(json!({"networks": {"wan": {"device_cap": {"down": "5mbit"}}}})),
         "networks.wan.device_cap: device_cap is for an inside network's devices"

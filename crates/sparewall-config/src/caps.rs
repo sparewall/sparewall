@@ -216,6 +216,21 @@ pub fn wan_rates(doc: &Document) -> (Option<u64>, Option<u64>) {
         .unwrap_or_default()
 }
 
+/// Each class's guarantee on a link with `classes` capped devices or
+/// addresses: the parent rate over them and the default class, in whole
+/// kbit/s where it's that much, else whole bytes a second (HTB's unit).
+/// So the guarantees never add up to more than the parent rate. 0 when
+/// the link is too slow to give each a byte a second, which validation
+/// refuses.
+pub fn share(parent: u64, classes: usize) -> u64 {
+    let s = parent / (classes as u64 + 1);
+    if s >= 1_000 {
+        s / 1_000 * 1_000
+    } else {
+        s / 8 * 8
+    }
+}
+
 /// The trees: one on each inside network with a download cap, and one on
 /// the WAN with an upload cap.
 pub fn trees(doc: &Document) -> Vec<Tree> {
@@ -225,7 +240,7 @@ pub fn trees(doc: &Document) -> Vec<Tree> {
     // default class's included, but never more than its cap; it may
     // borrow up to its cap.
     let build = |network: &str, wan: bool, parent: u64, members: Vec<(u16, u64, bool)>| {
-        let share = (parent / (members.len() as u64 + 1)).max(MIN_RATE) / 1_000 * 1_000;
+        let share = share(parent, members.len());
         Tree {
             network: network.to_string(),
             wan,
@@ -241,7 +256,7 @@ pub fn trees(doc: &Document) -> Vec<Tree> {
                 .map(|(minor, cap, named)| Class {
                     minor,
                     // Never above its ceiling, which HTB can't honour.
-                    rate: share.min(cap).max(MIN_RATE).min(cap.min(parent)),
+                    rate: share.min(cap),
                     ceil: cap.min(parent),
                     named,
                 })
