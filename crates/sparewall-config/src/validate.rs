@@ -773,8 +773,11 @@ impl Validator<'_> {
             if net.role == NetworkRole::Sync && !pair {
                 self.err(&p, "a standalone node has no sync network");
             }
-            if net.cake.is_some() && net.role != NetworkRole::Wan {
-                self.warn(format!("{p}.cake"), "CAKE shaping is meant for the WAN");
+            if let Some(cake) = &net.cake {
+                if net.role != NetworkRole::Wan {
+                    self.warn(format!("{p}.cake"), "CAKE shaping is meant for the WAN");
+                }
+                self.cake(&format!("{p}.cake"), cake);
             }
         }
         if wans > 1 {
@@ -2089,6 +2092,35 @@ impl Validator<'_> {
     /// Devices (#365): named like a blocklist (their sets' names follow),
     /// never like an object, which rules name the same way; identified by
     /// something; each MAC one device's.
+    /// A network's CAKE (#329): one rate by either name, each readable,
+    /// and an overhead networkd takes.
+    fn cake(&mut self, p: &str, cake: &crate::model::Cake) {
+        use crate::qos::{OVERHEAD_BYTES, rate};
+        match (&cake.upload, &cake.bandwidth) {
+            (Some(_), Some(_)) => self.err(
+                format!("{p}.bandwidth"),
+                "bandwidth is upload's old name: set upload only",
+            ),
+            (None, None) => self.err(p, "needs an upload rate"),
+            _ => {}
+        }
+        for (k, v) in [("upload", &cake.upload), ("bandwidth", &cake.bandwidth)] {
+            if let Some(v) = v
+                && rate(v).is_none()
+            {
+                self.err(
+                    format!("{p}.{k}"),
+                    format!("{v:?} isn't a rate: a whole number of bits per second, with k, m or g (40mbit, 900M)"),
+                );
+            }
+        }
+        if let Some(crate::model::Overhead::Bytes(n)) = cake.overhead
+            && !OVERHEAD_BYTES.contains(&n)
+        {
+            self.err(format!("{p}.overhead"), "must be -64 to 256 bytes");
+        }
+    }
+
     /// The time zone and the schedules (#331).
     fn schedules(&mut self) {
         use crate::schedules::{MAX_CUTTING, clock, name_ok, zone};

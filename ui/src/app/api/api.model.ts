@@ -158,8 +158,25 @@ export interface Schemas {
   };
   "Document.BondMode": "802.3ad" | "active-backup";
   "Document.Cake": {
-    /** Egress bandwidth, e.g. `900mbit`. */
-    "bandwidth": string;
+    /** `upload`'s old name, still accepted. A `cake` has one or the other. */
+    "bandwidth"?: string | null;
+    /** Priority tins by DSCP: `besteffort` (the default, one tin, DSCP
+     * ignored), `diffserv3`, `diffserv4` (bulk, best effort, video,
+     * voice) or `diffserv8`. */
+    "diffserv"?: Schemas["Document.Diffserv"] | null;
+    /** What shares the link fairly: `flows` (the default), each
+     * connection; or `hosts`, each inside host first, then its
+     * connections, so one device's many downloads can't starve the rest. */
+    "fairness"?: Schemas["Document.Fairness"] | null;
+    /** How the link frames each packet, so the shaper counts what the
+     * link carries: `ethernet` (the default), `docsis` (cable),
+     * `pppoe-ptm` and `bridged-ptm` (VDSL2), `pppoe-vcmux` and
+     * `pppoa-llc` (ADSL), or a number of bytes added to each packet. */
+    "overhead"?: Schemas["Document.Overhead"] | null;
+    /** The rate uploads are shaped at, a little under what the link
+     * manages without the shaper: `40mbit`, `900M`, `1gbit` (bits per
+     * second, units of 1000). */
+    "upload"?: string | null;
   };
   "Document.Certificate": {
     "acme"?: Schemas["Document.Acme"] | null;
@@ -241,6 +258,7 @@ export interface Schemas {
     "ntp"?: Array<string>;
     "router"?: string | null;
   };
+  "Document.Diffserv": "besteffort" | "diffserv3" | "diffserv4" | "diffserv8";
   "Document.Dns": {
     /** Local domain for reservation names. */
     "domain"?: string | null;
@@ -351,6 +369,7 @@ export interface Schemas {
     "hmac": string;
     "kid": string;
   };
+  "Document.Fairness": "flows" | "hosts";
   /** An inbound port forward. */
   "Document.Forward": {
     /** Port(s) on the firewall. */
@@ -439,7 +458,7 @@ export interface Schemas {
   "Document.Network": {
     /** Each node's own address on this network, in CIDR form. */
     "addresses"?: Record<string, Schemas["Document.Cidr"]>;
-    /** WAN shaping with CAKE, e.g. `{ egress: 900mbit }`. */
+    /** WAN shaping with CAKE (#329), e.g. `{ upload: 40mbit, overhead: docsis }`. */
     "cake"?: Schemas["Document.Cake"] | null;
     /** Obtain this node's address by DHCP (WAN or management only). */
     "dhcp_client"?: boolean;
@@ -556,6 +575,9 @@ export interface Schemas {
     "tso"?: boolean | null;
     "tx_checksum"?: boolean | null;
   };
+  /** A link's framing, for CAKE (#329). */
+  "Document.Overhead": Schemas["Document.OverheadPreset"] | number;
+  "Document.OverheadPreset": "ethernet" | "docsis" | "pppoe-ptm" | "bridged-ptm" | "pppoe-vcmux" | "pppoa-llc";
   /** Policy for traffic from one zone to another. */
   "Document.Policy": {
     /** What happens to traffic no rule matched. */

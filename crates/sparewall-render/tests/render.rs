@@ -2995,3 +2995,72 @@ fn schedule_marks_leave_the_priority_byte_alone() {
         "{script}"
     );
 }
+
+/// The two-NIC example's WAN with a `cake` (#329).
+fn cake_wan(cake: serde_json::Value) -> Rendered {
+    let text = std::fs::read_to_string(format!(
+        "{}/../../examples/two-nic.yaml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut v = sparewall_config::to_value(&parse(&text, Format::Yaml).unwrap());
+    sparewall_config::merge_patch(
+        &mut v,
+        &serde_json::json!({"networks": {"wan": {"cake": cake}}}),
+    );
+    let doc = sparewall_config::from_value(v).unwrap();
+    let errs = validate::errors(&validate(&doc));
+    assert!(errs.is_empty(), "{errs:#?}");
+    render(&doc, "fw1").unwrap()
+}
+
+/// The CAKE section networkd puts on the WAN, its lines in order.
+fn cake_lines(r: &Rendered) -> Vec<String> {
+    let f = wan_network(r);
+    let at = f.find("[CAKE]").expect("no [CAKE]");
+    f[at..]
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.starts_with('['))
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn cake_sets_each_option_defaults_too() {
+    // The old name, alone: as it was, with every default set, and a rate
+    // networkd reads (its units are K, M and G, not mbit).
+    let r = cake_wan(serde_json::json!({"bandwidth": "900mbit"}));
+    assert_eq!(
+        cake_lines(&r),
+        [
+            "Parent=root",
+            "Bandwidth=900M",
+            "OverheadBytes=38",
+            "MPUBytes=84",
+            "CompensationMode=none",
+            "FlowIsolationMode=flows",
+            "PriorityQueueingPreset=besteffort",
+        ]
+    );
+    let r = cake_wan(serde_json::json!({
+        "upload": "40mbit", "overhead": "pppoe-ptm", "fairness": "hosts", "diffserv": "diffserv4"
+    }));
+    assert_eq!(
+        cake_lines(&r),
+        [
+            "Parent=root",
+            "Bandwidth=40M",
+            "OverheadBytes=30",
+            "CompensationMode=ptm",
+            "FlowIsolationMode=dual-src-host",
+            "NAT=yes",
+            "PriorityQueueingPreset=diffserv4",
+        ]
+    );
+    let r = cake_wan(serde_json::json!({"upload": "1500kbit", "overhead": 44}));
+    assert!(cake_lines(&r).contains(&"OverheadBytes=44".to_string()));
+    assert!(cake_lines(&r).contains(&"Bandwidth=1500K".to_string()));
+    assert!(cake_lines(&r).contains(&"CompensationMode=none".to_string()));
+}

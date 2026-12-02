@@ -767,6 +767,21 @@ jq -n '{timezone: null, schedules: null, policy: {"lan->wan": {rules: {bedtime: 
 at fw1 'sudo sparewall merge -f /tmp/sch.json --confirm 0' >/dev/null
 [ "$(at fw1 'timedatectl show --property=Timezone --value')" = UTC ] || fail "the node didn't go back to UTC"
 
+log "CAKE on the WAN takes each option networkd renders (#329)"
+jq -n '{networks: {wan: {cake: {upload: "40mbit", overhead: "docsis", fairness: "hosts", diffserv: "diffserv4"}}}}' \
+    | at fw1 'cat > /tmp/cake.json'
+at fw1 'sudo sparewall merge -f /tmp/cake.json --confirm 0' >/dev/null
+cake_has() { at fw1 'tc qdisc show dev wan0 root' | grep -q "$1"; }
+wait_for 30 "CAKE on wan0" cake_has 'qdisc cake .*bandwidth 40Mbit'
+q=$(at fw1 'tc qdisc show dev wan0 root')
+for want in 'diffserv4' 'dual-srchost' ' nat ' 'overhead 18' 'mpu 64' 'noatm'; do
+    grep -q -- "$want" <<<"$q" || fail "the WAN's CAKE lacks \"$want\": $q"
+done
+jq -n '{networks: {wan: {cake: null}}}' | at fw1 'cat > /tmp/cake.json'
+at fw1 'sudo sparewall merge -f /tmp/cake.json --confirm 0' >/dev/null
+sleep 3
+echo "after removing cake: $(at fw1 'tc qdisc show dev wan0 root')"
+
 log "a rule names a host by its suffix in the delegated prefix (#245)"
 # The client is also a server at ::20 in the LAN's /64, an address it
 # sets itself (a static token), and the ISP may reach its echo port there

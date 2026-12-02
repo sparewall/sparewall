@@ -55,6 +55,7 @@ export const ACRONYMS = new Set([
 export const SPELLED: Record<string, string> = {
   cs: '(cs)',
   dhcpv6: 'DHCPv6',
+  diffserv: 'DiffServ',
   dot: 'DoT',
   dport: 'destination port',
   dst: 'destination',
