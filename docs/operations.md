@@ -78,7 +78,7 @@ back to one of them keeps its configuration.
 | 7 | `dns.intercept`, `dns.filters`, `dns.dynamic`, `provider_options` | 0.8.0 |
 | 8 | `dns.tls_forwarders`, `dns.tls_ca`, `ntp.nts`, `ntp.nts_ca`, `blocklists` | 0.9.0 |
 | 9 | `devices` | 0.10.0 |
-| 10 | `timezone`, `schedules` | 0.11.0 |
+| 10 | `timezone`, `schedules`; `cake`'s `upload`, `overhead`, `fairness` and `diffserv` | 0.11.0 |
 
 In a pair, a change, rollback included, that needs a newer revision than
 the peer reads is refused until the peer is upgraded: each node reports
@@ -689,6 +689,27 @@ The firewall's input policy is drop, so from the WAN it answers only:
 **SSH and the web UI from the whole internet** are allowed but warned about (#364): `validate`, a dry run and an apply say so, and the web UI lists it before an apply. The warning comes for a `wan->self` rule that accepts TCP 22, or 443 (the web UI, the API and `/metrics`), or every port, from any source, and for a `wan->self` policy that accepts by default. A rule with a `src`, such as your office's addresses or an object, gets no warning, unless the `src` (or an object in it) includes `0.0.0.0/0` or `::/0`: narrowing it is the careful way to do it, or reach the firewall over the VPN instead. Nothing listens on port 80, so a rule opening it is warned about as opening nothing.
 
 **DNS, DHCP and NTP are never open on the WAN,** whatever the policies say. The firewall doesn't serve them there, and a `wan->self` rule that accepts UDP or TCP 53, UDP 67 or UDP 123 is refused when the document is saved. The ruleset drops them from the WAN ahead of the policies too (`infra:wan-services`), as a second layer. A VPN listening on one of those UDP ports keeps it, and `extra_ports` are redirected to the listen port before this drop: WireGuard on port 53 works either way, for clients on networks that let only DNS out.
+
+## Queue management
+
+A WAN's `cake` shapes its uploads with CAKE, so a full upload doesn't fill the modem's buffer and add its delay to everything else (bufferbloat):
+
+```yaml
+networks:
+  wan:
+    cake:
+      upload: 38mbit       # a little under the link's own rate
+      overhead: docsis     # how the link frames packets
+      fairness: hosts      # each inside host its share first
+      diffserv: diffserv4  # priority tins, by DSCP
+```
+
+- **`upload`:** the rate, in bits per second with `k`, `m` or `g` (units of 1000): `38mbit`, `900M`, `1gbit`. Measure the upload without the shaper, at a quiet time, and set about 90% of it: the shaper has to be the narrowest point to control the queue. Then load the link (an upload and a ping at once) and lower it until the ping stays low. `bandwidth` is `upload`'s old name, and still works, but a `cake` can't have both.
+- **`overhead`:** what the link adds to each packet, so the shaper counts what the link carries. `ethernet` (the default: 38 bytes, at least 84) suits fibre and Ethernet hand-offs; `docsis` for cable; `pppoe-ptm` (VDSL2 with PPPoE) or `bridged-ptm` (VDSL2 without); `pppoe-vcmux` or `pppoa-llc` for ADSL; or a number of bytes (-64 to 256). Too little overhead lets the queue build at the modem again on small packets.
+- **`fairness`:** `flows` (the default) shares the upload between connections, so a host with many takes more; `hosts` shares it between inside hosts first, then between each host's connections. CAKE finds the inside host behind the source NAT through connection tracking.
+- **`diffserv`:** `besteffort` (the default) puts everything in one tin and ignores DSCP; `diffserv3`, `diffserv4` (bulk, best effort, video, voice) and `diffserv8` give packets marked with those DSCP values their own tins.
+- **Each option is set,** defaults included, so CAKE doesn't fall back on the kernel's own (which isolates by both hosts, uses three tins, and adds no overhead). networkd reads a rate only with `K`, `M` or `G`, so Sparewall writes it that way, whatever unit the document uses (#329).
+- **Downloads** aren't shaped yet; that, and a rule's `priority`, come next (#329).
 
 ## Devices
 

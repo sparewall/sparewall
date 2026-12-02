@@ -504,13 +504,57 @@
         "additionalProperties": false,
         "properties": {
           "bandwidth": {
-            "description": "Egress bandwidth, e.g. `900mbit`.",
-            "type": "string"
+            "description": "`upload`'s old name, still accepted. A `cake` has one or the other.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "diffserv": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Document.Diffserv"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Priority tins by DSCP: `besteffort` (the default, one tin, DSCP\nignored), `diffserv3`, `diffserv4` (bulk, best effort, video,\nvoice) or `diffserv8`.",
+            "x-since": 10
+          },
+          "fairness": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Document.Fairness"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What shares the link fairly: `flows` (the default), each\nconnection; or `hosts`, each inside host first, then its\nconnections, so one device's many downloads can't starve the rest.",
+            "x-since": 10
+          },
+          "overhead": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Document.Overhead"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How the link frames each packet, so the shaper counts what the\nlink carries: `ethernet` (the default), `docsis` (cable),\n`pppoe-ptm` and `bridged-ptm` (VDSL2), `pppoe-vcmux` and\n`pppoa-llc` (ADSL), or a number of bytes added to each packet.",
+            "x-since": 10
+          },
+          "upload": {
+            "description": "The rate uploads are shaped at, a little under what the link\nmanages without the shaper: `40mbit`, `900M`, `1gbit` (bits per\nsecond, units of 1000).",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-since": 10
           }
         },
-        "required": [
-          "bandwidth"
-        ],
         "type": "object"
       },
       "Document.Certificate": {
@@ -801,6 +845,15 @@
         },
         "type": "object"
       },
+      "Document.Diffserv": {
+        "enum": [
+          "besteffort",
+          "diffserv3",
+          "diffserv4",
+          "diffserv8"
+        ],
+        "type": "string"
+      },
       "Document.Dns": {
         "additionalProperties": false,
         "properties": {
@@ -1081,6 +1134,13 @@
           "hmac"
         ],
         "type": "object"
+      },
+      "Document.Fairness": {
+        "enum": [
+          "flows",
+          "hosts"
+        ],
+        "type": "string"
       },
       "Document.Forward": {
         "additionalProperties": false,
@@ -1371,7 +1431,7 @@
                 "type": "null"
               }
             ],
-            "description": "WAN shaping with CAKE, e.g. `{ egress: 900mbit }`."
+            "description": "WAN shaping with CAKE (#329), e.g. `{ upload: 40mbit, overhead: docsis }`."
           },
           "dhcp_client": {
             "description": "Obtain this node's address by DHCP (WAN or management only).",
@@ -1718,6 +1778,33 @@
           }
         },
         "type": "object"
+      },
+      "Document.Overhead": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Document.OverheadPreset",
+            "description": "A link type."
+          },
+          {
+            "description": "Bytes added to each packet, -64 to 256.",
+            "format": "int16",
+            "maximum": 32767,
+            "minimum": -32768,
+            "type": "integer"
+          }
+        ],
+        "description": "A link's framing, for CAKE (#329)."
+      },
+      "Document.OverheadPreset": {
+        "enum": [
+          "ethernet",
+          "docsis",
+          "pppoe-ptm",
+          "bridged-ptm",
+          "pppoe-vcmux",
+          "pppoa-llc"
+        ],
+        "type": "string"
       },
       "Document.Policy": {
         "additionalProperties": false,

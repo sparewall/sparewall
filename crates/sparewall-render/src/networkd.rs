@@ -328,10 +328,45 @@ fn network_body(ini: &mut Ini, doc: &Document, node: &str, name: &str, net: &Net
         inside_ipv6_sections(ini, doc, name, v6, false);
     }
     if let Some(cake) = &net.cake {
-        ini.section("CAKE")
-            .set("Parent", "root")
-            .set("Bandwidth", &cake.bandwidth);
+        cake_section(ini, cake);
     }
+}
+
+/// The WAN's uploads through CAKE (#329), with its framing, fairness and
+/// tins. Each is set, defaults too, so what CAKE does doesn't rest on the
+/// kernel's own defaults (triple-isolate, diffserv3, no overhead).
+fn cake_section(ini: &mut Ini, cake: &sparewall_config::model::Cake) {
+    use sparewall_config::model::{Fairness, Overhead, OverheadPreset};
+    use sparewall_config::qos::{framing, networkd_rate, rate};
+    let s = ini.section("CAKE").set("Parent", "root");
+    if let Some(r) = cake.upload().and_then(rate) {
+        s.set("Bandwidth", networkd_rate(r));
+    }
+    let (bytes, mpu, comp) = framing(
+        cake.overhead
+            .unwrap_or(Overhead::Preset(OverheadPreset::Ethernet)),
+    );
+    s.set("OverheadBytes", bytes);
+    if let Some(m) = mpu {
+        s.set("MPUBytes", m);
+    }
+    s.set("CompensationMode", comp.as_str());
+    match cake.fairness.unwrap_or_default() {
+        Fairness::Flows => {
+            s.set("FlowIsolationMode", "flows");
+        }
+        // Uploads: by the inside host they come from, found behind the
+        // source NAT through conntrack.
+        Fairness::Hosts => {
+            s.set("FlowIsolationMode", "dual-src-host")
+                .set("NAT", "yes");
+        }
+    }
+    let tins = serde_json::to_value(cake.diffserv.unwrap_or_default()).unwrap_or_default();
+    s.set(
+        "PriorityQueueingPreset",
+        tins.as_str().unwrap_or("besteffort"),
+    );
 }
 
 pub use sparewall_config::model::DEFAULT_PREFIX_LENGTH;

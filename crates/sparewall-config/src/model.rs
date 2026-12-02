@@ -371,7 +371,7 @@ pub struct Network {
     /// MTU of this network's interface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u32>,
-    /// WAN shaping with CAKE, e.g. `{ egress: 900mbit }`.
+    /// WAN shaping with CAKE (#329), e.g. `{ upload: 40mbit, overhead: docsis }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cake: Option<Cake>,
     /// Emit and receive LLDP on this network. Default true on untagged ports.
@@ -490,8 +490,80 @@ pub enum NetworkRole {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Cake {
-    /// Egress bandwidth, e.g. `900mbit`.
-    pub bandwidth: String,
+    /// The rate uploads are shaped at, a little under what the link
+    /// manages without the shaper: `40mbit`, `900M`, `1gbit` (bits per
+    /// second, units of 1000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 10))]
+    pub upload: Option<String>,
+    /// `upload`'s old name, still accepted. A `cake` has one or the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth: Option<String>,
+    /// How the link frames each packet, so the shaper counts what the
+    /// link carries: `ethernet` (the default), `docsis` (cable),
+    /// `pppoe-ptm` and `bridged-ptm` (VDSL2), `pppoe-vcmux` and
+    /// `pppoa-llc` (ADSL), or a number of bytes added to each packet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 10))]
+    pub overhead: Option<Overhead>,
+    /// What shares the link fairly: `flows` (the default), each
+    /// connection; or `hosts`, each inside host first, then its
+    /// connections, so one device's many downloads can't starve the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 10))]
+    pub fairness: Option<Fairness>,
+    /// Priority tins by DSCP: `besteffort` (the default, one tin, DSCP
+    /// ignored), `diffserv3`, `diffserv4` (bulk, best effort, video,
+    /// voice) or `diffserv8`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 10))]
+    pub diffserv: Option<Diffserv>,
+}
+
+impl Cake {
+    /// The upload rate, by either name.
+    pub fn upload(&self) -> Option<&str> {
+        self.upload.as_deref().or(self.bandwidth.as_deref())
+    }
+}
+
+/// A link's framing, for CAKE (#329).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Overhead {
+    /// A link type.
+    Preset(OverheadPreset),
+    /// Bytes added to each packet, -64 to 256.
+    Bytes(i16),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverheadPreset {
+    Ethernet,
+    Docsis,
+    PppoePtm,
+    BridgedPtm,
+    PppoeVcmux,
+    PppoaLlc,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Fairness {
+    #[default]
+    Flows,
+    Hosts,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Diffserv {
+    #[default]
+    Besteffort,
+    Diffserv3,
+    Diffserv4,
+    Diffserv8,
 }
 
 /// An IPv4 address with prefix length, e.g. `192.0.2.1/24`.

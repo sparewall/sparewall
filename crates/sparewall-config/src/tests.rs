@@ -3152,3 +3152,35 @@ fn scheduled_rules_are_checked() {
         "17 rules drop or reject on a schedule: at most 16"
     ));
 }
+
+#[test]
+fn cake_is_checked() {
+    let with =
+        |cake: serde_json::Value| edit(STANDALONE, json!({"networks": {"wan": {"cake": cake}}}));
+    let old = with(json!({"bandwidth": "900mbit"}));
+    assert_valid(&old);
+    // The old name alone needs no newer revision.
+    assert!(crate::schema::revision(&crate::to_value(&old)) < 10);
+    let new = with(
+        json!({"upload": "40mbit", "overhead": "docsis", "fairness": "hosts", "diffserv": "diffserv4"}),
+    );
+    assert_valid(&new);
+    assert_eq!(crate::schema::revision(&crate::to_value(&new)), 10);
+    assert!(has_error(
+        &with(json!({"upload": "40mbit", "bandwidth": "40mbit"})),
+        "networks.wan.cake.bandwidth: bandwidth is upload's old name: set upload only"
+    ));
+    assert!(has_error(
+        &with(json!({"diffserv": "diffserv4"})),
+        "networks.wan.cake: needs an upload rate"
+    ));
+    assert!(has_error(
+        &with(json!({"upload": "40 megs"})),
+        "networks.wan.cake.upload: \"40 megs\" isn't a rate"
+    ));
+    assert!(has_error(
+        &with(json!({"upload": "40M", "overhead": 300})),
+        "networks.wan.cake.overhead: must be -64 to 256 bytes"
+    ));
+    assert_valid(&with(json!({"upload": "40M", "overhead": -4})));
+}
