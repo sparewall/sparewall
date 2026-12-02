@@ -77,6 +77,8 @@ back to one of them keeps its configuration.
 | 6 | Hosts by suffix (`objects.<name>.suffixes`) on a network whose `ipv6.mode` is `delegated`; an IPv6 address or `ipv6` object in `management.sources` | 0.7.0 |
 | 7 | `dns.intercept`, `dns.filters`, `dns.dynamic`, `provider_options` | 0.8.0 |
 | 8 | `dns.tls_forwarders`, `dns.tls_ca`, `ntp.nts`, `ntp.nts_ca`, `blocklists` | 0.9.0 |
+| 9 | `devices` | 0.10.0 |
+| 10 | `timezone`, `schedules` | 0.11.0 |
 
 In a pair, a change, rollback included, that needs a newer revision than
 the peer reads is refused until the peer is upgraded: each node reports
@@ -469,6 +471,19 @@ while a WAN has its default route, and
 `sparewall_ipv6_delegated_prefix_valid_seconds` and
 `…_preferred_seconds` count down the delegated prefix's lifetimes: alert
 when the valid lifetime runs low, as the ISP has stopped renewing it.
+
+## Time zone
+
+A node runs on UTC unless the document names its time zone. `timezone` takes an IANA name, as tzdata has it:
+
+```yaml
+timezone: America/Chicago
+```
+
+- **What follows it:** the journal's times, the update `window`, and schedules (#331). On a pair, both nodes take it from the document.
+- **Daylight saving time:** handled by the zone, so `America/Chicago` is on CST in winter and CDT in summer. A zone such as `Etc/GMT+6` stays on one offset all year.
+- **Validation:** a name the node's tzdata doesn't know is refused. Without `timezone`, or once it's removed, the node goes back to UTC.
+- **If it can't be set:** the change still applies, and sparewalld logs why. Schedules don't depend on it: they're worked out in the document's zone either way.
 
 ## Authenticated time (NTS)
 
@@ -1594,7 +1609,8 @@ updates:
   window_minutes: 60          # how long after that one may still start (default 60)
 ```
 
-The window is in the node's time zone, which is UTC unless set; systemd
+The window is in the node's time zone, UTC unless `timezone` sets it
+([Time zone](#time-zone)); systemd
 checks the expression when the change is applied, and `sparewall upgrade
 --check` shows when the next window opens. In a pair only the master acts,
 so the two nodes never start at once, and the rolling sequence (the

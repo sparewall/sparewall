@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 hex = "0.4.3"
 ipnet = { version = "2.12.2", features = ["serde"] }
+jiff = "1.0.0"
 json-patch = "5.0.0"
 schemars = "1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }

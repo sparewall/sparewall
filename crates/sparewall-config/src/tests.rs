@@ -3040,3 +3040,65 @@ fn devices_are_checked() {
         error_paths(&d)
     );
 }
+
+/// #331: the time zone, and schedules' names and spans.
+#[test]
+fn schedules_are_checked() {
+    let sch = |v: serde_json::Value| edit(STANDALONE, json!({"schedules": v}));
+    let ok = edit(
+        STANDALONE,
+        json!({
+            "timezone": "America/Chicago",
+            "schedules": {"bedtime": [
+                {"days": ["sun", "mon", "tue", "wed", "thu"], "from": "21:30", "to": "07:00"},
+                {"days": ["fri", "sat"], "from": "23:00", "to": "08:00"},
+            ]},
+        }),
+    );
+    assert_valid(&ok);
+    assert_eq!(crate::schema::revision(&crate::to_value(&ok)), 10);
+    // Without either, the document reads as it did before.
+    assert!(crate::schema::revision(&crate::to_value(&load(STANDALONE))) < 10);
+    assert!(has_error(
+        &edit(STANDALONE, json!({"timezone": "Mars/Olympus_Mons"})),
+        "timezone: \"Mars/Olympus_Mons\" is not a time zone"
+    ));
+    let span = |from: &str, to: &str| json!([{"days": ["mon"], "from": from, "to": to}]);
+    for (v, want) in [
+        (
+            json!({"Bad": span("21:00", "07:00")}),
+            "schedules.Bad: a schedule's name is",
+        ),
+        (
+            json!({"x": []}),
+            "schedules.x: a schedule needs at least one span",
+        ),
+        (
+            json!({"x": [{"days": [], "from": "21:00", "to": "07:00"}]}),
+            "schedules.x[0].days: a span needs at least one day",
+        ),
+        (
+            json!({"x": span("9:00", "17:00")}),
+            "schedules.x[0].from: \"9:00\" is not a time of day",
+        ),
+        (
+            json!({"x": span("09:00", "24:00")}),
+            "schedules.x[0].to: \"24:00\" is not a time of day",
+        ),
+        (
+            json!({"x": span("09:00", "09:00")}),
+            "schedules.x[0].to: a span can't end when it starts",
+        ),
+    ] {
+        let errs = error_paths(&sch(v.clone()));
+        assert!(errs.iter().any(|e| e.contains(want)), "{v}: {errs:#?}");
+    }
+    // A day that isn't one is refused when the document is read.
+    let day = |d: &str| {
+        serde_json::from_value::<crate::model::Span>(
+            json!({"days": [d], "from": "09:00", "to": "17:00"}),
+        )
+    };
+    assert!(day("sun").is_ok());
+    assert!(day("someday").is_err());
+}

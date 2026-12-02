@@ -21,7 +21,7 @@ use serde_json::Value;
 /// (#168). A value that earlier releases reject as not built yet says so
 /// too, with `x-since-values` (`{"syslog": 4}`) on its field, and a
 /// combination of fields does in [`crate::schema::revision`] itself.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// A whole deployment: one node or an HA pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -55,6 +55,17 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("x-since" = 9))]
     pub devices: BTreeMap<String, Device>,
+    /// Named schedules (#331): spans of local time on days of the week,
+    /// in `timezone`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("x-since" = 10))]
+    pub schedules: BTreeMap<String, Vec<Span>>,
+    /// The node's time zone, an IANA name such as `America/Chicago`
+    /// (#331): schedules, logs and `updates.window` follow it. Default
+    /// UTC. On a pair, both nodes take it from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 10))]
+    pub timezone: Option<String>,
     /// Zone-pair policies keyed by `"from->to"`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub policy: BTreeMap<String, Policy>,
@@ -560,6 +571,33 @@ pub struct Device {
     /// from (behind another router, across a tunnel), or always its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
+}
+
+/// One span of a schedule (#331): from `from` to `to`, local time, on
+/// each of `days`. A `to` at or before `from` ends the next day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Span {
+    /// The days it starts on.
+    pub days: Vec<Weekday>,
+    /// When it starts, `HH:MM` (24-hour).
+    pub from: String,
+    /// When it ends, `HH:MM`: at or before `from`, the next day.
+    pub to: String,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

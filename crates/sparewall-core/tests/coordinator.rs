@@ -4575,3 +4575,18 @@ fn a_long_push_through_history_isnt_pruned_halfway() {
     assert_eq!(b.c.active().unwrap(), last);
     assert!(b.c.store().ids().unwrap().len() <= DEFAULT_KEEP);
 }
+
+/// #331: the document's time zone is the node's, and UTC without one.
+#[test]
+fn the_time_zone_follows_the_document() {
+    let mut t = setup();
+    // Booting sets the zone the bootstrap configuration has: UTC.
+    assert_eq!(t.c.system().timezone.as_deref(), Some("UTC"));
+    let mut v = example();
+    v["timezone"] = json!("America/Chicago");
+    t.c.apply(v, &opts(0, None)).unwrap();
+    assert_eq!(t.c.system().timezone.as_deref(), Some("America/Chicago"));
+    // Without it, back to UTC.
+    t.c.apply(example(), &opts(1, None)).unwrap();
+    assert_eq!(t.c.system().timezone.as_deref(), Some("UTC"));
+}

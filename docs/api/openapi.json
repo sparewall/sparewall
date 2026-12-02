@@ -171,11 +171,30 @@
             "description": "Raw nft statements placed at named hook points.",
             "type": "object"
           },
+          "schedules": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/Document.Span"
+              },
+              "type": "array"
+            },
+            "description": "Named schedules (#331): spans of local time on days of the week,\nin `timezone`.",
+            "type": "object",
+            "x-since": 10
+          },
           "schema": {
             "description": "The oldest schema revision that reads this document: the newest\nrevision among the fields it uses. Set when the document is\napplied; a release refuses one newer than it reads.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "timezone": {
+            "description": "The node's time zone, an IANA name such as `America/Chicago`\n(#331): schedules, logs and `updates.window` follow it. Default\nUTC. On a pair, both nodes take it from here.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-since": 10
           },
           "tls": {
             "anyOf": [
@@ -2109,6 +2128,33 @@
         ],
         "type": "object"
       },
+      "Document.Span": {
+        "additionalProperties": false,
+        "description": "One span of a schedule (#331): from `from` to `to`, local time, on\neach of `days`. A `to` at or before `from` ends the next day.",
+        "properties": {
+          "days": {
+            "description": "The days it starts on.",
+            "items": {
+              "$ref": "#/components/schemas/Document.Weekday"
+            },
+            "type": "array"
+          },
+          "from": {
+            "description": "When it starts, `HH:MM` (24-hour).",
+            "type": "string"
+          },
+          "to": {
+            "description": "When it ends, `HH:MM`: at or before `from`, the next day.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "days",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
       "Document.Tls": {
         "additionalProperties": false,
         "properties": {
@@ -2433,6 +2479,18 @@
           }
         },
         "type": "object"
+      },
+      "Document.Weekday": {
+        "enum": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri",
+          "sat",
+          "sun"
+        ],
+        "type": "string"
       },
       "Document.Zone": {
         "additionalProperties": false,

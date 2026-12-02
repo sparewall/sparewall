@@ -58,6 +58,7 @@ fn run(doc: &Document, activation: bool) -> Vec<Issue> {
     v.zones();
     v.objects();
     v.devices();
+    v.schedules();
     v.policy();
     v.forwards();
     v.held_addresses();
@@ -2065,6 +2066,45 @@ impl Validator<'_> {
     /// Devices (#365): named like a blocklist (their sets' names follow),
     /// never like an object, which rules name the same way; identified by
     /// something; each MAC one device's.
+    /// The time zone and the schedules (#331).
+    fn schedules(&mut self) {
+        use crate::schedules::{clock, name_ok, zone};
+        let doc = self.doc;
+        if let Some(Err(e)) = doc.timezone.as_deref().map(|n| zone(Some(n))) {
+            self.err("timezone", e);
+        }
+        for (n, spans) in &doc.schedules {
+            let p = format!("schedules.{}", seg(n));
+            if !name_ok(n) {
+                self.err(
+                    &p,
+                    "a schedule's name is up to 32 lower-case letters, digits and -, starting with a letter",
+                );
+            }
+            if spans.is_empty() {
+                self.err(&p, "a schedule needs at least one span");
+            }
+            for (i, s) in spans.iter().enumerate() {
+                let sp = format!("{p}[{i}]");
+                if s.days.is_empty() {
+                    self.err(format!("{sp}.days"), "a span needs at least one day");
+                }
+                let (from, to) = (clock(&s.from), clock(&s.to));
+                for (field, v, t) in [("from", &s.from, from), ("to", &s.to, to)] {
+                    if t.is_none() {
+                        self.err(
+                            format!("{sp}.{field}"),
+                            format!("{v:?} is not a time of day: HH:MM, such as 07:00 or 21:30"),
+                        );
+                    }
+                }
+                if from.is_some() && from == to {
+                    self.err(format!("{sp}.to"), "a span can't end when it starts");
+                }
+            }
+        }
+    }
+
     fn devices(&mut self) {
         use crate::devices::{MAX_FIXED, macs, name_ok, reservation};
         let doc = self.doc;
