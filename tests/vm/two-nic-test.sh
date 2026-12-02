@@ -753,7 +753,9 @@ n1=$(tail -n 1 /tmp/sch-stream.log)
 sleep 5
 n2=$(tail -n 1 /tmp/sch-stream.log)
 [ "$n1" = "$n2" ] || fail "the established connection kept going once the schedule started ($n1, then $n2)"
-kill "$stream" 2>/dev/null; wait "$stream" 2>/dev/null || true
+# The cut resets it, so it may have ended already.
+kill "$stream" 2>/dev/null || true
+wait "$stream" 2>/dev/null || true
 ns tother ip route replace default via 192.168.1.2
 ns tother python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null || fail "another LAN host lost the outside during the schedule"
 ns tother ip route del default
