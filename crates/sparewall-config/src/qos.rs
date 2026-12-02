@@ -50,6 +50,25 @@ pub const IFB_IFACE: &str = "swifb";
 pub const DSCP_MARK: u32 = 0xfc00_0000;
 pub const DSCP_SET: u32 = 0x0100_0000;
 
+/// A priority's DSCP, as a number and as nft names it: the code point
+/// CAKE's diffserv4 puts in that tin (EF voice, AF41 video, CS0 best
+/// effort, CS1 bulk).
+pub fn dscp(p: crate::model::Priority) -> (u32, &'static str) {
+    use crate::model::Priority::*;
+    match p {
+        Voice => (46, "ef"),
+        Video => (34, "af41"),
+        BestEffort => (0, "cs0"),
+        Bulk => (8, "cs1"),
+    }
+}
+
+/// The conntrack mark bits a priority sets: its DSCP in the top six, and
+/// the flag that says one is set ([`DSCP_SET`]).
+pub fn priority_mark(p: crate::model::Priority) -> u32 {
+    (dscp(p).0 << 26) | DSCP_SET
+}
+
 /// CAKE's arguments for the downloads, after `tc qdisc replace dev
 /// swifb root`: the rate, `ingress` (dropped packets count against it, as
 /// a shaper behind the bottleneck must), the framing, fairness by inside
@@ -132,6 +151,20 @@ pub fn networkd_rate(bits: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priorities_fill_the_top_byte_only() {
+        use crate::model::Priority::*;
+        assert_eq!(priority_mark(Voice), 0xb900_0000);
+        assert_eq!(priority_mark(Video), 0x8900_0000);
+        assert_eq!(priority_mark(BestEffort), 0x0100_0000);
+        assert_eq!(priority_mark(Bulk), 0x2100_0000);
+        for p in [Voice, Video, BestEffort, Bulk] {
+            // Clear of the schedules' bits (#331) and the low byte.
+            assert_eq!(priority_mark(p) & 0x00ff_ffff, 0);
+            assert_eq!(priority_mark(p) & !(DSCP_MARK | DSCP_SET), 0);
+        }
+    }
 
     #[test]
     fn download_args_say_what_networkd_says_for_uploads() {

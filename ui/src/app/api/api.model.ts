@@ -608,6 +608,8 @@ export interface Schemas {
   };
   /** IPv6 prefix, e.g. 2001:db8:0:1::/64 */
   "Document.Prefix6": string;
+  /** A connection's priority class (#329): CAKE's diffserv4 tins. */
+  "Document.Priority": "voice" | "video" | "best-effort" | "bulk";
   "Document.RawAt": {
     /** Zone pair, `"from->to"`. */
     "pair": string;
@@ -691,6 +693,12 @@ export interface Schemas {
     "log"?: boolean;
     /** Position within the zone pair; leave gaps (100, 200, ...). */
     "order": number;
+    /** The priority of the connections this rule accepts (#329): `voice`,
+     * `video`, `best-effort` or `bulk`, CAKE's diffserv4 tins. Their
+     * packets carry its DSCP on the WAN, both ways, so the WAN's CAKE
+     * (`diffserv: diffserv4`) queues them in that tin. Forwarded
+     * traffic only. */
+    "priority"?: Schemas["Document.Priority"] | null;
     /** `tcp`, `udp`, `icmp`, `icmpv6` or another protocol name nft knows.
      * `icmp` is IPv4's and `icmpv6` IPv6's, so either limits the rule to
      * its family. */

@@ -78,7 +78,7 @@ back to one of them keeps its configuration.
 | 7 | `dns.intercept`, `dns.filters`, `dns.dynamic`, `provider_options` | 0.8.0 |
 | 8 | `dns.tls_forwarders`, `dns.tls_ca`, `ntp.nts`, `ntp.nts_ca`, `blocklists` | 0.9.0 |
 | 9 | `devices` | 0.10.0 |
-| 10 | `timezone`, `schedules`; `cake`'s `upload`, `download`, `overhead`, `fairness` and `diffserv` | 0.11.0 |
+| 10 | `timezone`, `schedules`; `cake`'s `upload`, `download`, `overhead`, `fairness` and `diffserv`; a rule's `schedule` and `priority` | 0.11.0 |
 
 In a pair, a change, rollback included, that needs a newer revision than
 the peer reads is refused until the peer is upgraded: each node reports
@@ -716,7 +716,17 @@ networks:
 - **Removing** a `cake`, or its `download` or `upload`, removes what it set: sparewalld takes off the CAKE, the redirect and the IFB, which networkd would leave in place. It knows the uploads' CAKE by its handle, `5357:`, and leaves any other root qdisc alone.
 - **In a pair,** both nodes shape the same way, on the WAN's own link (under the virtual MAC's), and only the master's carries traffic. Queues hold only a moment's packets, so a failover moves nothing.
 - **CPU:** CAKE costs CPU, and shaping downloads roughly doubles it. A small box may not shape a fast link at its full rate; watch the CPU during a speed test.
-- A rule's `priority` comes next (#329).
+- **Priorities:** a policy rule's `priority` (`voice`, `video`, `best-effort`, `bulk`) puts the connections it accepts in that tin of the WAN's CAKE, both ways. It needs `diffserv: diffserv4` on the WAN's `cake`; without it, `validate` warns that the priority does nothing.
+
+  ```yaml
+  policy:
+    lan->wan:
+      rules:
+        calls:  { order: 100, proto: udp, dport: ["3478-3481"], priority: voice, action: accept }
+        backup: { order: 110, src: "@nas", priority: bulk, action: accept }
+  ```
+
+  The rule marks the connection, not just the packet it sees: the rest of the connection is accepted before any rule, and keeps the mark. Its packets leave the WAN with the priority's DSCP (EF for voice, AF41 video, CS0 best effort, CS1 bulk), and its downloads get the same DSCP as they arrive, before CAKE sees them. A connection no rule gave a priority keeps the DSCP its packets carry. Only on forwarded traffic, and only on a rule that accepts. In a pair, the mark goes to the peer with the connection, so priorities survive a failover.
 
 ## Devices
 

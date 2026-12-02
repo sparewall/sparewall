@@ -236,6 +236,15 @@ fn rule_line(
     if let Some(l) = &r.limit {
         parts.push(limit_expr(l));
     }
+    // A priority marks the connection (#329): its class in the mark's top
+    // byte, the rest (a schedule's bits, #331) kept.
+    if let Some(p) = r.priority {
+        parts.push(format!(
+            "ct mark set ct mark and {:#010x} or {:#010x}",
+            !PRIORITY_MARKS,
+            sparewall_config::qos::priority_mark(p)
+        ));
+    }
     parts.push("counter".into());
     if r.log {
         parts.push(format!(
@@ -274,6 +283,54 @@ pub struct Scheduled<'a> {
     /// For one that drops or rejects, its bit of the conntrack mark.
     pub mark: Option<u32>,
     pub action: Action,
+}
+
+/// The conntrack mark's bits priorities use (#329): the DSCP and its
+/// flag, the top byte.
+pub const PRIORITY_MARKS: u32 = 0xff00_0000;
+
+/// The `priorities` chain (#329): each packet leaving by the WAN of a
+/// connection a rule gave a priority carries that priority's DSCP, so the
+/// WAN's CAKE queues it in its tin. Downloads get theirs on the WAN's
+/// ingress, from the same mark (sparewalld's ctinfo). Empty without one.
+fn priority_chain(doc: &Document) -> String {
+    use sparewall_config::qos::{DSCP_MARK, DSCP_SET, dscp, priority_mark};
+    let used: std::collections::BTreeSet<_> = doc
+        .policy
+        .values()
+        .flat_map(|p| p.rules.values())
+        .filter_map(|r| r.priority)
+        .collect();
+    let wan: Vec<String> = doc
+        .networks
+        .iter()
+        .filter(|(_, n)| n.role == sparewall_config::model::NetworkRole::Wan)
+        .filter_map(|(name, _)| doc.zone_of_network(name))
+        .flat_map(|z| doc.zone_ifaces(z))
+        .collect();
+    if used.is_empty() || wan.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for p in used {
+        let (_, name) = dscp(p);
+        let class = serde_json::to_value(p)
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_default();
+        for fam in ["ip", "ip6"] {
+            writeln!(
+                out,
+                "oifname {} ct mark and {:#010x} == {:#010x} {fam} dscp set {name} comment {}",
+                ifset(&wan),
+                DSCP_MARK | DSCP_SET,
+                priority_mark(p),
+                q(&format!("priority:{class}"))
+            )
+            .unwrap();
+        }
+    }
+    out
 }
 
 /// The conntrack mark's bits that scheduled rules use: 8 to 23, clear of
@@ -1360,6 +1417,14 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
         writeln!(output, "oifname vmap {{ {} }}", out_map.join(", ")).unwrap();
     }
     sc.chain("output", output);
+
+    let priorities = priority_chain(doc);
+    if !priorities.is_empty() {
+        sc.chain(
+            "priorities",
+            format!("type filter hook postrouting priority mangle; policy accept;\n{priorities}"),
+        );
+    }
 
     // --- postrouting ----------------------------------------------------------
     let mut post = String::from("type nat hook postrouting priority srcnat; policy accept;\n");

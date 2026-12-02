@@ -3084,3 +3084,70 @@ fn downloads_go_through_an_ifb() {
     assert!(wan_network(&r).contains("Bandwidth=40M"));
     assert!(r.files.contains_key("network/40-sparewall-swifb.netdev"));
 }
+
+/// A rule's priority (#329) marks the connection's top byte and the WAN's
+/// way out sets its DSCP; beside a scheduled rule that cuts (#331) on the
+/// same pair, each keeps the other's bits, and the ruleset loads.
+#[test]
+fn priorities_mark_connections_beside_schedules() {
+    let mut v = sparewall_config::to_value(&example("standalone.yaml"));
+    v["networks"]["wan"]["cake"] = serde_json::json!({"upload": "40mbit", "diffserv": "diffserv4"});
+    v["schedules"] =
+        serde_json::json!({"bedtime": [{"days": ["mon"], "from": "21:00", "to": "07:00"}]});
+    v["policy"]["users->wan"]["rules"] = serde_json::json!({
+        "calls": {"order": 50, "proto": "udp", "dport": 3478, "priority": "voice", "action": "accept"},
+        "backup": {"order": 60, "proto": "tcp", "dport": 873, "priority": "bulk", "action": "accept"},
+        "bedtime": {"order": 100, "proto": "tcp", "dport": 443, "schedule": "bedtime", "action": "reject"},
+    });
+    let doc: sparewall_config::Document = serde_json::from_value(v).unwrap();
+    let errs = validate::errors(&validate(&doc));
+    assert!(errs.is_empty(), "{errs:#?}");
+    let r = render(&doc, "fw1").unwrap();
+    let script = &r.files[&format!("nftables/{}", nft::SCRIPT)];
+    // An unprivileged namespace may not write packet headers (nft refuses
+    // any payload set there with EPERM, `ip dscp set` among them), so the
+    // check loads the rest; the two-NIC VM suite loads it all, as root.
+    let unwritten = [
+        "ip dscp set ef",
+        "ip6 dscp set ef",
+        "ip dscp set cs1",
+        "ip6 dscp set cs1",
+    ]
+    .iter()
+    .fold(script.clone(), |s, w| s.replace(w, "counter"));
+    if let Some(Err(e)) = nft_check(&unwritten) {
+        panic!("nft rejected the ruleset:\n{e}\n---\n{unwritten}");
+    }
+    // The priority keeps the schedule's bits (and the low byte)...
+    assert!(
+        script.contains(
+            "udp dport 3478 ct mark set ct mark and 0x00ffffff or 0xb9000000 counter accept"
+        ),
+        "{script}"
+    );
+    assert!(
+        script.contains("ct mark set ct mark and 0x00ffffff or 0x21000000"),
+        "{script}"
+    );
+    // ...and the schedule's mark keeps the priority's.
+    assert!(
+        script.contains("ct mark set ct mark or 0x00000100"),
+        "{script}"
+    );
+    // Each class used, both families, on the WAN's way out, at mangle
+    // priority (before source NAT).
+    let at = script.find("chain priorities").expect("a priorities chain");
+    let chain = &script[at..script[at..].find("\n\t}").map_or(script.len(), |e| at + e)];
+    assert!(
+        chain.contains("type filter hook postrouting priority mangle"),
+        "{chain}"
+    );
+    for line in [
+        "ct mark and 0xfd000000 == 0xb9000000 ip dscp set ef comment \"priority:voice\"",
+        "ct mark and 0xfd000000 == 0xb9000000 ip6 dscp set ef comment \"priority:voice\"",
+        "ct mark and 0xfd000000 == 0x21000000 ip dscp set cs1 comment \"priority:bulk\"",
+    ] {
+        assert!(chain.contains(line), "{line}\n{chain}");
+    }
+    assert!(!chain.contains("af41"), "only the classes used: {chain}");
+}

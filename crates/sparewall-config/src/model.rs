@@ -534,6 +534,18 @@ impl Cake {
     }
 }
 
+/// A connection's priority class (#329): CAKE's diffserv4 tins.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Priority {
+    Voice,
+    Video,
+    BestEffort,
+    Bulk,
+}
+
 /// A link's framing, for CAKE (#329).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -787,6 +799,14 @@ pub struct Rule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-since" = 10))]
     pub schedule: Option<String>,
+    /// The priority of the connections this rule accepts (#329): `voice`,
+    /// `video`, `best-effort` or `bulk`, CAKE's diffserv4 tins. Their
+    /// packets carry its DSCP on the WAN, both ways, so the WAN's CAKE
+    /// (`diffserv: diffserv4`) queues them in that tin. Forwarded
+    /// traffic only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 10))]
+    pub priority: Option<Priority>,
     /// Free-form note, not rendered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,

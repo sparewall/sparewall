@@ -1900,6 +1900,16 @@
         "pattern": "^[0-9A-Fa-f:.]+/\\d{1,3}$",
         "type": "string"
       },
+      "Document.Priority": {
+        "description": "A connection's priority class (#329): CAKE's diffserv4 tins.",
+        "enum": [
+          "voice",
+          "video",
+          "best-effort",
+          "bulk"
+        ],
+        "type": "string"
+      },
       "Document.RawAt": {
         "anyOf": [
           {
@@ -2186,6 +2196,18 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Document.Priority"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The priority of the connections this rule accepts (#329): `voice`,\n`video`, `best-effort` or `bulk`, CAKE's diffserv4 tins. Their\npackets carry its DSCP on the WAN, both ways, so the WAN's CAKE\n(`diffserv: diffserv4`) queues them in that tin. Forwarded\ntraffic only.",
+            "x-since": 10
           },
           "proto": {
             "description": "`tcp`, `udp`, `icmp`, `icmpv6` or another protocol name nft knows.\n`icmp` is IPv4's and `icmpv6` IPv6's, so either limits the rule to\nits family.",

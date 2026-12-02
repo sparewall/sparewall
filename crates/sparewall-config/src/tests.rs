@@ -3191,3 +3191,42 @@ fn cake_is_checked() {
     ));
     assert_valid(&with(json!({"upload": "40M", "overhead": -4})));
 }
+
+#[test]
+fn priorities_are_checked() {
+    let with = |cake: serde_json::Value, rules: serde_json::Value| {
+        edit(
+            STANDALONE,
+            json!({
+                "networks": {"wan": {"cake": cake}},
+                "policy": {"users->wan": {"rules": rules}, "users->self": {"rules": {
+                    "ping": {"order": 100, "proto": "icmp", "action": "accept"}}}},
+            }),
+        )
+    };
+    let cake = json!({"upload": "40mbit", "download": "400mbit", "diffserv": "diffserv4"});
+    let calls = json!({"calls": {"order": 100, "proto": "udp", "dport": 3478, "priority": "voice", "action": "accept"}});
+    let ok = with(cake.clone(), calls.clone());
+    assert_valid(&ok);
+    assert_eq!(crate::schema::revision(&crate::to_value(&ok)), 10);
+    // Without tins, it does nothing: a warning, not an error.
+    let flat = with(json!({"upload": "40mbit"}), calls);
+    assert!(validate(&flat).iter().any(|i| {
+        i.severity == Severity::Warning
+            && i.message
+                .contains("has no effect until the WAN's cake sets diffserv")
+    }));
+    assert!(has_error(
+        &with(
+            cake.clone(),
+            json!({"x": {"order": 100, "priority": "bulk", "action": "drop"}})
+        ),
+        "policy.'users->wan'.rules.x.priority: a priority is for the connections a rule accepts"
+    ));
+    let to_self = edit(
+        &serde_json::to_string(&crate::to_value(&ok)).unwrap(),
+        json!({"policy": {"users->self": {"rules": {
+            "ssh": {"order": 300, "proto": "tcp", "dport": 22, "priority": "voice", "action": "accept"}}}}}),
+    );
+    assert!(has_error(&to_self, "priorities apply to forwarded traffic"));
+}
