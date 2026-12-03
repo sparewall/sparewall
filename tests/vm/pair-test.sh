@@ -672,10 +672,7 @@ status fw2 | jq -e '.dynamic_dns.test.updated > 0 and .dynamic_dns.test.active' 
 at fw2 'sudo sparewall secret delete ddns-state' >/dev/null
 retried() { [ "$(ddns_missing)" -ge 2 ]; }
 wait_for 120 "the stopped entry tried again once its state was deleted" retried
-# Done with the stopped entry: it degrades the master's health, and a
-# failover later needs a healthy node.
-echo '{"dns": {"dynamic": {"gone": null}}}' | at fw2 'cat > /tmp/ddns-gone.json'
-at fw2 'sudo sparewall merge -f /tmp/ddns-gone.json --confirm 0' >/dev/null
+
 vpn_after_move "master loss"
 [ -n "${IMAGE:-}" ] || { vpn_summary; log "pair PASS (no IMAGE: rolling upgrade skipped)"; exit 0; }
 
@@ -690,6 +687,11 @@ wait_for 120 "fw2 in sync" in_sync fw2
 fw1_locked() { [ "$(shadow_hash fw1)" = '!' ]; }
 wait_for 60 "fw1 follows the lock made while it was down" fw1_locked
 wait_for 60 "fw1 backup" is_backup fw1
+# Done with the stopped dynamic DNS entry (#451): it would degrade fw1's
+# health once it is the master again. (Not before: a change needs the
+# peer, and fw1 was down.)
+echo '{"dns": {"dynamic": {"gone": null}}}' | at fw2 'cat > /tmp/ddns-gone.json'
+at fw2 'sudo sparewall merge -f /tmp/ddns-gone.json --confirm 0' >/dev/null
 is_master fw2 || fail "fw2 gave up the gateway when fw1 returned (nopreempt)"
 # Revoked on fw2, the token it learned from fw1: revoked on fw1 too.
 at fw2 'sudo sparewall token revoke follows-the-pair' >/dev/null
