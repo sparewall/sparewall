@@ -9,8 +9,10 @@ import openapi from '../../../../../docs/api/openapi.json';
 import { CallFailed, callUrl } from '../../api/api-client';
 import { NodeEvents } from '../../core/node-events';
 import { Session } from '../../core/session';
+import { Router } from '@angular/router';
 import { Config, sectionOf } from './config';
-import { ConfigChanges, Outcome, issues } from './config-changes';
+import { ConfigChanges, Outcome, issues, warningPlaces } from './config-changes';
+import { markWarnings } from './warning-fields';
 import { entryOf, segments } from './map-control';
 
 const doc = {
@@ -51,10 +53,11 @@ async function render(outcome: Outcome, config: typeof doc = doc) {
   const edited = structuredClone(config);
   edited.networks.users.mtu = 100;
   page.edited(edited);
+  const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
   await page.review();
   await fixture.whenStable();
   fixture.detectChanges();
-  return { el: fixture.nativeElement as HTMLElement, review };
+  return { el: fixture.nativeElement as HTMLElement, review, navigate };
 }
 
 describe('Config', () => {
@@ -108,6 +111,81 @@ describe('Config', () => {
     expect(el.querySelectorAll('ul.problems li').length).toBe(1);
     expect(el.querySelector('nav .flagged')).toBeNull();
     expect(el.querySelector('.faulty')).toBeNull();
+  });
+});
+
+describe('warnings (#375)', () => {
+  const mtu = { pointer: '/networks/users/mtu', message: 'a small MTU fragments' };
+
+  it('mark their field, entry and section in the warning style, not as errors', async () => {
+    const { el, review } = await render({
+      applied: false,
+      problems: [],
+      issues: [],
+      warnings: [mtu],
+    });
+    expect(review.mock.calls[0][3]).toBe(true); // the editor links warnings to their place
+    expect(el.querySelector('nav [data-section=networks] .warned')).not.toBeNull();
+    expect(el.querySelector('nav .flagged')).toBeNull();
+    const users = el.querySelector('[data-entry=users]')!;
+    expect(users.querySelector('.warned')).not.toBeNull();
+    expect(users.querySelector('.faulty')).toBeNull();
+    expect(users.classList).toContain('mat-expanded');
+    expect(users.textContent).toContain('Warning: a small MTU fragments');
+    markWarnings(el);
+    const field = [...users.querySelectorAll('mat-form-field')].find((f) =>
+      f.textContent?.includes('Warning:'),
+    );
+    expect(field?.classList).toContain('sw-warning');
+    expect(el.querySelector('[data-entry=guests] .warned')).toBeNull();
+  });
+
+  it('give way to a refusal on the same section and entry', async () => {
+    const { el } = await render({
+      applied: false,
+      problems: ['networks.users.mtu: must be 576-9216'],
+      issues: [{ pointer: '/networks/users/mtu', message: 'must be 576-9216' }],
+      warnings: [mtu],
+    });
+    expect(el.querySelector('nav [data-section=networks] .flagged')).not.toBeNull();
+    expect(el.querySelector('nav [data-section=networks] .warned')).toBeNull();
+    const users = el.querySelector('[data-entry=users]')!;
+    expect(users.querySelector('.faulty')).not.toBeNull();
+    expect(users.querySelector('.warned')).toBeNull();
+    markWarnings(el);
+    // A field with an error as well stays an error.
+    expect(el.querySelector('.sw-warning')).toBeNull();
+  });
+
+  it('show their place when the review is left to see one', async () => {
+    const { navigate } = await render({
+      applied: false,
+      problems: [],
+      issues: [],
+      warnings: [mtu],
+      show: '/networks/users/mtu',
+    });
+    expect(navigate).toHaveBeenCalledWith(['/config', 'networks'], {
+      queryParams: { find: 'users.mtu' },
+    });
+  });
+
+  it('pair each line with its place; none from a node before 0.8.0', () => {
+    const reply = {
+      warnings: ['networks.users.mtu: a small MTU fragments', 'no WAN yet'],
+      issues: [
+        {
+          path: 'networks.users.mtu',
+          pointer: '/networks/users/mtu',
+          message: 'a small MTU fragments',
+        },
+        { path: null, pointer: null, message: 'no WAN yet' },
+      ],
+    };
+    expect(warningPlaces(reply)).toEqual([
+      { text: 'networks.users.mtu: a small MTU fragments', ...mtu },
+    ]);
+    expect(warningPlaces({ warnings: ['networks.users.mtu: a small MTU fragments'] })).toEqual([]);
   });
 });
 

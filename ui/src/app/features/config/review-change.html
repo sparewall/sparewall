@@ -15,7 +15,12 @@
     @if (data.preview.warnings.length) {
       <ul class="warnings">
         @for (w of data.preview.warnings; track $index) {
-          <li>{{ w }}</li>
+          <li>
+            {{ w }}
+            @if (placeOf(w); as at) {
+              <button matButton type="button" class="show" (click)="show(at)">Show</button>
+            }
+          </li>
         }
       </ul>
     }

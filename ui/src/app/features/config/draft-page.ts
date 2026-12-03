@@ -68,6 +68,10 @@ export abstract class DraftPage implements HoldsEdits {
   protected readonly problems = signal<string[]>([]);
   /** The node's last refusal's reasons that have a place in the document (#305). */
   protected readonly issues = signal<FieldIssue[]>([]);
+  /** The last review's warnings that have a place in the document (#375). */
+  protected readonly warnings = signal<FieldIssue[]>([]);
+  /** Whether a review's warnings link to their place: the editor's. */
+  protected readonly showsPlaces: boolean = false;
   private applying = false;
 
   constructor() {
@@ -75,6 +79,7 @@ export abstract class DraftPage implements HoldsEdits {
       if (!this.changed()) {
         this.problems.set([]);
         this.issues.set([]);
+        this.warnings.set([]);
       }
     });
     // Follow the node's configuration (an apply elsewhere, a revert) while
@@ -86,6 +91,9 @@ export abstract class DraftPage implements HoldsEdits {
       }
     });
   }
+
+  /** Show a place in the document (a warning's): the editor does. */
+  protected showPlace(_pointer: string): void {}
 
   /** Whether there are edits that leaving the page would lose. */
   hasUnappliedChanges(): boolean {
@@ -104,14 +112,22 @@ export abstract class DraftPage implements HoldsEdits {
     this.busy.set(true);
     this.problems.set([]);
     this.issues.set([]);
+    this.warnings.set([]);
     try {
       // Leaving stays guarded through the dry run and the review, until
       // the apply itself starts.
-      const r = await this.changes.review(draft, base, () => (this.applying = true));
+      const r = await this.changes.review(
+        draft,
+        base,
+        () => (this.applying = true),
+        this.showsPlaces,
+      );
       if (r.applied) await this.router.navigate(['/status']);
       else {
         this.problems.set(r.problems);
         this.issues.set(r.issues);
+        this.warnings.set(r.warnings ?? []);
+        if (r.show) this.showPlace(r.show);
       }
     } finally {
       this.applying = false;

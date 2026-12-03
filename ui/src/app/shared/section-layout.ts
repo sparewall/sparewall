@@ -62,6 +62,14 @@ export interface NavGroup {
                       [attr.aria-label]="flagTitle()"
                       >error</mat-icon
                     >
+                  } @else if (warned().has(s.key)) {
+                    <mat-icon
+                      matListItemMeta
+                      class="warned"
+                      [title]="warnTitle()"
+                      [attr.aria-label]="warnTitle()"
+                      >warning</mat-icon
+                    >
                   } @else if (marked().has(s.key)) {
                     <span matListItemMeta class="marked" [title]="markTitle()">●</span>
                   } @else if (s.hint) {
@@ -112,8 +120,23 @@ export interface NavGroup {
         font-size: 1.25em;
       }
 
+      // The list's end slot sets its own small text font, which would
+      // win over the icon font: the icon's name showed as text.
+      .flagged,
+      .warned {
+        font-family: 'Material Symbols Outlined';
+        font-size: 20px;
+        line-height: 1;
+        width: 20px;
+        height: 20px;
+      }
+
       .flagged {
         color: var(--mat-sys-error);
+      }
+
+      .warned {
+        color: var(--sw-degraded);
       }
 
       .hint {
@@ -151,6 +174,9 @@ export class SectionLayout {
   readonly flagged = input<ReadonlySet<string>>(new Set());
   /** What a flag means, as its tooltip and accessible name. */
   readonly flagTitle = input('');
+  /** Sections to flag with a warning (a flag outranks it), and what it means. */
+  readonly warned = input<ReadonlySet<string>>(new Set());
+  readonly warnTitle = input('');
   /** False hides the list, e.g. while search results stand in for it. */
   readonly showSections = input(true);
 }

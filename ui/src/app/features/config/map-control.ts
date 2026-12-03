@@ -18,6 +18,7 @@ import { MatIconModule } from '@angular/material/icon';
 import { firstValueFrom } from 'rxjs';
 
 import { ConfirmData, ConfirmDialog } from '../../shared/confirm-dialog';
+import { WARNING_KEYWORD } from './warning-fields';
 import { NameData, NameDialog } from '../../shared/name-dialog';
 import { FIXED, isMap } from './form-schema';
 import { objectLayout } from './layout';
@@ -44,6 +45,8 @@ export class MapControl extends JsonFormsControl {
   protected entryUiSchema: UISchemaElement = { type: 'VerticalLayout' };
   /** Entries holding a field the node refused (#305): marked, and opened. */
   protected faulty = new Set<string>();
+  /** Entries holding a field the node warns about (#375), and none refused. */
+  protected warned = new Set<string>();
 
   override mapAdditionalProps(props: ControlProps): void {
     const data = (props.data ?? {}) as Record<string, unknown>;
@@ -63,15 +66,20 @@ export class MapControl extends JsonFormsControl {
     }
     // Each refused place as its segments, so a name holding a `.` stays
     // one name: `nas` is not at fault for a field of `nas.home`.
-    const refused = (this.jsonFormsService.getState()?.jsonforms?.core?.additionalErrors ?? []).map(
-      (e) => segments(e.instancePath),
-    );
-    this.faulty = new Set(
-      refused.flatMap((s) => {
-        const n = entryOf(s, this.propsPath);
-        return n !== undefined && this.names.includes(n) ? [n] : [];
-      }),
-    );
+    const errors = this.jsonFormsService.getState()?.jsonforms?.core?.additionalErrors ?? [];
+    const entries = (warning: boolean) =>
+      new Set(
+        errors
+          .filter((e) => (e.keyword === WARNING_KEYWORD) === warning)
+          .map((e) => segments(e.instancePath))
+          .flatMap((s) => {
+            const n = entryOf(s, this.propsPath);
+            return n !== undefined && this.names.includes(n) ? [n] : [];
+          }),
+      );
+    this.faulty = entries(false);
+    const faulty = this.faulty;
+    this.warned = new Set([...entries(true)].filter((n) => !faulty.has(n)));
     this.cd.markForCheck();
   }
 

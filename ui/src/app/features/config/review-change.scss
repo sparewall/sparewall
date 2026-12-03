@@ -7,6 +7,10 @@
 
 .warnings {
   color: var(--mat-sys-tertiary);
+
+  .show {
+    margin-left: 4px;
+  }
 }
 
 mat-form-field {
