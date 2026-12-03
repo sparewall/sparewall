@@ -155,6 +155,18 @@ describe('history helpers', () => {
     expect(rules.name({ rule: 'rule:wan->lan:https' })).toBe('wan->lan: https');
   });
 
+  it('names the queue and caps series', () => {
+    const spec = (id: string) => SPECS.find((s) => s.id === id)!;
+    expect(spec('queue-delay').name({ direction: 'upload', tin: 'voice' })).toBe('upload, voice');
+    expect(spec('queue-delay').format(0.0024)).toBe('2.4 ms');
+    expect(spec('queue-delay').format(0.035)).toBe('35 ms');
+    expect(spec('caps').name({ device: 'tv', direction: 'download' })).toBe('tv, download');
+    expect(spec('caps').name({ address: '192.0.2.20', direction: 'upload' })).toBe(
+      '192.0.2.20, upload',
+    );
+    expect(spec('caps').query('5m')).toContain('rate(sparewall_cap_sent_bytes_total[5m])');
+  });
+
   it('tells no history from other failures', () => {
     expect(noHistory(new Error('x'))).toBe(false);
   });

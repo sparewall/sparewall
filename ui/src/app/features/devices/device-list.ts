@@ -110,3 +110,22 @@ export function identifiedBy(d: Device): string[] {
     ...(d.addresses ?? []),
   ];
 }
+
+/** A device's cap one way, with its recent rate (bits per second). */
+export interface CapUse {
+  dir: 'down' | 'up';
+  label: string;
+  cap: number;
+  rate: number | null;
+}
+
+/** A device's caps (#330), downloads first, each with its recent rate. */
+export function capUses(s: DeviceState | undefined): CapUse[] {
+  if (!s) return [];
+  const out: CapUse[] = [];
+  if (s.cap_down != null)
+    out.push({ dir: 'down', label: 'Down', cap: s.cap_down, rate: s.rate_down ?? null });
+  if (s.cap_up != null)
+    out.push({ dir: 'up', label: 'Up', cap: s.cap_up, rate: s.rate_up ?? null });
+  return out;
+}

@@ -25,7 +25,7 @@ const doc = {
   },
 };
 
-function setup(operator = true) {
+function setup(operator = true, tv: Record<string, unknown> = {}) {
   const review = vi.fn().mockResolvedValue({ applied: false, problems: [], issues: [] });
   const closed = new Subject<unknown>();
   const open = vi.fn(() => ({ afterClosed: () => closed }));
@@ -56,6 +56,7 @@ function setup(operator = true) {
             fixed: [],
             learned: ['192.0.2.20', '2001:db8::20'],
             full: true,
+            ...tv,
           },
         ],
       }),
@@ -180,5 +181,55 @@ describe('Devices', () => {
     expect(t.button('Review and apply')).toBeUndefined();
     expect(t.button('Add aa:bb:cc:dd:ee:02')).toBeUndefined();
     expect(t.button('Show tv')).toBeTruthy();
+  });
+
+  it('shows no caps column without a capped device', async () => {
+    const t = setup();
+    await t.serve();
+    expect(t.text('devices')).not.toContain('Cap');
+    expect(t.fixture.nativeElement.querySelector('meter')).toBeNull();
+  });
+
+  it("shows a capped device's rate against its cap, and reads it again", async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const t = setup(true, { cap_down: 20_000_000, cap_up: 5_000_000, rate_down: 1_200_000 });
+      await t.serve();
+      expect(t.text('cap-down')).toContain('1.2 Mbit/s of 20 Mbit/s');
+      expect(t.text('cap-up')).toContain('cap 5 Mbit/s, not measured yet');
+      const meter = t.fixture.nativeElement.querySelector(
+        '[data-testid=cap-down] meter',
+      ) as HTMLMeterElement;
+      expect(meter.max).toBe(20_000_000);
+      expect(meter.value).toBe(1_200_000);
+      expect(meter.getAttribute('aria-label')).toBe('tv, Down, use of its cap');
+      vi.advanceTimersByTime(10_000);
+      const again = t.http.expectOne('/call/org.sparewall.Diagnostics.Devices');
+      again.flush({
+        devices: [
+          {
+            name: 'tv',
+            macs: [],
+            fixed: [],
+            learned: [],
+            full: false,
+            cap_down: 20_000_000,
+            cap_up: 5_000_000,
+            rate_down: 19_000_000,
+            rate_up: 64_000,
+          },
+        ],
+      });
+      for (let i = 0; i < 3; i++) {
+        await t.fixture.whenStable();
+        t.fixture.detectChanges();
+      }
+      expect(t.text('cap-down')).toContain('19 Mbit/s of 20 Mbit/s');
+      expect(t.text('cap-up')).toContain('64 kbit/s of 5 Mbit/s');
+      // Only the states: what the node sees isn't read again.
+      t.http.expectNone('/call/org.sparewall.Diagnostics.Discovered');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

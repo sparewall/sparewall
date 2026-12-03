@@ -209,7 +209,7 @@ pub async fn device_states(doc: &Document) -> Vec<sparewall_api::DeviceState> {
                 Ok(o) => serde_json::from_slice(&o.stdout).map_err(|e| format!("{s}: {e}")),
             });
         }
-        out.push(device_state(
+        let mut st = device_state(
             doc,
             name,
             d,
@@ -217,7 +217,9 @@ pub async fn device_states(doc: &Document) -> Vec<sparewall_api::DeviceState> {
                 sets[0].as_ref().map_err(String::as_str),
                 sets[1].as_ref().map_err(String::as_str),
             ],
-        ));
+        );
+        crate::qos_metrics::fill_caps(doc, &mut st);
+        out.push(st);
     }
     out
 }
@@ -494,6 +496,10 @@ pub fn device_state(
         learned,
         full,
         error: (!errors.is_empty()).then(|| errors.join("; ")),
+        cap_down: None,
+        cap_up: None,
+        rate_down: None,
+        rate_up: None,
     }
 }
 
@@ -517,6 +523,10 @@ mod tests {
             ],
             full: false,
             error: None,
+            cap_down: None,
+            cap_up: None,
+            rate_down: None,
+            rate_up: None,
         };
         let lease = |a: &str, m: &str| Lease {
             mac: m.into(),
@@ -549,6 +559,10 @@ mod tests {
             learned: vec![],
             full,
             error: error.map(String::from),
+            cap_down: None,
+            cap_up: None,
+            rate_down: None,
+            rate_up: None,
         };
         assert!(assess(&[]).is_empty());
         let c = &assess(&[st("tv", false, None)])[0];

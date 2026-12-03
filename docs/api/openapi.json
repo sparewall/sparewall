@@ -3383,6 +3383,22 @@
         "additionalProperties": false,
         "description": "A device of the document (#365), with the addresses the firewall matches it by now.",
         "properties": {
+          "cap_down": {
+            "description": "Its `cap`'s download rate (#330), bits per second.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cap_up": {
+            "description": "Its `cap`'s upload rate, bits per second.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "error": {
             "description": "A set of it couldn't be read (not loaded yet, or nft failed): what it learned is then unknown, not empty.",
             "type": [
@@ -3417,6 +3433,22 @@
           },
           "name": {
             "type": "string"
+          },
+          "rate_down": {
+            "description": "What its capped downloads carried over the last ten seconds or so, bits per second: unknown until a second look at a new tree.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rate_up": {
+            "description": "What its capped uploads carried, as `rate_down`.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [

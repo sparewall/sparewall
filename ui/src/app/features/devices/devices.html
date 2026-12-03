@@ -46,6 +46,9 @@
             <th scope="col">Name</th>
             <th scope="col">Identified by</th>
             <th scope="col">Matched by now</th>
+            @if (capped()) {
+              <th scope="col">Cap, and its use now</th>
+            }
             <th scope="col"><span class="visually-hidden">Actions</span></th>
           </tr>
         </thead>
@@ -84,6 +87,30 @@
                   <span class="note">not applied yet</span>
                 }
               </td>
+              @if (capped()) {
+                <td class="caps">
+                  @for (c of capUses(r.state); track c.dir) {
+                    <div class="cap" [attr.data-testid]="'cap-' + c.dir">
+                      <span class="dir">{{ c.label }}</span>
+                      <meter
+                        min="0"
+                        [max]="c.cap"
+                        [high]="c.cap * 0.9"
+                        optimum="0"
+                        [value]="c.rate ?? 0"
+                        [attr.aria-label]="r.name + ', ' + c.label + ', use of its cap'"
+                      ></meter>
+                      <span class="rate">
+                        @if (c.rate === null) {
+                          cap {{ si(c.cap, 'bit/s') }}, not measured yet
+                        } @else {
+                          {{ si(c.rate, 'bit/s') }} of {{ si(c.cap, 'bit/s') }}
+                        }
+                      </span>
+                    </div>
+                  }
+                </td>
+              }
               <td class="actions">
                 <button
                   matIconButton
@@ -99,7 +126,7 @@
           @for (n of removed(); track n) {
             <tr class="removed">
               <th scope="row">{{ n }}</th>
-              <td colspan="3" class="note">removed, not yet applied</td>
+              <td [attr.colspan]="capped() ? 4 : 3" class="note">removed, not yet applied</td>
             </tr>
           }
         </tbody>

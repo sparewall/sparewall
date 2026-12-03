@@ -80,3 +80,20 @@ tr.removed th {
   overflow: hidden;
   clip: rect(0 0 0 0);
 }
+
+.cap {
+  display: grid;
+  grid-template-columns: 3rem 6rem auto;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+
+  meter {
+    inline-size: 100%;
+  }
+}
+
+.dir,
+.rate {
+  color: var(--mat-sys-on-surface-variant);
+}

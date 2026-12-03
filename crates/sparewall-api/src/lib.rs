@@ -1055,6 +1055,15 @@ pub struct DeviceState {
     /// A set of it couldn't be read (not loaded yet, or nft failed): what
     /// it learned is then unknown, not empty.
     pub error: Option<String>,
+    /// Its `cap`'s download rate (#330), bits per second.
+    pub cap_down: Option<i64>,
+    /// Its `cap`'s upload rate, bits per second.
+    pub cap_up: Option<i64>,
+    /// What its capped downloads carried over the last ten seconds or so,
+    /// bits per second: unknown until a second look at a new tree.
+    pub rate_down: Option<i64>,
+    /// What its capped uploads carried, as `rate_down`.
+    pub rate_up: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]

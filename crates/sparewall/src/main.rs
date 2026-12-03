@@ -969,13 +969,59 @@ fn health_exit(level: &str, strict: bool) -> Option<u8> {
     }
 }
 
+/// Bits per second, short: `800k`, `1.2M`, `20M`.
+fn bits(v: i64) -> String {
+    let v = v as f64;
+    let (n, unit) = if v >= 1e9 {
+        (v / 1e9, "G")
+    } else if v >= 1e6 {
+        (v / 1e6, "M")
+    } else if v >= 1e3 {
+        (v / 1e3, "k")
+    } else {
+        (v, "")
+    };
+    let n = if n >= 10.0 || n.fract() < 0.05 {
+        format!("{n:.0}")
+    } else {
+        format!("{n:.1}")
+    };
+    format!("{n}{unit}")
+}
+
+/// A device's caps, each with its recent rate: `down 1.2M/20M up -/5M`.
+fn cap_text(d: &DeviceState) -> String {
+    let one = |dir: &str, cap: Option<i64>, rate: Option<i64>| {
+        cap.map(|c| format!("{dir} {}/{}", rate.map_or("-".into(), bits), bits(c)))
+    };
+    let parts: Vec<String> = [
+        one("down", d.cap_down, d.rate_down),
+        one("up", d.cap_up, d.rate_up),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if parts.is_empty() {
+        "-".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
 fn device_table(ds: &[DeviceState]) -> String {
-    let mut rows = vec![vec![
+    let capped = ds
+        .iter()
+        .any(|d| d.cap_down.is_some() || d.cap_up.is_some());
+    let mut head = vec![
         "DEVICE".to_string(),
         "MAC".into(),
         "FIXED".into(),
         "LEARNED".into(),
-    ]];
+    ];
+    if capped {
+        head.push("CAP (RATE/CAP, BIT/S)".into());
+    }
+    let mut rows = vec![head];
     let list = |v: &[String]| {
         if v.is_empty() {
             "-".to_string()
@@ -984,12 +1030,16 @@ fn device_table(ds: &[DeviceState]) -> String {
         }
     };
     for d in ds {
-        rows.push(vec![
+        let mut row = vec![
             d.name.clone(),
             list(&d.macs),
             list(&d.fixed),
             list(&d.learned),
-        ]);
+        ];
+        if capped {
+            row.push(cap_text(d));
+        }
+        rows.push(row);
     }
     columns(&rows)
 }
@@ -3378,5 +3428,37 @@ mod tests {
         assert_eq!(super::ipv6_line(&bare), "wan0 ra; no default route");
         assert_eq!(super::duration_short(7200), "2h");
         assert_eq!(super::duration_short(59), "59s");
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn devices_show_their_caps_and_rates() {
+        let d = |name: &str, caps: [Option<i64>; 4]| DeviceState {
+            name: name.into(),
+            macs: vec![],
+            fixed: vec![],
+            learned: vec![],
+            full: false,
+            error: None,
+            cap_down: caps[0],
+            cap_up: caps[1],
+            rate_down: caps[2],
+            rate_up: caps[3],
+        };
+        assert!(!device_table(&[d("nas", [None; 4])]).contains("CAP"));
+        let t = device_table(&[
+            d(
+                "tv",
+                [Some(20_000_000), Some(5_000_000), Some(1_234_000), None],
+            ),
+            d("nas", [None; 4]),
+        ]);
+        assert!(t.contains("down 1.2M/20M up -/5M"), "{t}");
+        assert_eq!(bits(800_000), "800k");
+        assert_eq!(bits(1_000_000_000), "1G");
     }
 }
