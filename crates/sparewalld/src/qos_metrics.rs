@@ -363,18 +363,27 @@ pub async fn sample(links: &[String]) {
     }
     let at = std::time::Instant::now();
     let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
-    looks.retain(|(l, _), _| links.contains(l));
+    // A link that couldn't be read is forgotten, not left at its last
+    // rate (review of #483): it is measured again from its next look.
+    looks.retain(|(l, _), _| seen.iter().any(|(s, _)| s == l));
     for (link, bytes) in &seen {
         update(&mut looks, link, bytes, at);
     }
 }
 
-/// A device's caps, and its classes' rates from `looks`: downloads summed
-/// over the inside networks' trees it's in, uploads the WAN's.
+/// How old a look may be for its rate to count: a few rounds.
+pub const LOOK_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A device's caps, and its classes' rates from `looks` as of `now`:
+/// downloads summed over the inside networks' trees it's in, uploads the
+/// WAN's. A direction has a rate only when every tree it's in has a
+/// fresh one: a sum over some of them would read as the whole (review of
+/// #483).
 pub fn caps_of(
     doc: &Document,
     name: &str,
     looks: &BTreeMap<(String, u16), Look>,
+    now: std::time::Instant,
 ) -> [Option<i64>; 4] {
     let Some(c) = caps::capped(doc)
         .into_iter()
@@ -382,29 +391,34 @@ pub fn caps_of(
     else {
         return [None; 4];
     };
-    let mut down: Option<u64> = None;
-    let mut up: Option<u64> = None;
+    // Per direction: the sum so far, or None once a tree has no rate.
+    let mut down: Option<Option<u64>> = None;
+    let mut up: Option<Option<u64>> = None;
     for t in caps::trees(doc) {
-        let Some(link) = doc.network_iface(&t.network) else {
-            continue;
-        };
         if !t.classes.iter().any(|k| k.minor == c.minor) {
             continue;
         }
-        let Some(r) = looks.get(&(link.to_string(), c.minor)).and_then(|l| l.rate) else {
-            continue;
-        };
+        let r = doc.network_iface(&t.network).and_then(|link| {
+            looks
+                .get(&(link.to_string(), c.minor))
+                .filter(|l| now.saturating_duration_since(l.at) <= LOOK_FRESH)
+                .and_then(|l| l.rate)
+        });
         let slot = if t.wan { &mut up } else { &mut down };
-        *slot = Some(slot.unwrap_or(0) + r);
+        *slot = Some(match (*slot, r) {
+            (Some(None), _) | (_, None) => None,
+            (sum, Some(r)) => Some(sum.flatten().unwrap_or(0) + r),
+        });
     }
     let i = |v: Option<u64>| v.and_then(|v| i64::try_from(v).ok());
-    [i(c.down), i(c.up), i(down), i(up)]
+    [i(c.down), i(c.up), i(down.flatten()), i(up.flatten())]
 }
 
 /// Fill in a device's caps and rates.
 pub fn fill_caps(doc: &Document, st: &mut sparewall_api::DeviceState) {
     let looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
-    [st.cap_down, st.cap_up, st.rate_down, st.rate_up] = caps_of(doc, &st.name, &looks);
+    [st.cap_down, st.cap_up, st.rate_down, st.rate_up] =
+        caps_of(doc, &st.name, &looks, std::time::Instant::now());
 }
 
 async fn tc_json(args: &[&str]) -> Option<Value> {
@@ -655,6 +669,17 @@ mod tests {
     fn a_devices_rate_is_from_its_classes_bytes() {
         let d = doc();
         let tv = caps::capped(&d)[0].minor;
+        let mut links: Vec<String> = caps::trees(&d)
+            .iter()
+            .map(|t| d.network_iface(&t.network).unwrap().to_string())
+            .collect();
+        links.sort();
+        // Known by its MAC only: in every inside network's tree.
+        assert_eq!(
+            links,
+            ["guests", "uplink", "users", "wan"],
+            "the tv's trees"
+        );
         let t0 = std::time::Instant::now();
         let t = |s: u64| t0 + std::time::Duration::from_secs(s);
         let mut looks = BTreeMap::new();
@@ -662,31 +687,40 @@ mod tests {
         update(&mut looks, "wan", &b(1_000), t(0));
         update(&mut looks, "users", &b(0), t(0));
         update(&mut looks, "guests", &b(0), t(0));
+        update(&mut looks, "uplink", &b(0), t(0));
         // Nothing yet from one look.
+        let caps = [Some(20_000_000), Some(5_000_000)];
         assert_eq!(
-            caps_of(&d, "tv", &looks),
-            [Some(20_000_000), Some(5_000_000), None, None]
+            caps_of(&d, "tv", &looks, t(1)),
+            [caps[0], caps[1], None, None]
         );
         update(&mut looks, "wan", &b(626_000), t(10));
         update(&mut looks, "users", &b(1_250_000), t(10));
+        update(&mut looks, "uplink", &b(0), t(10));
+        // One inside tree measured, the other not yet: no download rate,
+        // not the one tree's as if it were all (review of #483).
+        assert_eq!(
+            caps_of(&d, "tv", &looks, t(11)),
+            [caps[0], caps[1], None, Some(500_000)]
+        );
         update(&mut looks, "guests", &b(250_000), t(10));
         // 0.5 Mbit/s up; down over both inside networks, 1 + 0.2 Mbit/s.
         assert_eq!(
-            caps_of(&d, "tv", &looks),
-            [
-                Some(20_000_000),
-                Some(5_000_000),
-                Some(1_200_000),
-                Some(500_000)
-            ]
+            caps_of(&d, "tv", &looks, t(11)),
+            [caps[0], caps[1], Some(1_200_000), Some(500_000)]
+        );
+        // Looks too old to count: the loop stopped looking.
+        assert_eq!(
+            caps_of(&d, "tv", &looks, t(10) + LOOK_FRESH * 2)[2..],
+            [None, None]
         );
         // A rebuilt tree's counter starts again: no rate, not a negative one.
         update(&mut looks, "wan", &b(10), t(20));
-        assert_eq!(caps_of(&d, "tv", &looks)[3], None);
+        assert_eq!(caps_of(&d, "tv", &looks, t(21))[3], None);
         // A class gone from the link is forgotten.
         update(&mut looks, "wan", &BTreeMap::new(), t(30));
         assert!(!looks.keys().any(|(l, _)| l == "wan"));
-        assert_eq!(caps_of(&d, "nobody", &looks), [None; 4]);
+        assert_eq!(caps_of(&d, "nobody", &looks, t(31)), [None; 4]);
     }
 
     #[test]
