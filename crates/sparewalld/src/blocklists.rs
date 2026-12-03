@@ -111,6 +111,14 @@ fn kept(p: &Parsed) -> String {
     s
 }
 
+/// How much younger a copy must be to count as newer than the peer's.
+/// Ages go over in whole seconds, and a copy taken is stamped by its age,
+/// so the same fetch may look a second or two younger on each node: with
+/// no margin, each would take the other's back, round after round. Two
+/// fetches of a list are at least its `refresh` apart (15 minutes or
+/// more), well past this.
+const SAME_FETCH: i64 = 30;
+
 /// The kept copy of the list at `url` under `state_dir`, for the peer
 /// (#410): when it was fetched, how long ago, and the copy itself if it
 /// is newer than the caller's. By ages, each by its own node's clock
@@ -125,7 +133,7 @@ pub fn copy_for_peer(
     let fetched = fetched_at(&path);
     let own = crate::kept::age_secs(&path);
     let newer = match (own, have_age, fetched, have) {
-        (Some(a), Some(theirs), _, _) => a < theirs,
+        (Some(a), Some(theirs), _, _) => a.saturating_add(SAME_FETCH) < theirs,
         (_, None, Some(f), Some(h)) => f > h,
         (_, None, Some(_), None) => true,
         _ => false,
@@ -924,6 +932,13 @@ mod tests {
         );
         assert!(
             copy_for_peer(dir.path(), url, Some(0), Some(60))
+                .entries
+                .is_none()
+        );
+        // The same fetch, a few seconds younger after its trip: not sent
+        // back, or the two nodes would trade it every round.
+        assert!(
+            copy_for_peer(dir.path(), url, Some(0), Some(615))
                 .entries
                 .is_none()
         );
