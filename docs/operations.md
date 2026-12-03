@@ -624,8 +624,8 @@ printf 'CF_DNS_API_TOKEN=%s\n' "$token" | sparewall secret set ddns-cloudflare
 - **Which address:** the WAN's gateway address or static address, or the address DHCP gave it. With more than one WAN, `network` names the one to publish. With `ipv6: true`, the names' AAAA records get the WAN's global IPv6 address too.
 - **Behind carrier-grade NAT or another router:** the WAN's own address isn't the public one, and health says so. Set `discover` to a service that answers with the address alone, such as `https://api.ipify.org`. The firewall asks it every 5 minutes.
 - **When:** the address is read every minute, and at once on a lease change or a handover. A name is updated when its address changes, and an unchanged address is sent again weekly, so the service doesn't drop it. Every hour, Cloudflare's records are read back and the other providers' names are looked up, so a record changed elsewhere is put right.
-- **Rate:** at most one update a minute per entry. After a failure, the next try is 5 minutes later, doubling up to an hour. An answer that says retrying can't help, such as bad credentials, an unknown name or `abuse`, stops the entry until its settings or its secret change, across restarts too. The DynDNS2 protocol asks clients to do this.
-- **Pairs:** only the master sends updates. A node that takes over sends once, since it can't know what its peer sent meanwhile.
+- **Rate:** at most one update a minute per entry. After a failure, the next try is 5 minutes later, doubling up to an hour. An answer that says retrying can't help, such as bad credentials, an unknown name or `abuse`, stops the entry until its settings or its secret change, across restarts too. The DynDNS2 protocol asks clients to do this. To try a stopped entry again without changing either, delete the state record: `sparewall secret delete ddns-state` clears every stop, and each entry is sent once.
+- **Pairs:** only the master sends updates. What was last sent, and which entries are stopped, is a cluster record (`ddns-state`) that both nodes keep, so a node that takes over, or restarts as the master, goes on from what its peer sent and honours a stop its peer was given; the backup's status shows the stop too (#451). The hourly check of each record puts right anything the peer sent that hadn't reached this node.
 - **Status:** `sparewall status -o json` (`dynamic_dns`) shows each entry's address, what was last sent and when, and the last error. Each change is an event (`ddns`), and health is degraded (`ddns`) while an entry fails, its address isn't public, or a name resolves elsewhere.
 
 `dns.enabled` turns only the resolver on and off; dynamic DNS works either way.
@@ -1413,6 +1413,21 @@ the master orders; the certificate reaches the peer as a cluster secret.
 Renewal starts at two-thirds of the lifetime, and the `tls` health check
 degrades when an order fails or a certificate is within a week of
 expiring.
+
+A failed order isn't retried every round, which would soon reach the
+CA's limits (Let's Encrypt allows a few certificates a week for the same
+names). The next order waits 15 minutes, doubling with each failure in a
+row up to a day; after the CA says a limit was reached, an hour at
+first, and never before the time the CA gives ("retry after", honoured
+up to a week). The wait is kept under `/var/lib/sparewall/acme`, so a
+restart honours it. Changing the certificate's settings clears it, and
+so does setting a new version of a secret they name (new DNS
+credentials are tried at once). The `tls` check says why the last order
+failed and when the next one is. A certificate that's issued but can't
+be stored (a full or read-only disk) is served and stored again each
+round, never ordered again, and a restart that loses it waits out a
+back-off before ordering; one stored but unreadable isn't ordered again
+either, and the check says so (#450).
 
 With an RFC 2136 server (BIND, Knot, PowerDNS), the coordinator updates
 the zone itself:

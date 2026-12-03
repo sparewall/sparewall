@@ -3,7 +3,8 @@
 #
 #   ddns-stub.py PORT LOG    on 127.0.0.1:PORT (10.0.2.2:PORT from the
 #                            VMs): each update's path and query, a line
-#                            in LOG, answered "good <myip>"
+#                            in LOG, answered "good <myip>", or "nohost"
+#                            for a name under missing. (#451)
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -17,7 +18,13 @@ class Update(BaseHTTPRequestHandler):
         ok = self.headers.get("Authorization", "").startswith("Basic ")
         with open(log, "a") as f:
             f.write(self.path + ("" if ok else " (no credentials)") + "\n")
-        body = ("good " + q.get("myip", [""])[0] if ok else "badauth").encode()
+        host = q.get("hostname", [""])[0]
+        if not ok:
+            body = b"badauth"
+        elif host.startswith("missing."):
+            body = b"nohost"
+        else:
+            body = ("good " + q.get("myip", [""])[0]).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

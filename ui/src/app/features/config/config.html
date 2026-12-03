@@ -38,6 +38,8 @@
   markTitle="Changed, not yet applied"
   [flagged]="flaggedSections()"
   flagTitle="The node refused a setting here"
+  [warned]="warnedSections()"
+  warnTitle="The node warns about a setting here"
   [showSections]="!query()"
 >
   <div sectionNavTop class="nav-top">
@@ -68,7 +70,7 @@
     }
   </div>
 
-  <section class="form">
+  <section class="form" appWarningFields>
     @if (shown(); as s) {
       <h2>{{ s.label }}</h2>
       @if (s.description) {

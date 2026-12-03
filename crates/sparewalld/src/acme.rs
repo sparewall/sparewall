@@ -447,16 +447,219 @@ fn lego_args(name: &str, cert: &Certificate, acme: &Acme, provider: &str) -> Vec
 }
 
 async fn stored(core: &Core, events: &broadcast::Sender<Value>, name: &str) -> Option<Issued> {
-    let raw = secret(core, events, secret_name(name)).await.ok()??;
-    serde_json::from_slice(&raw).ok()
+    stored_or_why(core, events, name).await.ok().flatten()
 }
+
+/// The stored certificate: none when there is none, or when what's
+/// stored isn't one (a new order replaces it); an error when the secret
+/// can't be read, which an order wouldn't fix (#450).
+async fn stored_or_why(
+    core: &Core,
+    events: &broadcast::Sender<Value>,
+    name: &str,
+) -> Result<Option<Issued>, String> {
+    let Some(raw) = secret(core, events, secret_name(name)).await? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice(&raw)
+        .inspect_err(
+            |e| tracing::warn!(certificate = %name, error = %e, "the stored certificate isn't one"),
+        )
+        .ok())
+}
+
+/// After a failed order, the first wait; it doubles with each failure in
+/// a row, up to [`MAX_RETRY`] (#450).
+const RETRY: i64 = 15 * 60;
+/// After the CA said a limit was reached, the first wait.
+const LIMITED_RETRY: i64 = 3600;
+/// The longest wait between orders, unless the CA asks for longer.
+const MAX_RETRY: i64 = 86_400;
+/// The longest the CA's own "retry after" is honoured.
+const MAX_CA_RETRY: i64 = 7 * 86_400;
+/// Where each certificate's back-off is kept, under the state directory.
+const BACKOFF_DIR: &str = "acme";
+
+/// A certificate's failed orders: kept on disk, so a restart doesn't
+/// order again at once (#450).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backoff {
+    /// Failures in a row.
+    pub count: u32,
+    /// No order before this (Unix time).
+    pub next: i64,
+    pub why: String,
+    /// The certificate's settings it was for: changed, it no longer holds.
+    pub key: String,
+}
+
+/// The secrets a certificate's settings name (`secret:<name>`): its
+/// credentials, TSIG key, external account binding.
+pub fn secret_refs(cert: &Certificate) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                if let Some(n) = s.strip_prefix("secret:") {
+                    out.push(n.to_string());
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&serde_json::to_value(cert).unwrap_or_default(), &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// A certificate's settings, as a back-off's key: a change to its names,
+/// its CA or its DNS provider starts again, and so does a new version of
+/// a secret it names (`versions`, by name): new credentials after an
+/// authentication failure are tried at once (review of #485). Only the
+/// versions count, never a secret's value.
+pub fn settings_key(cert: &Certificate, versions: &[(String, u64)]) -> String {
+    let mut h = Sha256::new();
+    h.update(serde_json::to_vec(cert).unwrap_or_default());
+    for (n, v) in versions {
+        h.update(format!("\0{n}={v}").as_bytes());
+    }
+    hex::encode(h.finalize())
+}
+
+/// [`settings_key`], with the versions of its secrets as stored now.
+async fn settings_key_now(
+    core: &Core,
+    events: &broadcast::Sender<Value>,
+    cert: &Certificate,
+) -> String {
+    let refs = secret_refs(cert);
+    let versions = with_core_raw(core, events, move |c| {
+        Ok(refs
+            .into_iter()
+            .map(|n| {
+                let v = c.secret_info(&n).ok().flatten().map_or(0, |i| i.version);
+                (n, v)
+            })
+            .collect::<Vec<_>>())
+    })
+    .await
+    .unwrap_or_default();
+    settings_key(cert, &versions)
+}
+
+/// When the CA says a limit lifts, from its problem's text: Let's
+/// Encrypt's `rateLimited` problems say "retry after 2026-12-03 04:05:06
+/// UTC". Whether it was a limit at all.
+pub fn rate_limit(why: &str) -> (bool, Option<i64>) {
+    let limited = why.contains("rateLimited") || why.contains("too many");
+    let at = why.find("retry after ").and_then(|i| {
+        let rest = &why[i + "retry after ".len()..];
+        let stamp = rest.get(..19)?;
+        rest.get(19..)?
+            .trim_start()
+            .starts_with("UTC")
+            .then_some(())?;
+        format!("{}Z", stamp.replace(' ', "T"))
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .map(|t| t.as_second())
+    });
+    (limited || at.is_some(), at)
+}
+
+/// The back-off after a failed order, `why`, following `prev`.
+pub fn next_backoff(prev: Option<&Backoff>, why: &str, key: &str, now: i64) -> Backoff {
+    let count = prev
+        .filter(|p| p.key == key)
+        .map_or(1, |p| p.count.saturating_add(1));
+    let (limited, until) = rate_limit(why);
+    let base = if limited { LIMITED_RETRY } else { RETRY };
+    let wait = base
+        .saturating_mul(1 << (count - 1).min(16))
+        .min(MAX_RETRY.max(base));
+    let ca = until.map_or(0, |t| (t - now).clamp(0, MAX_CA_RETRY));
+    Backoff {
+        count,
+        next: now + wait.max(ca),
+        why: why.to_string(),
+        key: key.to_string(),
+    }
+}
+
+fn backoff_path(root: &Path, name: &str) -> std::path::PathBuf {
+    root.join(BACKOFF_DIR).join(format!("{name}.retry"))
+}
+
+/// A certificate's back-off, if one is kept for its settings as they are.
+pub fn load_backoff(root: &Path, name: &str, key: &str) -> Option<Backoff> {
+    let b: Backoff = serde_json::from_slice(&std::fs::read(backoff_path(root, name)).ok()?).ok()?;
+    (b.key == key).then_some(b)
+}
+
+fn save_backoff(root: &Path, name: &str, b: Option<&Backoff>) {
+    let p = backoff_path(root, name);
+    let done = match b {
+        Some(b) => sparewall_core::store::write_atomic(&p, &serde_json::to_vec(b).expect("json")),
+        None => match std::fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    };
+    if let Err(e) = done {
+        tracing::warn!(certificate = %name, error = %e, "cannot keep the certificate's back-off");
+    }
+}
+
+/// What to do for a certificate this round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Store the certificate issued earlier that couldn't be stored, and
+    /// order nothing.
+    Store,
+    /// Order one.
+    Order,
+    /// One is needed, but not before the back-off's time.
+    Wait,
+    /// Nothing to do.
+    Nothing,
+}
+
+/// The step for a certificate: `pending`, one issued but not stored;
+/// `needs`, the stored one is missing, due or for other names. Only the
+/// active node stores or orders: a node no longer the master drops what
+/// it holds, which the master's certificate would replace (review of
+/// #485).
+pub fn step(pending: bool, needs: bool, active: bool, backoff: Option<&Backoff>, now: i64) -> Step {
+    if !active {
+        Step::Nothing
+    } else if pending {
+        Step::Store
+    } else if !needs {
+        Step::Nothing
+    } else if backoff.is_some_and(|b| now < b.next) {
+        Step::Wait
+    } else {
+        Step::Order
+    }
+}
+
+/// Certificates issued but not yet stored, by name, with the settings key
+/// they were issued for: stored again each round while those settings
+/// hold, and served meanwhile, never ordered again (#450). Only in
+/// memory, as it holds the private key; a storage failure also keeps a
+/// back-off on disk, so a restart that loses it doesn't order at once.
+pub type Pending = std::collections::BTreeMap<String, (String, Issued)>;
 
 /// Keep certificates issued and the management listener serving the
 /// right one. Runs every fifteen minutes.
 pub async fn acme_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair, tls: Arc<Tls>) {
     tokio::time::sleep(Duration::from_secs(20)).await;
+    let mut pending = Pending::new();
     loop {
-        let checks = once(&core, &events, &pair, &tls).await;
+        let checks = once(&core, &events, &pair, &tls, &mut pending).await;
         let _ = with_core_raw(&core, &events, move |c| {
             c.set_named_checks("tls", checks);
             Ok(())
@@ -471,6 +674,7 @@ async fn once(
     events: &broadcast::Sender<Value>,
     pair: &Pair,
     tls: &Tls,
+    pending: &mut Pending,
 ) -> Vec<Check> {
     let doc = match with_core_raw(core, events, |c| c.active_document()).await {
         Ok(Some(d)) => d,
@@ -488,33 +692,118 @@ async fn once(
             .as_deref()
             == Some("MASTER");
     let now = jiff::Timestamp::now().as_second();
+    let root = with_core_raw(core, events, |c| Ok(c.store().root().to_path_buf()))
+        .await
+        .ok();
     let mut problems = Vec::new();
+    pending.retain(|n, _| t.certificates.get(n).is_some_and(|c| c.acme.is_some()));
+    if !active && !pending.is_empty() {
+        tracing::info!(
+            "no longer the master: dropping certificates not yet stored; the master's replace them"
+        );
+        pending.clear();
+    }
     for (name, cert) in &t.certificates {
         if cert.acme.is_none() {
             continue;
         }
-        let have = stored(core, events, name).await;
+        let key = settings_key_now(core, events, cert).await;
+        if pending.get(name).is_some_and(|(k, _)| *k != key) {
+            tracing::info!(certificate = %name, "settings changed: dropping the certificate not yet stored");
+            pending.remove(name);
+        }
+        let backoff = root.as_deref().and_then(|r| load_backoff(r, name, &key));
+        let have = match stored_or_why(core, events, name).await {
+            Ok(h) => h,
+            // Unreadable isn't missing: ordering wouldn't fix it.
+            Err(e) => {
+                problems.push(format!("{name}: cannot read the stored certificate: {e}"));
+                continue;
+            }
+        };
         let names_changed = have.as_ref().is_some_and(|h| h.names != cert.names);
         let needs = have.as_ref().is_none_or(|h| h.due(now)) || names_changed;
-        if needs && active {
-            match issue(core, events, name, cert).await {
+        let fresh = match step(
+            pending.contains_key(name),
+            needs,
+            active,
+            backoff.as_ref(),
+            now,
+        ) {
+            Step::Store => pending.remove(name).map(|(_, i)| i),
+            Step::Order => match issue(core, events, name, cert).await {
                 Ok(i) => {
-                    let json = serde_json::to_vec(&i).expect("json");
-                    let n = secret_name(name);
-                    let _ = with_core_raw(core, events, move |c| {
-                        c.secret_set(&n, &json, SecretClass::Cluster)
-                    })
-                    .await;
                     tracing::info!(certificate = %name, not_after = i.not_after, "issued certificate");
+                    Some(i)
+                }
+                Err(e) => {
+                    let b = next_backoff(backoff.as_ref(), &e, &key, now);
+                    tracing::warn!(
+                        certificate = %name,
+                        error = %e,
+                        failures = b.count,
+                        retry_in_min = (b.next - now) / 60,
+                        "certificate order failed"
+                    );
+                    problems.push(format!(
+                        "{name}: {e}; next try in {} min",
+                        (b.next - now + 59) / 60
+                    ));
+                    if let Some(r) = &root {
+                        save_backoff(r, name, Some(&b));
+                    }
+                    None
+                }
+            },
+            Step::Wait => {
+                let b = backoff.as_ref().expect("waiting on a back-off");
+                problems.push(format!(
+                    "{name}: {}; next try in {} min",
+                    b.why,
+                    (b.next - now + 59) / 60
+                ));
+                None
+            }
+            Step::Nothing => None,
+        };
+        if let Some(i) = fresh {
+            // A certificate that can't be stored is kept here and stored
+            // again next round: never ordered again (#450).
+            let json = serde_json::to_vec(&i).expect("json");
+            let n = secret_name(name);
+            let saved = with_core_raw(core, events, move |c| {
+                c.secret_set(&n, &json, SecretClass::Cluster)
+            })
+            .await;
+            match saved {
+                Ok(_) => {
+                    if let Some(r) = &root {
+                        save_backoff(r, name, None);
+                    }
                     let _ = events.send(serde_json::json!({"type": "certificate", "name": name, "not_after": i.not_after}));
                 }
                 Err(e) => {
-                    tracing::warn!(certificate = %name, error = %e, "certificate order failed");
-                    problems.push(format!("{name}: {e}"));
+                    tracing::warn!(certificate = %name, error = %e, "cannot store the issued certificate; trying again next round");
+                    problems.push(format!("{name}: issued, but cannot be stored: {e}"));
+                    // Should this process lose it (a restart), the next
+                    // order still waits (review of #485).
+                    if let Some(r) = &root {
+                        let why = format!("issued, but couldn't be stored: {e}");
+                        save_backoff(
+                            r,
+                            name,
+                            Some(&next_backoff(backoff.as_ref(), &why, &key, now)),
+                        );
+                    }
+                    pending.insert(name.clone(), (key.clone(), i));
                 }
             }
         }
-        if let Some(i) = stored(core, events, name).await {
+        if let Some(i) = pending
+            .get(name)
+            .map(|(_, i)| i.clone())
+            .or(stored(core, events, name).await)
+        {
             if i.not_after <= now {
                 problems.push(format!("{name} expired"));
             } else if i.not_after - now < 7 * 86_400 {
@@ -531,7 +820,12 @@ async fn once(
         .find(|k| *k == MGMT_CERT)
         .or(t.certificates.keys().next());
     match mgmt {
-        Some(m) => match stored(core, events, m).await.filter(|i| i.not_after > now) {
+        Some(m) => match pending
+            .get(m.as_str())
+            .map(|(_, i)| i.clone())
+            .or(stored(core, events, m).await)
+            .filter(|i| i.not_after > now)
+        {
             Some(i) => {
                 if let Err(e) = tls.use_pem(&i.chain_pem, &i.key_pem) {
                     problems.push(format!("{m}: cannot load: {e}"));
@@ -563,6 +857,116 @@ mod tests {
         };
         assert!(!i.due(59));
         assert!(i.due(60));
+    }
+
+    /// #450: failed orders back off, doubling to a day; a limit the CA
+    /// names starts at an hour, and its own "retry after" is honoured.
+    #[test]
+    fn failed_orders_back_off() {
+        let now = 1_800_000_000;
+        let a = next_backoff(None, "API error: no such zone", "k", now);
+        assert_eq!((a.count, a.next - now), (1, RETRY));
+        let b = next_backoff(Some(&a), "again", "k", now);
+        assert_eq!((b.count, b.next - now), (2, 2 * RETRY));
+        let mut x = b.clone();
+        for _ in 0..20 {
+            x = next_backoff(Some(&x), "again", "k", now);
+        }
+        assert_eq!(x.next - now, MAX_RETRY);
+        // Other settings: a fresh start.
+        assert_eq!(next_backoff(Some(&x), "again", "other", now).count, 1);
+        let limited = next_backoff(
+            None,
+            "API error: too many certificates (5) already issued for this exact set of identifiers in the last 168h0m0s, retry after 2027-01-16 08:00:00 UTC: see https://letsencrypt.org/docs/rate-limits/ (urn:ietf:params:acme:error:rateLimited)",
+            "k",
+            now,
+        );
+        // 1_800_000_000 is 2027-01-15 08:00:00 UTC: a day later.
+        assert_eq!(limited.next, 1_800_086_400);
+        let short = next_backoff(
+            None,
+            "API error: slow down (urn:ietf:params:acme:error:rateLimited)",
+            "k",
+            now,
+        );
+        assert_eq!(short.next - now, LIMITED_RETRY);
+        // Asked for longer than a week: a week.
+        let far = next_backoff(None, "retry after 2030-01-01 00:00:00 UTC", "k", now);
+        assert_eq!(far.next - now, MAX_CA_RETRY);
+        assert_eq!(rate_limit("no limit here"), (false, None));
+        assert_eq!(rate_limit("retry after soon").1, None);
+    }
+
+    /// #450: the back-off survives a restart, for the settings it was for.
+    #[test]
+    fn a_backoff_is_kept_for_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = next_backoff(None, "no zone", "k1", 1_800_000_000);
+        save_backoff(dir.path(), "mgmt", Some(&b));
+        assert_eq!(load_backoff(dir.path(), "mgmt", "k1"), Some(b));
+        assert_eq!(load_backoff(dir.path(), "mgmt", "k2"), None);
+        save_backoff(dir.path(), "mgmt", None);
+        assert_eq!(load_backoff(dir.path(), "mgmt", "k1"), None);
+        // Removing what isn't there is fine.
+        save_backoff(dir.path(), "mgmt", None);
+    }
+
+    /// #450: one issued but not stored is stored again, never ordered
+    /// again; an order waits out its back-off; only the active node orders.
+    #[test]
+    fn each_round_stores_orders_or_waits() {
+        let now = 1_800_000_000;
+        let b = Backoff {
+            count: 1,
+            next: now + 60,
+            why: "x".into(),
+            key: "k".into(),
+        };
+        assert_eq!(step(true, true, true, Some(&b), now), Step::Store);
+        assert_eq!(step(true, false, true, None, now), Step::Store);
+        // No longer the master: never stores what it holds.
+        assert_eq!(step(true, false, false, None, now), Step::Nothing);
+        assert_eq!(step(false, true, true, None, now), Step::Order);
+        assert_eq!(step(false, true, true, Some(&b), now), Step::Wait);
+        assert_eq!(step(false, true, true, Some(&b), now + 60), Step::Order);
+        assert_eq!(step(false, true, false, None, now), Step::Nothing);
+        assert_eq!(step(false, false, true, Some(&b), now), Step::Nothing);
+    }
+
+    #[test]
+    fn a_settings_change_is_another_key() {
+        let c = |names: Value, directory: &str| -> Certificate {
+            serde_json::from_value(serde_json::json!({
+                "names": names,
+                "acme": {"directory": directory, "email": "ops@example.com",
+                         "dns": {"provider": "cloudflare", "credentials": "secret:cf-token"}}
+            }))
+            .unwrap()
+        };
+        let a = c(
+            serde_json::json!(["fw.example.com"]),
+            "https://acme.example/dir",
+        );
+        assert_eq!(secret_refs(&a), ["cf-token"]);
+        let v1 = [("cf-token".to_string(), 1)];
+        assert_eq!(settings_key(&a, &v1), settings_key(&a.clone(), &v1));
+        // Other names, another CA (staging to production), a new version
+        // of its credentials: each another key.
+        let b = c(
+            serde_json::json!(["vpn.example.com"]),
+            "https://acme.example/dir",
+        );
+        let d = c(
+            serde_json::json!(["fw.example.com"]),
+            "https://acme.example/prod",
+        );
+        for other in [
+            settings_key(&b, &v1),
+            settings_key(&d, &v1),
+            settings_key(&a, &[("cf-token".to_string(), 2)]),
+        ] {
+            assert_ne!(settings_key(&a, &v1), other);
+        }
     }
 
     /// A coordinator with no configuration, for issuing certificates.
