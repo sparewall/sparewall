@@ -653,6 +653,11 @@ pub struct BlocklistCopyReply {
     /// an offset between the two clocks doesn't count. None from an
     /// older callee.
     pub age: Option<i64>,
+    /// How long until the callee asks the publisher again, in seconds by
+    /// its own clock, while it is backing off after a failure or a
+    /// refusal (`Retry-After`): a node that takes over waits as long
+    /// (#464). None when it isn't, or from an older callee.
+    pub retry_in: Option<i64>,
     /// The kept copy, one entry per line: only when newer than the
     /// caller's (`have`).
     pub entries: Option<String>,
