@@ -216,6 +216,17 @@ async fn from_master(
     })
 }
 
+/// Whether to fetch now: due, not taken from the peer, and not inside a
+/// back-off, this node's own or the peer's it took.
+fn may_fetch(
+    due: bool,
+    taken: bool,
+    failed: Option<&crate::filters::Failure>,
+    now: Instant,
+) -> bool {
+    due && !taken && failed.is_none_or(|f| now >= f.next)
+}
+
 /// Take the master's back-off as this node's (#464): `clear`, with the
 /// master's copy held, drops this node's own when the master has none.
 /// Never shortens a wait this node already has.
@@ -386,16 +397,25 @@ fn save_retry(copy: &Path, f: &crate::filters::Failure, key: &[u8]) {
 
 /// A back-off kept from before a restart, if it hasn't passed and the
 /// list's settings and credentials are what they were (review of #465).
+/// A back-off kept for other settings, or one that has passed, is
+/// removed: the peer reads the file too (#464), and mustn't be told to
+/// wait for it (review of #487).
 fn restored_failure(copy: &Path, key: &[u8]) -> Option<crate::filters::Failure> {
-    let text = std::fs::read_to_string(retry_path(copy)).ok()?;
+    let path = retry_path(copy);
+    let text = std::fs::read_to_string(&path).ok()?;
     let mut parts = text.split_whitespace();
-    let at: u64 = parts.next()?.parse().ok()?;
-    if parts.next() != Some(hex::encode(key).as_str()) {
+    let at: Option<u64> = parts.next().and_then(|a| a.parse().ok());
+    let left = at
+        .filter(|_| parts.next() == Some(hex::encode(key).as_str()))
+        .and_then(|at| {
+            (SystemTime::UNIX_EPOCH + Duration::from_secs(at))
+                .duration_since(SystemTime::now())
+                .ok()
+        });
+    let Some(left) = left else {
+        let _ = std::fs::remove_file(&path);
         return None;
-    }
-    let left = (SystemTime::UNIX_EPOCH + Duration::from_secs(at))
-        .duration_since(SystemTime::now())
-        .ok()?;
+    };
     Some(crate::filters::Failure {
         why: "waiting, as before the restart".into(),
         count: 1,
@@ -605,7 +625,6 @@ pub async fn blocklist_loop(
             }
             let refresh = Duration::from_secs(b.refresh_secs());
             let mut due = crate::kept::due(&path, refresh, clock_ready);
-            let waiting = st.failed.as_ref().is_some_and(|f| Instant::now() < f.next);
             // The peer's copy, every round while it has one: cheap, as it's
             // sent only when newer than this node's.
             let mut taken = from == Source::Defer;
@@ -697,7 +716,9 @@ pub async fn blocklist_loop(
                     st.waiting = None;
                 }
             }
-            if due && !waiting && !taken {
+            // The back-off as it is now, after the peer's was taken
+            // (review of #487): not as it was at the top of the round.
+            if may_fetch(due, taken, st.failed.as_ref(), Instant::now()) {
                 let got = match creds {
                     Ok(a) => crate::filters::fetch_with(&b.url, a.as_deref()).await,
                     Err(e) => Err(crate::filters::FetchError::other(e)),
@@ -911,8 +932,11 @@ mod tests {
             next: Instant::now() + Duration::from_secs(3600),
         };
         save_retry(&copy, &f, b"k1");
-        // Other settings or credentials since: not restored.
+        // Other settings or credentials since: not restored, and removed
+        // (review of #487).
         assert!(restored_failure(&copy, b"k2").is_none());
+        assert!(!retry_path(&copy).exists());
+        save_retry(&copy, &f, b"k1");
         let back = restored_failure(&copy, b"k1").unwrap();
         let left = back.next.saturating_duration_since(Instant::now());
         assert!(
@@ -1057,6 +1081,50 @@ mod tests {
         // A wait that has passed isn't one.
         std::fs::write(retry_path(&path), "1 6b").unwrap();
         assert_eq!(copy_for_peer(dir.path(), url, None, None).retry_in, None);
+    }
+
+    /// Review of #487: the round the backup stops waiting for the
+    /// master's first copy, a wait it takes from the master then holds
+    /// the fetch.
+    #[test]
+    fn a_wait_taken_this_round_holds_the_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("y.list");
+        let now = Instant::now();
+        let mut failed = None;
+        assert!(may_fetch(true, false, failed.as_ref(), now));
+        adopt_backoff(&mut failed, &path, b"k", "fw1", Some(3600), false);
+        assert!(!may_fetch(true, false, failed.as_ref(), now));
+        assert!(!may_fetch(true, true, None, now));
+        assert!(!may_fetch(false, false, None, now));
+    }
+
+    /// Review of #487: a kept back-off for other settings (after a
+    /// restart with new credentials) is removed, not told to the peer.
+    #[test]
+    fn a_stale_backoff_is_removed_not_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://lists.example/w.txt";
+        let path = cached(&dir.path().join(CACHE_DIR), url);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let f = crate::filters::Failure {
+            why: "429".into(),
+            count: 1,
+            next: Instant::now() + Duration::from_secs(7200),
+        };
+        save_retry(&path, &f, b"old");
+        assert!(
+            copy_for_peer(dir.path(), url, None, None)
+                .retry_in
+                .is_some()
+        );
+        assert!(restored_failure(&path, b"new").is_none());
+        assert!(!retry_path(&path).exists());
+        assert_eq!(copy_for_peer(dir.path(), url, None, None).retry_in, None);
+        // Its own settings: kept.
+        save_retry(&path, &f, b"new");
+        assert!(restored_failure(&path, b"new").is_some());
+        assert!(retry_path(&path).exists());
     }
 
     /// #464: the backup takes the master's wait as its own, on disk too,
