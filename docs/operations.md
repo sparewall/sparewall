@@ -1413,6 +1413,19 @@ Renewal starts at two-thirds of the lifetime, and the `tls` health check
 degrades when an order fails or a certificate is within a week of
 expiring.
 
+A failed order isn't retried every round, which would soon reach the
+CA's limits (Let's Encrypt allows a few certificates a week for the same
+names). The next order waits 15 minutes, doubling with each failure in a
+row up to a day; after the CA says a limit was reached, an hour at
+first, and never before the time the CA gives ("retry after", honoured
+up to a week). The wait is kept under `/var/lib/sparewall/acme`, so a
+restart honours it, and changing the certificate's settings clears it.
+The `tls` check says why the last order failed and when the next one
+is. A certificate that's issued but can't be stored (a full or
+read-only disk) is served and stored again each round, never ordered
+again; one stored but unreadable isn't ordered again either, and the
+check says so (#450).
+
 With an RFC 2136 server (BIND, Knot, PowerDNS), the coordinator updates
 the zone itself:
 
