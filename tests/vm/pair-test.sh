@@ -515,16 +515,23 @@ DDNS_LOG=$PWD/ddns.log
 : > "$DDNS_LOG"
 "$HERE/ddns-stub.py" 8098 "$DDNS_LOG" &
 printf 'DYNDNS2_USERNAME=fw\nDYNDNS2_PASSWORD=pw\n' | at fw1 'sudo sparewall secret set ddns-test'
-echo '{"dns": {"enabled": false, "dynamic": {"test": {"names": ["vpn.example.org"], "provider": "dyndns2", "credentials": "secret:ddns-test", "options": {"server": "http://10.0.2.2:8098/nic/update"}}}}}' \
+# "gone" names a record the provider doesn't have: it answers nohost,
+# and the entry stops (#451).
+echo '{"dns": {"enabled": false, "dynamic": {"test": {"names": ["vpn.example.org"], "provider": "dyndns2", "credentials": "secret:ddns-test", "options": {"server": "http://10.0.2.2:8098/nic/update"}}, "gone": {"names": ["missing.example.org"], "provider": "dyndns2", "credentials": "secret:ddns-test", "options": {"server": "http://10.0.2.2:8098/nic/update"}}}}}' \
     | at fw1 'cat > /tmp/ddns.json'
 at fw1 'sudo sparewall merge -f /tmp/ddns.json --confirm 0' >/dev/null
 ddns_updates() { grep -c 'hostname=vpn.example.org&myip=203.0.113.1$' "$DDNS_LOG"; }
+ddns_missing() { grep -c 'hostname=missing.example.org' "$DDNS_LOG"; }
 ddns_sent() { [ "$(ddns_updates)" -ge "$1" ]; }
 wait_for 120 "fw1 sends the dynamic DNS update" ddns_sent 1
 # Unchanged, it isn't sent again; the backup sends nothing. More than a
 # round (a minute).
 sleep 70
-[ "$(wc -l < "$DDNS_LOG")" = 1 ] || fail "dynamic DNS updates for an unchanged address: $(cat "$DDNS_LOG")"
+[ "$(ddns_updates)" = 1 ] || fail "dynamic DNS updates for an unchanged address: $(cat "$DDNS_LOG")"
+[ "$(ddns_missing)" = 1 ] || fail "a stopped entry was sent again: $(cat "$DDNS_LOG")"
+# The stop is the pair's, not fw1's alone: the backup's status shows it.
+status fw2 | jq -e '.dynamic_dns.gone.error | test("nohost")' >/dev/null \
+    || fail "fw2 doesn't know of the stop fw1 was given: $(status fw2 | jq -c .dynamic_dns)"
 status fw1 | jq -e '.dynamic_dns.test.updated > 0 and .dynamic_dns.test.active' >/dev/null \
     || fail "fw1's status has no dynamic DNS update: $(status fw1 | jq -c .dynamic_dns)"
 status fw2 | jq -e '.dynamic_dns.test.active == false' >/dev/null \
@@ -652,8 +659,23 @@ bl_holds fw2 || fail "fw2 lost the blocklist in the failover"
 # the connection above runs from it.)
 wait_for 120 "a DHCP lease from fw2" got_lease
 [ "$(client_ip)" = "$LEASE" ] || fail "the client got $(client_ip) from fw2, not its lease $LEASE"
-# The new master can't know what the old one sent: it sends once.
-wait_for 120 "fw2 sends the dynamic DNS update after the handover" ddns_sent 2
+# The new master goes on from what the old one sent (#451): an
+# unchanged address isn't sent again, and the stopped entry stays
+# stopped. More than a round.
+sleep 70
+[ "$(ddns_updates)" = 1 ] || fail "fw2 sent an unchanged address again after the handover: $(cat "$DDNS_LOG")"
+[ "$(ddns_missing)" = 1 ] || fail "fw2 sent the entry fw1 was told to stop: $(cat "$DDNS_LOG")"
+status fw2 | jq -e '.dynamic_dns.test.updated > 0 and .dynamic_dns.test.active' >/dev/null \
+    || fail "fw2's status doesn't have fw1's update: $(status fw2 | jq -c .dynamic_dns)"
+# Deleting the state record clears the stop: the entry is tried again,
+# and stops again, without its settings changing.
+at fw2 'sudo sparewall secret delete ddns-state' >/dev/null
+retried() { [ "$(ddns_missing)" -ge 2 ]; }
+wait_for 120 "the stopped entry tried again once its state was deleted" retried
+# Done with the stopped entry: it degrades the master's health, and a
+# failover later needs a healthy node.
+echo '{"dns": {"dynamic": {"gone": null}}}' | at fw2 'cat > /tmp/ddns-gone.json'
+at fw2 'sudo sparewall merge -f /tmp/ddns-gone.json --confirm 0' >/dev/null
 vpn_after_move "master loss"
 [ -n "${IMAGE:-}" ] || { vpn_summary; log "pair PASS (no IMAGE: rolling upgrade skipped)"; exit 0; }
 

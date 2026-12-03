@@ -2,8 +2,10 @@
 //! site's public address, speaking each provider's protocol here.
 //!
 //! - **Who:** a standalone node, or a pair's master. The backup sends
-//!   nothing. A node that takes over (or restarts as the master) sends
-//!   once, since it can't know what the peer sent meanwhile.
+//!   nothing. What was last sent, and which entries are stopped, is a
+//!   cluster record ([`STATE_SECRET`]) both nodes keep (#451): a node that
+//!   takes over, or restarts as the master, goes on from what its peer
+//!   sent, and honours a stop its peer was given.
 //! - **When:** each round reads the WAN's address (or asks `discover`);
 //!   an entry is sent when its address differs from what the provider
 //!   last accepted. A keepalived transition, a lease change or an apply
@@ -82,8 +84,14 @@ struct Stopped {
     message: String,
 }
 
-/// The state file.
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// The cluster record both nodes keep the state in, replicated as the
+/// cluster secrets are (#451). Deleting it (`sparewall secret delete
+/// ddns-state`) clears every stop, and each entry is sent once.
+pub const STATE_SECRET: &str = "ddns-state";
+
+/// The state: in [`STATE_SECRET`]; before #451, in each node's
+/// [`STATE_FILE`], read once to carry it over.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Kept {
     #[serde(default)]
     sent: BTreeMap<String, Sent>,
@@ -619,6 +627,36 @@ fn load(path: &Path) -> Kept {
         .unwrap_or_default()
 }
 
+/// The shared state: none when there is no record (or it isn't one); an
+/// error when it can't be read.
+async fn load_shared(
+    core: &Core,
+    events: &broadcast::Sender<Value>,
+) -> Result<Option<Kept>, String> {
+    let raw = with_core_raw(core, events, |c| c.secret_get(STATE_SECRET))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(raw.and_then(|b| serde_json::from_slice(&b).ok()))
+}
+
+async fn save_shared(
+    core: &Core,
+    events: &broadcast::Sender<Value>,
+    kept: &Kept,
+) -> Result<(), String> {
+    let json = serde_json::to_vec(kept).unwrap_or_default();
+    with_core_raw(core, events, move |c| {
+        c.secret_set(
+            STATE_SECRET,
+            &json,
+            sparewall_core::secrets::SecretClass::Cluster,
+        )
+    })
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 fn key_of(x: &DynamicDns) -> String {
     serde_json::to_string(x).unwrap_or_default()
 }
@@ -703,15 +741,45 @@ async fn update(
 
 pub async fn ddns_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair, state: PathBuf) {
     let path = state.join(STATE_FILE);
+    // The shared record, or this node's own file from before it, which
+    // the first save carries over (#451).
     let Kept {
         mut sent,
         mut stopped,
-    } = load(&path);
+    } = match load_shared(&core, &events).await {
+        Ok(Some(k)) => k,
+        _ => load(&path),
+    };
+    // Whether the record has been seen: once it has, its deletion clears
+    // the state (every stop with it) rather than leave what's in memory.
+    let mut had_record = matches!(load_shared(&core, &events).await, Ok(Some(_)));
+    // A save that failed: what this node holds is newer than the record,
+    // so it isn't read back over until a save works.
+    let mut unsaved = false;
     let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
     let mut discovered: BTreeMap<String, (Instant, Result<Ipv4Addr, String>)> = BTreeMap::new();
     let mut rx = events.subscribe();
-    let mut was_active = false;
     loop {
+        // The record as it is now: the peer's, when it has been the
+        // master, or this node's own last save.
+        if !unsaved {
+            match load_shared(&core, &events).await {
+                Ok(Some(k)) => {
+                    sent = k.sent;
+                    stopped = k.stopped;
+                    had_record = true;
+                }
+                // Deleted (`sparewall secret delete ddns-state`): start
+                // afresh, stops and all.
+                Ok(None) if had_record => {
+                    tracing::info!("the dynamic DNS state was deleted: every entry starts afresh");
+                    sent.clear();
+                    stopped.clear();
+                    had_record = false;
+                }
+                _ => {}
+            }
+        }
         let got = with_core_raw(&core, &events, |c| {
             let doc = c.active_document()?;
             let links = if doc
@@ -744,15 +812,6 @@ pub async fn ddns_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair,
                 .role
                 .as_deref()
                 == Some("MASTER");
-        // Taking over in a pair: the provider may have had the peer's
-        // updates since this node last sent, so what it sent then counts
-        // for nothing.
-        if active && !was_active && doc.as_ref().is_some_and(Document::is_pair) && !sent.is_empty()
-        {
-            sent.clear();
-            dirty = true;
-        }
-        was_active = active;
         let mut problems: Vec<String> = Vec::new();
         let mut shown = serde_json::Map::new();
         for (e, x) in &wanted {
@@ -765,14 +824,19 @@ pub async fn ddns_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair,
             }
             // A stop holds while the settings and the credentials are
             // what they were; a new secret starts the entry again.
-            if let Some(st) = stopped.get(e) {
-                if st.key == stop_key(&core, &events, x, &key).await {
+            match stopped.get(e) {
+                Some(st) if st.key == stop_key(&core, &events, x, &key).await => {
                     entry.stopped = Some(st.message.clone());
-                } else {
+                }
+                Some(_) => {
                     stopped.remove(e);
                     dirty = true;
                     *entry = Entry::new(key.clone());
                 }
+                // No stop in the record (cleared, or the peer's success):
+                // none here either.
+                None if entry.stopped.is_some() => *entry = Entry::new(key.clone()),
+                None => {}
             }
             let mut want = Addrs::default();
             let mut notes: Vec<String> = Vec::new();
@@ -935,17 +999,26 @@ pub async fn ddns_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair,
                 }),
             );
         }
-        if dirty
-            && let Err(err) = sparewall_core::store::write_atomic(
-                &path,
-                &serde_json::to_vec(&Kept {
-                    sent: sent.clone(),
-                    stopped: stopped.clone(),
-                })
-                .unwrap_or_default(),
-            )
-        {
-            tracing::warn!(error = %err, "cannot keep what dynamic DNS last sent");
+        // Only the node that sends saves: the backup goes by the record.
+        if (dirty || unsaved) && active {
+            let kept = Kept {
+                sent: sent.clone(),
+                stopped: stopped.clone(),
+            };
+            match save_shared(&core, &events, &kept).await {
+                Ok(()) => {
+                    unsaved = false;
+                    had_record = true;
+                    // Carried over: this node's own file is no longer read.
+                    if path.exists() {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+                Err(err) => {
+                    unsaved = true;
+                    tracing::warn!(error = %err, "cannot keep what dynamic DNS last sent");
+                }
+            }
         }
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) =
             (!wanted.is_empty()).then_some(Value::Object(shown));
@@ -985,6 +1058,73 @@ pub async fn ddns_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair,
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    fn core_at(dir: &std::path::Path) -> (Core, broadcast::Sender<Value>) {
+        let id = sparewall_config::identity::Identity {
+            node: "fw1".into(),
+            ssh_keys: vec![],
+            password_hash: None,
+            management: sparewall_config::identity::BootstrapPort {
+                nic: "52:54:00:aa:00:01".into(),
+                vlan: None,
+                address: None,
+                gateway: None,
+                dns: vec![],
+            },
+        };
+        let sys: Box<dyn sparewall_core::System> =
+            Box::new(sparewall_core::system::Fake::default());
+        let c =
+            sparewall_core::Coordinator::new(sparewall_core::Store::open(dir).unwrap(), sys, id);
+        let (events, _) = broadcast::channel(16);
+        (std::sync::Arc::new(std::sync::Mutex::new(c)), events)
+    }
+
+    /// #451: the state is a cluster record, so the peer has it: what
+    /// was sent, and a stop, whichever node got the answer.
+    #[tokio::test]
+    async fn the_state_is_a_cluster_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, events) = core_at(dir.path());
+        assert_eq!(load_shared(&core, &events).await, Ok(None));
+        let mut kept = Kept::default();
+        kept.sent.insert(
+            "home".into(),
+            Sent {
+                key: "k".into(),
+                addrs: v4("198.51.100.7"),
+                at: 1_800_000_000,
+            },
+        );
+        kept.stopped.insert(
+            "work".into(),
+            Stopped {
+                key: "k2#unset".into(),
+                message: "nohost".into(),
+            },
+        );
+        save_shared(&core, &events, &kept).await.unwrap();
+        assert_eq!(load_shared(&core, &events).await, Ok(Some(kept.clone())));
+        let shared = core.lock().unwrap().cluster_secrets().unwrap();
+        assert!(
+            shared.iter().any(|s| s.info.name == STATE_SECRET),
+            "replicated with the cluster secrets"
+        );
+        // Not a record: none, so the loop starts afresh rather than stops.
+        core.lock()
+            .unwrap()
+            .secret_set(
+                STATE_SECRET,
+                b"not json",
+                sparewall_core::secrets::SecretClass::Cluster,
+            )
+            .unwrap();
+        assert_eq!(load_shared(&core, &events).await, Ok(None));
+        // The file kept before #451 still reads, to be carried over.
+        let file = dir.path().join(STATE_FILE);
+        std::fs::write(&file, serde_json::to_vec(&kept).unwrap()).unwrap();
+        assert_eq!(load(&file), kept);
+    }
 
     /// Answers from a script, keeping each request.
     struct Fake {
