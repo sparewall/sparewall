@@ -482,6 +482,7 @@ impl PeerInterface {
         &mut self,
         url: String,
         have: Option<i64>,
+        have_age: Option<i64>,
     ) -> Result<BlocklistCopyReply, PeerError> {
         with_core_raw(&self.core, &self.events, move |c| {
             let named = c
@@ -490,6 +491,7 @@ impl PeerInterface {
             if !named {
                 return Ok(BlocklistCopyReply {
                     fetched: None,
+                    age: None,
                     entries: None,
                 });
             }
@@ -497,6 +499,7 @@ impl PeerInterface {
                 c.store().root(),
                 &url,
                 have,
+                have_age,
             ))
         })
         .await

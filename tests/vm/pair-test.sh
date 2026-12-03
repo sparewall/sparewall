@@ -598,11 +598,21 @@ t2=$(bl_time fw2)
 [ -n "$t2" ] || fail "fw2 has no copy of the list to give"
 at fw1 "sudo sh -c 'rm -f /var/lib/sparewall/blocklists/*.list'"
 [ -z "$(bl_time fw1)" ] || fail "fw1's copy wasn't removed"
-taken() { [ "$(bl_time fw1)" = "$t2" ]; }
+# fw1 stamps it with its own clock, less the copy's age in whole seconds
+# (#449): within a few seconds of fw2's time, not to the second.
+taken() {
+    local t1
+    t1=$(bl_time fw1)
+    [ -n "$t1" ] && [ $((t1 > t2 ? t1 - t2 : t2 - t1)) -le 5 ]
+}
 wait_for 150 "fw1 (master) to take fw2's copy" taken
 wait_for 90 "fw1 to load it" bl_holds fw1
 fetches=$(grep -c 'GET /list.txt' "$BL/http.log" || true)
 [ "$fetches" = 2 ] || fail "the master fetched the list rather than take its peer's copy: $(cat "$BL/http.log")"
+# Taken once, not traded back and forth between the two every round.
+sleep 130
+traded=$(at fw1 "sudo journalctl -u sparewalld --since '-120s' --no-pager" | grep -c "took the peer's newer copy" || true)
+[ "$traded" = 0 ] || fail "fw1 took fw2's copy again $traded times in 2 min: the two trade it"
 
 vpn_before_loss
 log "failover"

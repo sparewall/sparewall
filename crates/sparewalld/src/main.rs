@@ -20,6 +20,7 @@ mod http;
 #[cfg(test)]
 mod isolation_tests;
 mod journal;
+mod kept;
 mod lease;
 mod motd;
 mod network;

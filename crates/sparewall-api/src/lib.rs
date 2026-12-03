@@ -648,6 +648,11 @@ pub trait PeerSecretsProxy {
 pub struct BlocklistCopyReply {
     /// When the callee fetched it (Unix time); none: it has no copy.
     pub fetched: Option<i64>,
+    /// How long ago the callee fetched it, in seconds, by its own clock
+    /// (#449): the caller stamps the copy with its own time less this, so
+    /// an offset between the two clocks doesn't count. None from an
+    /// older callee.
+    pub age: Option<i64>,
     /// The kept copy, one entry per line: only when newer than the
     /// caller's (`have`).
     pub entries: Option<String>,
@@ -656,11 +661,15 @@ pub struct BlocklistCopyReply {
 #[zlink::proxy("org.sparewall.Peer")]
 pub trait PeerBlocklistProxy {
     /// The callee's kept copy of the blocklist at `url`, if it is newer
-    /// than `have` (Unix time), so a pair fetches each list once (#410).
+    /// than the caller's, so a pair fetches each list once (#410): by
+    /// `have_age`, the caller's copy's age in seconds by its own clock
+    /// (#449), or, from an older caller, by `have` (Unix time). An older
+    /// callee ignores `have_age`.
     async fn blocklist(
         &mut self,
         url: &str,
         have: Option<i64>,
+        have_age: Option<i64>,
     ) -> zlink::Result<Result<BlocklistCopyReply, PeerError>>;
 }
 

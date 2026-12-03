@@ -95,10 +95,7 @@ fn cached(dir: &Path, url: &str) -> PathBuf {
     dir.join(format!("{}.list", hex::encode(&h[..16])))
 }
 
-fn age(p: &Path) -> Option<Duration> {
-    let m = std::fs::metadata(p).ok()?.modified().ok()?;
-    SystemTime::now().duration_since(m).ok()
-}
+use crate::kept::age;
 
 /// A list's kept copy: its entries, IPv4 then IPv6, one per line.
 fn kept(p: &Parsed) -> String {
@@ -114,23 +111,36 @@ fn kept(p: &Parsed) -> String {
     s
 }
 
+/// How much younger a copy must be to count as newer than the peer's.
+/// Ages go over in whole seconds, and a copy taken is stamped by its age,
+/// so the same fetch may look a second or two younger on each node: with
+/// no margin, each would take the other's back, round after round. Two
+/// fetches of a list are at least its `refresh` apart (15 minutes or
+/// more), well past this.
+const SAME_FETCH: i64 = 30;
+
 /// The kept copy of the list at `url` under `state_dir`, for the peer
-/// (#410): when it was fetched, and the copy itself if it is newer than
-/// the caller's (`have`, Unix time).
+/// (#410): when it was fetched, how long ago, and the copy itself if it
+/// is newer than the caller's. By ages, each by its own node's clock
+/// (`have_age`, #449); from an older caller, by its Unix time (`have`).
 pub fn copy_for_peer(
     state_dir: &Path,
     url: &str,
     have: Option<i64>,
+    have_age: Option<i64>,
 ) -> sparewall_api::BlocklistCopyReply {
     let path = cached(&state_dir.join(CACHE_DIR), url);
-    let fetched = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64);
-    let newer = fetched.is_some_and(|f| have.is_none_or(|h| f > h));
+    let fetched = fetched_at(&path);
+    let own = crate::kept::age_secs(&path);
+    let newer = match (own, have_age, fetched, have) {
+        (Some(a), Some(theirs), _, _) => a.saturating_add(SAME_FETCH) < theirs,
+        (_, None, Some(f), Some(h)) => f > h,
+        (_, None, Some(_), None) => true,
+        _ => false,
+    };
     sparewall_api::BlocklistCopyReply {
         fetched,
+        age: own,
         entries: newer.then(|| std::fs::read_to_string(&path).ok()).flatten(),
     }
 }
@@ -150,8 +160,9 @@ fn fetched_at(p: &Path) -> Option<i64> {
 async fn from_master(link: crate::peer::Link, url: &str, path: &Path) -> Result<bool, String> {
     use sparewall_api::PeerBlocklistProxy;
     let have = fetched_at(path);
+    let have_age = crate::kept::age_secs(path);
     let mut conn = crate::peer::connect(link).await?;
-    let r = tokio::time::timeout(Duration::from_secs(60), conn.blocklist(url, have))
+    let r = tokio::time::timeout(Duration::from_secs(60), conn.blocklist(url, have, have_age))
         .await
         .map_err(|_| "the peer did not answer in 60 s".to_string())?
         .map_err(|e| e.to_string())?
@@ -160,13 +171,14 @@ async fn from_master(link: crate::peer::Link, url: &str, path: &Path) -> Result<
         return Ok(false);
     };
     if let Some(entries) = r.entries {
-        sparewall_core::store::write_atomic(path, entries.as_bytes())
+        // Its age by the peer's clock, as a time by this node's (#449);
+        // an older peer gives only its own clock's time.
+        let when = match r.age {
+            Some(a) => crate::kept::fetched_ago(a, SystemTime::now()),
+            None => SystemTime::UNIX_EPOCH + Duration::from_secs(fetched.max(0) as u64),
+        };
+        crate::kept::keep(path, entries.as_bytes(), when)
             .map_err(|e| format!("cannot keep it: {e}"))?;
-        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(fetched.max(0) as u64);
-        let _ = std::fs::File::options()
-            .write(true)
-            .open(path)
-            .and_then(|f| f.set_modified(when));
     }
     Ok(true)
 }
@@ -344,6 +356,7 @@ fn assess(
     dir: &Path,
     state: &BTreeMap<String, State>,
     counts: &BTreeMap<String, usize>,
+    clock_ready: bool,
 ) -> Vec<Check> {
     if lists.is_empty() {
         return vec![];
@@ -373,7 +386,7 @@ fn assess(
                 }
             }
             None => fine.push(format!("{name}: not fetched yet")),
-            Some(a) if a.as_secs() > 3 * refresh => bad.push(format!(
+            Some(a) if clock_ready && a.as_secs() > 3 * refresh => bad.push(format!(
                 "{name}: last fetched {} h ago, {n} entries{why}",
                 a.as_secs() / 3600
             )),
@@ -423,6 +436,7 @@ pub async fn blocklist_loop(
     // Copies no list names, and since when (#444).
     let mut retired: BTreeMap<PathBuf, Instant> = BTreeMap::new();
     let started = Instant::now();
+    let mut clock = crate::kept::Clock::new();
     loop {
         let doc: Option<Document> = with_core_raw(&core, &events, |c| c.active_document())
             .await
@@ -474,6 +488,8 @@ pub async fn blocklist_loop(
             _ => None,
         };
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        // Ages aren't judged by a clock that may be wrong (#449).
+        let clock_ready = !wanted.is_empty() && clock.ready().await;
         for (name, b) in &wanted {
             let path = cached(&dir, &b.url);
             let st = state.entry(name.clone()).or_default();
@@ -484,13 +500,11 @@ pub async fn blocklist_loop(
                 && !path.exists()
             {
                 let from = cached(&dir, old);
-                if std::fs::copy(&from, &path).is_ok()
+                if let Ok(data) = std::fs::read(&from)
                     && let Ok(t) = std::fs::metadata(&from).and_then(|m| m.modified())
+                    && let Err(e) = crate::kept::keep(&path, &data, t)
                 {
-                    let _ = std::fs::File::options()
-                        .write(true)
-                        .open(&path)
-                        .and_then(|f| f.set_modified(t));
+                    tracing::warn!(list = name, error = %e, "cannot carry a blocklist's copy to its new URL");
                 }
             }
             st.url = Some(b.url.clone());
@@ -514,7 +528,11 @@ pub async fn blocklist_loop(
             }
             let key_now = key.clone();
             st.key = Some(key);
-            let mut due = age(&path).is_none_or(|a| a.as_secs() >= b.refresh_secs());
+            if clock_ready {
+                crate::kept::settle(&path, SystemTime::now());
+            }
+            let refresh = Duration::from_secs(b.refresh_secs());
+            let mut due = crate::kept::due(&path, refresh, clock_ready);
             let waiting = st.failed.as_ref().is_some_and(|f| Instant::now() < f.next);
             // The peer's copy, every round while it has one: cheap, as it's
             // sent only when newer than this node's.
@@ -575,7 +593,7 @@ pub async fn blocklist_loop(
                                 "took the peer's newer copy of a blocklist"
                             );
                             st.from = Some(peer.clone());
-                            due = age(&path).is_none_or(|a| a.as_secs() >= b.refresh_secs());
+                            due = crate::kept::due(&path, refresh, clock_ready);
                             // A fresh copy: whatever the publisher refused
                             // is behind it (review of #465).
                             st.failed = None;
@@ -742,7 +760,7 @@ pub async fn blocklist_loop(
             .iter()
             .map(|(n, b)| (n.clone(), (b.url.clone(), b.refresh_secs())))
             .collect();
-        let checks = assess(&lists, &dir, &state, &counts);
+        let checks = assess(&lists, &dir, &state, &counts, clock_ready);
         let _ = with_core_raw(&core, &events, move |c| {
             c.set_named_checks(CHECK, checks);
             Ok(())
@@ -893,25 +911,76 @@ mod tests {
     fn a_kept_copy_goes_to_the_peer_when_newer() {
         let dir = tempfile::tempdir().unwrap();
         let url = "https://lists.example/x.txt";
-        assert!(copy_for_peer(dir.path(), url, None).fetched.is_none());
+        let none = copy_for_peer(dir.path(), url, None, None);
+        assert!(none.fetched.is_none() && none.age.is_none() && none.entries.is_none());
         let path = cached(&dir.path().join(CACHE_DIR), url);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "198.51.100.7\n").unwrap();
-        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
+        let when = SystemTime::now() - Duration::from_secs(600);
+        let unix = when
+            .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
-            .set_modified(when)
-            .unwrap();
-        let fresh = copy_for_peer(dir.path(), url, None);
-        assert_eq!(fresh.fetched, Some(1_800_000_000));
+            .as_secs() as i64;
+        crate::kept::keep(&path, b"198.51.100.7\n", when).unwrap();
+        let fresh = copy_for_peer(dir.path(), url, None, None);
+        assert_eq!(fresh.fetched, Some(unix));
+        assert!(fresh.age.is_some_and(|a| (600..610).contains(&a)));
         assert_eq!(fresh.entries.as_deref(), Some("198.51.100.7\n"));
-        let older = copy_for_peer(dir.path(), url, Some(1_700_000_000));
-        assert!(older.entries.is_some());
-        let same = copy_for_peer(dir.path(), url, Some(1_800_000_000));
-        assert_eq!((same.fetched, same.entries), (Some(1_800_000_000), None));
-        assert_eq!(fetched_at(&path), Some(1_800_000_000));
+        // By ages (#449): the caller's copy is older, or as new or newer.
+        assert!(
+            copy_for_peer(dir.path(), url, Some(0), Some(3600))
+                .entries
+                .is_some()
+        );
+        assert!(
+            copy_for_peer(dir.path(), url, Some(0), Some(60))
+                .entries
+                .is_none()
+        );
+        // The same fetch, a few seconds younger after its trip: not sent
+        // back, or the two nodes would trade it every round.
+        assert!(
+            copy_for_peer(dir.path(), url, Some(0), Some(615))
+                .entries
+                .is_none()
+        );
+        // An older caller, by its Unix time.
+        assert!(
+            copy_for_peer(dir.path(), url, Some(unix - 60), None)
+                .entries
+                .is_some()
+        );
+        let same = copy_for_peer(dir.path(), url, Some(unix), None);
+        assert_eq!((same.fetched, same.entries), (Some(unix), None));
+    }
+
+    /// #449: the backup's clock is a day ahead of the master's. By Unix
+    /// times, the master's newer copy looked older than the backup's;
+    /// by ages it is newer, and the backup stamps it by its own clock.
+    #[test]
+    fn copies_go_by_age_whatever_the_clocks_offset() {
+        let master = tempfile::tempdir().unwrap();
+        let url = "https://lists.example/y.txt";
+        let now = SystemTime::now();
+        let day = Duration::from_secs(86_400);
+        // The master fetched a minute ago, by its clock.
+        crate::kept::keep(
+            &cached(&master.path().join(CACHE_DIR), url),
+            b"203.0.113.9\n",
+            now - Duration::from_secs(60),
+        )
+        .unwrap();
+        // The backup's copy: an hour old by its clock, which reads a day
+        // ahead, so its Unix time is later than the master's newer copy.
+        let backup_have = now + day - Duration::from_secs(3600);
+        let have = backup_have
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let r = copy_for_peer(master.path(), url, Some(have), Some(3600));
+        assert!(r.entries.is_some(), "the master's minute-old copy is newer");
+        // Stamped by the backup's clock: a minute before its now.
+        let backup_now = now + day;
+        let at = crate::kept::fetched_ago(r.age.unwrap(), backup_now);
+        assert!(backup_now.duration_since(at).unwrap() < Duration::from_secs(70));
     }
 
     #[test]
@@ -942,7 +1011,7 @@ mod tests {
         std::fs::write(cached(&dir, "https://a.example/l"), "192.0.2.1/32\n").unwrap();
         let counts: BTreeMap<String, usize> = [("a".to_string(), 1)].into();
         let mut state: BTreeMap<String, State> = BTreeMap::new();
-        let ok = assess(&lists, &dir, &state, &counts);
+        let ok = assess(&lists, &dir, &state, &counts, true);
         assert_eq!(ok[0].level, Level::Ok, "{}", ok[0].message);
         assert!(
             ok[0].message.contains("a: 1 entries") && ok[0].message.contains("b: not fetched yet")
@@ -958,7 +1027,7 @@ mod tests {
                 ..State::default()
             },
         );
-        let bad = assess(&lists, &dir, &state, &counts);
+        let bad = assess(&lists, &dir, &state, &counts, true);
         assert_eq!(bad[0].level, Level::Degraded);
         assert!(
             bad[0].message.contains("b: never fetched (403 Forbidden)"),
@@ -975,9 +1044,12 @@ mod tests {
             },
         );
         state.remove("b");
-        assert_eq!(assess(&lists, &dir, &state, &counts)[0].level, Level::Ok);
+        assert_eq!(
+            assess(&lists, &dir, &state, &counts, true)[0].level,
+            Level::Ok
+        );
         state.get_mut("a").unwrap().load_failures.0 = 2;
-        let unloaded = assess(&lists, &dir, &state, &counts);
+        let unloaded = assess(&lists, &dir, &state, &counts, true);
         assert_eq!(unloaded[0].level, Level::Degraded);
         assert!(
             unloaded[0]

@@ -38,10 +38,7 @@ fn cached(dir: &Path, url: &str) -> PathBuf {
     dir.join(format!("{}.list", hex::encode(&h[..16])))
 }
 
-fn age(p: &Path) -> Option<Duration> {
-    let m = std::fs::metadata(p).ok()?.modified().ok()?;
-    Some(SystemTime::now().duration_since(m).unwrap_or_default())
-}
+use crate::kept::age;
 
 /// Each list the document's filters name, with the shortest `refresh` of
 /// the filters that name it.
@@ -393,6 +390,7 @@ fn assess(
     cache: &Path,
     failed: &BTreeMap<String, Failure>,
     full: Vec<String>,
+    clock_ready: bool,
 ) -> Vec<Check> {
     let mut stale = full;
     for (u, refresh) in wanted {
@@ -402,7 +400,8 @@ fn assess(
             .unwrap_or_default();
         match age(&cached(cache, u)) {
             None if failed.contains_key(u) => stale.push(format!("{u}: never fetched{why}")),
-            Some(a) if a.as_secs() > 3 * refresh => stale.push(format!(
+            // Not judged by a clock that may be wrong (#449).
+            Some(a) if clock_ready && a.as_secs() > 3 * refresh => stale.push(format!(
                 "{u}: last fetched {} h ago{why}",
                 a.as_secs() / 3600
             )),
@@ -425,6 +424,7 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
     // copies no filter names, since when (#444).
     let mut empty_held: BTreeSet<String> = BTreeSet::new();
     let mut retired: BTreeMap<PathBuf, Instant> = BTreeMap::new();
+    let mut clock = crate::kept::Clock::new();
     loop {
         let doc = with_core_raw(&core, &events, |c| c.active_document())
             .await
@@ -432,9 +432,13 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
             .flatten();
         let wanted = doc.as_ref().map(lists).unwrap_or_default();
         failed.retain(|u, _| wanted.contains_key(u));
+        let clock_ready = !wanted.is_empty() && clock.ready().await;
         for (u, refresh) in &wanted {
             let p = cached(&cache, u);
-            let due = age(&p).is_none_or(|a| a.as_secs() >= *refresh);
+            if clock_ready {
+                crate::kept::settle(&p, SystemTime::now());
+            }
+            let due = crate::kept::due(&p, Duration::from_secs(*refresh), clock_ready);
             let waiting = failed.get(u).is_some_and(|f| Instant::now() < f.next);
             if !due || waiting {
                 continue;
@@ -516,7 +520,7 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
             reload_resolver().await;
             let _ = events.send(json!({"type": "dns-filters"}));
         }
-        let checks = assess(&wanted, &cache, &failed, full);
+        let checks = assess(&wanted, &cache, &failed, full, clock_ready);
         let _ = with_core_raw(&core, &events, move |c| {
             c.set_named_checks("dns-filters", checks);
             Ok(())
@@ -654,7 +658,7 @@ mod tests {
         wanted.insert("https://l.example/b".to_string(), 3600);
         std::fs::write(cached(&tmp, "https://l.example/b"), "x.example\n").unwrap();
         // Not tried yet: nothing to say.
-        assert!(assess(&wanted, &tmp, &BTreeMap::new(), vec![]).is_empty());
+        assert!(assess(&wanted, &tmp, &BTreeMap::new(), vec![], true).is_empty());
         let mut failed = BTreeMap::new();
         failed.insert(
             "https://l.example/a".to_string(),
@@ -664,12 +668,27 @@ mod tests {
                 next: Instant::now(),
             },
         );
-        let c = assess(&wanted, &tmp, &failed, vec![]);
+        let c = assess(&wanted, &tmp, &failed, vec![], true);
         assert_eq!(c.len(), 1);
         assert_eq!(
             c[0].message,
             "https://l.example/a: never fetched (404 Not Found)"
         );
+        // A copy three refreshes old is stale, but only by a clock that
+        // can be trusted (#449).
+        failed.clear();
+        crate::kept::keep(
+            &cached(&tmp, "https://l.example/b"),
+            b"x.example\n",
+            SystemTime::now() - Duration::from_secs(4 * 3600),
+        )
+        .unwrap();
+        let c = assess(&wanted, &tmp, &failed, vec![], true);
+        assert!(
+            c[0].message
+                .starts_with("https://l.example/b: last fetched 4 h ago")
+        );
+        assert!(assess(&wanted, &tmp, &failed, vec![], false).is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
