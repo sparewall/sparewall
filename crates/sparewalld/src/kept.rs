@@ -100,11 +100,20 @@ pub fn fetched_ago(age: i64, now: SystemTime) -> SystemTime {
 
 /// Whether ages may be judged: once the clock is synchronised, or
 /// [`CLOCK_WAIT`] after start, whichever comes first; sticky after.
+/// How long a round waits for the host to say whether the clock is
+/// synchronised: a probe still running is waited on again next round,
+/// never started twice (review of #484).
+const PROBE_WAIT: Duration = Duration::from_secs(10);
+
+type Probe = tokio::task::JoinHandle<Option<bool>>;
+
 #[derive(Debug)]
 pub struct Clock {
     started: Instant,
     ready: bool,
     warned: bool,
+    probe: Option<Probe>,
+    probe_wait: Duration,
 }
 
 impl Clock {
@@ -113,6 +122,8 @@ impl Clock {
             started: Instant::now(),
             ready: false,
             warned: false,
+            probe: None,
+            probe_wait: PROBE_WAIT,
         }
     }
 
@@ -135,18 +146,36 @@ impl Clock {
         self.ready
     }
 
-    /// Ask the host, then [`Clock::update`].
+    /// Ask the host, for at most [`PROBE_WAIT`], then [`Clock::update`]:
+    /// a host that doesn't answer is "unknown", so the fallback after
+    /// [`CLOCK_WAIT`] still comes.
     pub async fn ready(&mut self) -> bool {
         if self.ready {
             return true;
         }
-        let synced =
-            tokio::task::spawn_blocking(|| crate::upgrade::host_run(&HostOp::ClockSynchronized))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .map(|out| out.trim() == "yes");
+        let probe = self.probe.get_or_insert_with(|| {
+            tokio::task::spawn_blocking(|| {
+                crate::upgrade::host_run(&HostOp::ClockSynchronized)
+                    .ok()
+                    .map(|out| out.trim() == "yes")
+            })
+        });
+        let synced = match tokio::time::timeout(self.probe_wait, probe).await {
+            Ok(done) => {
+                self.probe = None;
+                done.ok().flatten()
+            }
+            Err(_) => None,
+        };
         self.update(synced)
+    }
+
+    /// [`Clock::ready`] with a probe of the test's own.
+    #[cfg(test)]
+    async fn ready_with(&mut self, probe: impl FnOnce() -> Option<bool> + Send + 'static) -> bool {
+        self.probe
+            .get_or_insert_with(|| tokio::task::spawn_blocking(probe));
+        self.ready().await
     }
 }
 
@@ -228,7 +257,31 @@ mod tests {
             started: Instant::now() - CLOCK_WAIT,
             ready: false,
             warned: false,
+            probe: None,
+            probe_wait: PROBE_WAIT,
         };
         assert!(late.update(None));
+    }
+
+    /// Review of #484: a host that never answers doesn't hold the loop,
+    /// and the fallback still comes.
+    #[tokio::test]
+    async fn a_hung_probe_neither_blocks_nor_repeats() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let mut c = Clock::new();
+        c.probe_wait = Duration::from_millis(50);
+        let hung = move || {
+            let _ = rx.recv();
+            Some(true)
+        };
+        assert!(!c.ready_with(hung).await);
+        // Still running: waited on again, not started again.
+        assert!(c.probe.is_some());
+        c.started = Instant::now() - CLOCK_WAIT;
+        assert!(
+            c.ready_with(|| unreachable!("a second probe")).await,
+            "the fallback"
+        );
+        drop(tx);
     }
 }
