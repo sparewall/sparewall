@@ -570,6 +570,45 @@ mod tests {
         );
     }
 
+    /// `tc -s -j` from iproute2 7.0 on a tree as sparewalld builds the
+    /// WAN's: the default class and a device's class (`5343:3`, the tv's),
+    /// each with CAKE in diffserv4, after pings marked EF through the
+    /// device's class, held at its cap, and others through the default.
+    #[test]
+    fn reads_what_tc_reports() {
+        let d = doc();
+        assert_eq!(caps::capped(&d)[0].minor, 3);
+        let parse = |t: &str| serde_json::from_str::<Value>(t).unwrap();
+        let mut seen = BTreeMap::new();
+        seen.insert(
+            "wan".to_string(),
+            Link {
+                qdiscs: parse(include_str!("testdata/tc-caps-qdiscs.json")),
+                classes: parse(include_str!("testdata/tc-caps-classes.json")),
+            },
+        );
+        let text = render(&d, &seen);
+        let tv = "{network=\"wan\",direction=\"upload\",device=\"tv\"}";
+        for want in [
+            format!("sparewall_cap_bits_per_second{tv} 5000000\n"),
+            format!("sparewall_cap_sent_bytes_total{tv} 865200\n"),
+            format!("sparewall_cap_sent_packets_total{tv} 600\n"),
+            format!("sparewall_cap_overlimits_total{tv} 599\n"),
+            format!("sparewall_cap_drops_total{tv} 0\n"),
+            "sparewall_cake_sent_bytes_total{network=\"wan\",direction=\"upload\",device=\"tv\",tin=\"voice\"} 865200\n".into(),
+            "sparewall_cake_peak_delay_seconds{network=\"wan\",direction=\"upload\",device=\"tv\",tin=\"voice\"} 0.002415\n".into(),
+            "sparewall_cake_sent_bytes_total{network=\"wan\",direction=\"upload\",tin=\"best-effort\"} 26200\n".into(),
+        ] {
+            assert!(text.contains(&want), "no {want} in\n{text}");
+        }
+        // CAKE's own classes (its flows) aren't caps.
+        assert_eq!(text.matches("sparewall_cap_sent_bytes_total{").count(), 1);
+        assert_eq!(
+            class_bytes(&parse(include_str!("testdata/tc-caps-classes.json")))[&3],
+            865200
+        );
+    }
+
     #[test]
     fn an_idle_address_adds_no_series() {
         let mut v = sparewall_config::to_value(&doc());

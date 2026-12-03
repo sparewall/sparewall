@@ -1,0 +1,120 @@
+[
+ {
+  "class": "htb",
+  "handle": "5343:1",
+  "root": true,
+  "rate": 12500000,
+  "ceil": 12500000,
+  "burst": 1600,
+  "cburst": 1600,
+  "stats": {
+   "bytes": 891400,
+   "packets": 700,
+   "drops": 0,
+   "overlimits": 1,
+   "requeues": 0,
+   "backlog": 0,
+   "qlen": 0,
+   "lended": 479,
+   "borrowed": 0,
+   "giants": 0,
+   "tokens": 1672,
+   "ctokens": 1672
+  }
+ },
+ {
+  "class": "htb",
+  "handle": "5343:2",
+  "parent": "5343:1",
+  "leaf": "0x8003",
+  "prio": 0,
+  "rate": 6250000,
+  "ceil": 12500000,
+  "burst": 1600,
+  "cburst": 1600,
+  "stats": {
+   "bytes": 26200,
+   "packets": 100,
+   "drops": 0,
+   "overlimits": 0,
+   "requeues": 0,
+   "backlog": 0,
+   "qlen": 0,
+   "lended": 100,
+   "borrowed": 0,
+   "giants": 0,
+   "tokens": 3107,
+   "ctokens": 1672
+  }
+ },
+ {
+  "class": "htb",
+  "handle": "5343:3",
+  "parent": "5343:1",
+  "leaf": "0x8004",
+  "prio": 0,
+  "rate": 125000,
+  "ceil": 625000,
+  "burst": 1600,
+  "cburst": 1600,
+  "stats": {
+   "bytes": 865200,
+   "packets": 600,
+   "drops": 0,
+   "overlimits": 599,
+   "requeues": 0,
+   "backlog": 0,
+   "qlen": 0,
+   "lended": 121,
+   "borrowed": 479,
+   "giants": 0,
+   "tokens": -56276,
+   "ctokens": -36026
+  }
+ },
+ {
+  "class": "cake",
+  "handle": "8003:781",
+  "parent": "8003:",
+  "stats": {
+   "drops": 0,
+   "overlimits": 0,
+   "requeues": 0,
+   "backlog": 0,
+   "qlen": 0,
+   "deficit": 1252,
+   "count": 0,
+   "blue_prob": 0
+  }
+ },
+ {
+  "class": "cake",
+  "handle": "8003:7c1",
+  "parent": "8003:",
+  "stats": {
+   "drops": 0,
+   "overlimits": 0,
+   "requeues": 0,
+   "backlog": 0,
+   "qlen": 0,
+   "deficit": 1252,
+   "count": 0,
+   "blue_prob": 0
+  }
+ },
+ {
+  "class": "cake",
+  "handle": "8004:d48",
+  "parent": "8004:",
+  "stats": {
+   "drops": 0,
+   "overlimits": 0,
+   "requeues": 0,
+   "backlog": 0,
+   "qlen": 0,
+   "deficit": -717,
+   "count": 0,
+   "blue_prob": 0
+  }
+ }
+]
