@@ -639,6 +639,70 @@ async fn load_shared(
     Ok(raw.and_then(|b| serde_json::from_slice(&b).ok()))
 }
 
+/// What a round does with the shared record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Take {
+    /// Go by the record.
+    Record,
+    /// It was deleted: start afresh, stops and all.
+    Clear,
+    /// Keep what this node holds.
+    Keep,
+}
+
+/// How a node goes by the shared record, round to round (#451).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Sync {
+    /// A save failed: what this node holds is newer than the record, so
+    /// the record isn't read back over it, while this node still sends.
+    pub unsaved: bool,
+    /// The record has been seen (or saved): its deletion clears the state.
+    pub had_record: bool,
+    pub was_active: bool,
+}
+
+impl Sync {
+    /// The round's step, given whether this node sends now, whether it is
+    /// in a pair, and whether the record exists (`None`: unreadable).
+    /// Also whether to forget what this node's own file says it sent.
+    pub fn round(&mut self, active: bool, pair: bool, record: Option<bool>) -> (Take, bool) {
+        // No longer the one that sends: the record is the master's, and
+        // what this node failed to save is behind it (review of #486).
+        if !active {
+            self.unsaved = false;
+        }
+        let take = if self.unsaved {
+            Take::Keep
+        } else {
+            match record {
+                Some(true) => {
+                    self.had_record = true;
+                    Take::Record
+                }
+                Some(false) if self.had_record => {
+                    self.had_record = false;
+                    Take::Clear
+                }
+                _ => Take::Keep,
+            }
+        };
+        // Taking over with no record yet, only this node's own file from
+        // before #451: the peer may have sent since, so what the file
+        // says was sent counts for nothing (review of #486).
+        let forget = active && !self.was_active && pair && !self.had_record;
+        self.was_active = active;
+        (take, forget)
+    }
+
+    /// After a save.
+    pub fn saved(&mut self, ok: bool) {
+        self.unsaved = !ok;
+        if ok {
+            self.had_record = true;
+        }
+    }
+}
+
 async fn save_shared(
     core: &Core,
     events: &broadcast::Sender<Value>,
@@ -750,36 +814,11 @@ pub async fn ddns_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair,
         Ok(Some(k)) => k,
         _ => load(&path),
     };
-    // Whether the record has been seen: once it has, its deletion clears
-    // the state (every stop with it) rather than leave what's in memory.
-    let mut had_record = matches!(load_shared(&core, &events).await, Ok(Some(_)));
-    // A save that failed: what this node holds is newer than the record,
-    // so it isn't read back over until a save works.
-    let mut unsaved = false;
+    let mut sync = Sync::default();
     let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
     let mut discovered: BTreeMap<String, (Instant, Result<Ipv4Addr, String>)> = BTreeMap::new();
     let mut rx = events.subscribe();
     loop {
-        // The record as it is now: the peer's, when it has been the
-        // master, or this node's own last save.
-        if !unsaved {
-            match load_shared(&core, &events).await {
-                Ok(Some(k)) => {
-                    sent = k.sent;
-                    stopped = k.stopped;
-                    had_record = true;
-                }
-                // Deleted (`sparewall secret delete ddns-state`): start
-                // afresh, stops and all.
-                Ok(None) if had_record => {
-                    tracing::info!("the dynamic DNS state was deleted: every entry starts afresh");
-                    sent.clear();
-                    stopped.clear();
-                    had_record = false;
-                }
-                _ => {}
-            }
-        }
         let got = with_core_raw(&core, &events, |c| {
             let doc = c.active_document()?;
             let links = if doc
@@ -799,12 +838,6 @@ pub async fn ddns_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair,
             .and_then(|d| d.dns.as_ref())
             .map(|d| d.dynamic.clone())
             .unwrap_or_default();
-        entries.retain(|k, _| wanted.contains_key(k));
-        let before = sent.len();
-        sent.retain(|k, _| wanted.contains_key(k));
-        let before_stopped = stopped.len();
-        stopped.retain(|k, _| wanted.contains_key(k));
-        let mut dirty = sent.len() != before || stopped.len() != before_stopped;
         let active = doc.as_ref().is_some_and(|d| !d.is_pair())
             || pair
                 .lock()
@@ -812,6 +845,36 @@ pub async fn ddns_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair,
                 .role
                 .as_deref()
                 == Some("MASTER");
+        // The record as it is now: the peer's, when it has been the
+        // master, or this node's own last save.
+        let record = load_shared(&core, &events).await;
+        let exists = match &record {
+            Ok(r) => Some(r.is_some()),
+            Err(_) => None,
+        };
+        let in_pair = doc.as_ref().is_some_and(Document::is_pair);
+        let (take, forget) = sync.round(active, in_pair, exists);
+        match (take, record) {
+            (Take::Record, Ok(Some(k))) => {
+                sent = k.sent;
+                stopped = k.stopped;
+            }
+            (Take::Clear, _) => {
+                tracing::info!("the dynamic DNS state was deleted: every entry starts afresh");
+                sent.clear();
+                stopped.clear();
+            }
+            _ => {}
+        }
+        if forget {
+            sent.clear();
+        }
+        entries.retain(|k, _| wanted.contains_key(k));
+        let before = sent.len();
+        sent.retain(|k, _| wanted.contains_key(k));
+        let before_stopped = stopped.len();
+        stopped.retain(|k, _| wanted.contains_key(k));
+        let mut dirty = sent.len() != before || stopped.len() != before_stopped || forget;
         let mut problems: Vec<String> = Vec::new();
         let mut shown = serde_json::Map::new();
         for (e, x) in &wanted {
@@ -1000,22 +1063,21 @@ pub async fn ddns_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair,
             );
         }
         // Only the node that sends saves: the backup goes by the record.
-        if (dirty || unsaved) && active {
+        if (dirty || sync.unsaved) && active {
             let kept = Kept {
                 sent: sent.clone(),
                 stopped: stopped.clone(),
             };
             match save_shared(&core, &events, &kept).await {
                 Ok(()) => {
-                    unsaved = false;
-                    had_record = true;
+                    sync.saved(true);
                     // Carried over: this node's own file is no longer read.
                     if path.exists() {
                         let _ = std::fs::remove_file(&path);
                     }
                 }
                 Err(err) => {
-                    unsaved = true;
+                    sync.saved(false);
                     tracing::warn!(error = %err, "cannot keep what dynamic DNS last sent");
                 }
             }
@@ -1124,6 +1186,43 @@ mod tests {
         let file = dir.path().join(STATE_FILE);
         std::fs::write(&file, serde_json::to_vec(&kept).unwrap()).unwrap();
         assert_eq!(load(&file), kept);
+    }
+
+    /// Review of #486: a save that failed stops counting once the node
+    /// is demoted, so at failback it goes by the peer's newer record.
+    #[test]
+    fn unsaved_state_yields_to_the_record_after_a_demotion() {
+        let mut s = Sync::default();
+        assert_eq!(s.round(true, true, Some(true)), (Take::Record, false));
+        s.saved(false);
+        // Still the master: its own state is the newer.
+        assert_eq!(s.round(true, true, Some(true)).0, Take::Keep);
+        // Demoted: the peer's record from now on.
+        assert_eq!(s.round(false, true, Some(true)).0, Take::Record);
+        assert!(!s.unsaved);
+        // Back as the master: the record, as the peer left it.
+        assert_eq!(s.round(true, true, Some(true)), (Take::Record, false));
+    }
+
+    /// Review of #486: taking over with only its own file from before
+    /// #451, a node doesn't trust what the file says was sent.
+    #[test]
+    fn a_takeover_without_a_record_forgets_what_its_file_said() {
+        let mut s = Sync::default();
+        assert_eq!(s.round(false, true, Some(false)), (Take::Keep, false));
+        assert_eq!(s.round(true, true, Some(false)), (Take::Keep, true));
+        // Still the master: once.
+        assert_eq!(s.round(true, true, Some(false)), (Take::Keep, false));
+        // Standalone, or with a record: nothing to forget.
+        let mut alone = Sync::default();
+        assert!(!alone.round(true, false, Some(false)).1);
+        let mut with = Sync::default();
+        with.round(false, true, Some(true));
+        assert_eq!(with.round(true, true, Some(true)), (Take::Record, false));
+        // A record deleted clears the state; unreadable keeps it.
+        assert_eq!(with.round(true, true, None).0, Take::Keep);
+        assert_eq!(with.round(true, true, Some(false)).0, Take::Clear);
+        assert_eq!(with.round(true, true, Some(false)).0, Take::Keep);
     }
 
     /// Answers from a script, keeping each request.
