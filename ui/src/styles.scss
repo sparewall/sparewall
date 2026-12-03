@@ -171,6 +171,33 @@ h1 {
   }
 }
 
+// A field whose only messages are the node's warnings (#375): drawn in
+// the warning colour, not as an error. [WarningFields] marks it.
+.sw-warning {
+  --mat-form-field-error-text-color: var(--sw-degraded);
+  --mat-form-field-error-trailing-icon-color: var(--sw-degraded);
+  --mat-form-field-error-hover-trailing-icon-color: var(--sw-degraded);
+  --mat-form-field-error-focus-trailing-icon-color: var(--sw-degraded);
+  --mat-form-field-outlined-error-caret-color: var(--sw-degraded);
+  --mat-form-field-outlined-error-outline-color: var(--sw-degraded);
+  --mat-form-field-outlined-error-hover-outline-color: var(--sw-degraded);
+  --mat-form-field-outlined-error-focus-outline-color: var(--sw-degraded);
+  --mat-form-field-outlined-error-label-text-color: var(--sw-degraded);
+  --mat-form-field-outlined-error-hover-label-text-color: var(--sw-degraded);
+  --mat-form-field-outlined-error-focus-label-text-color: var(--sw-degraded);
+  --mat-form-field-filled-error-caret-color: var(--sw-degraded);
+  --mat-form-field-filled-error-active-indicator-color: var(--sw-degraded);
+  --mat-form-field-filled-error-hover-active-indicator-color: var(--sw-degraded);
+  --mat-form-field-filled-error-focus-active-indicator-color: var(--sw-degraded);
+  --mat-form-field-filled-error-label-text-color: var(--sw-degraded);
+  --mat-form-field-filled-error-hover-label-text-color: var(--sw-degraded);
+  --mat-form-field-filled-error-focus-label-text-color: var(--sw-degraded);
+
+  &.boolean-control mat-error {
+    color: var(--sw-degraded);
+  }
+}
+
 // The status page's cards, its own and those its components draw (the
 // Backups, Pair and History cards), alike.
 app-status {

@@ -15,13 +15,20 @@
     }
     <mat-accordion multi>
       @for (name of names; track name) {
-        <mat-expansion-panel [expanded]="faulty.has(name)" [attr.data-entry]="name">
+        <mat-expansion-panel
+          [expanded]="faulty.has(name) || warned.has(name)"
+          [attr.data-entry]="name"
+        >
           <mat-expansion-panel-header>
             <mat-panel-title>
               {{ name }}
               @if (faulty.has(name)) {
                 <mat-icon class="faulty" aria-label="Has a setting the node refused"
                   >error</mat-icon
+                >
+              } @else if (warned.has(name)) {
+                <mat-icon class="warned" aria-label="Has a setting the node warns about"
+                  >warning</mat-icon
                 >
               }
             </mat-panel-title>

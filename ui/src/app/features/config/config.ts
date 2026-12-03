@@ -19,11 +19,13 @@ import { ErrorObject } from 'ajv';
 
 import { SectionLayout } from '../../shared/section-layout';
 import { Setting, search, sectionGroups, settingPlace, settings } from './config-sections';
+import { FieldIssue } from './config-changes';
 import { Document, DraftPage } from './draft-page';
 import { ExportMenu } from '../../shared/export-menu';
 import { fieldLabel } from './layout';
 import { noEvalAjv } from './no-eval-ajv';
 import { configRenderers } from './renderers';
+import { WARNING_KEYWORD, WARNING_PREFIX, WarningFields } from './warning-fields';
 
 /**
  * The configuration as forms built from its schema, one section at a time
@@ -41,6 +43,7 @@ import { configRenderers } from './renderers';
     MatInputModule,
     MatListModule,
     SectionLayout,
+    WarningFields,
   ],
   templateUrl: './config.html',
   styleUrl: './config.scss',
@@ -53,6 +56,8 @@ export class Config extends DraftPage {
   readonly section = input<string>();
   /** A setting to bring into view, from a search result (`?find=a.b`). */
   readonly find = input<string>();
+
+  protected override readonly showsPlaces = true;
 
   protected readonly ajv = noEvalAjv;
   /** Each field's description under it: they say what a left-out field means. */
@@ -75,20 +80,28 @@ export class Config extends DraftPage {
     );
   });
 
-  /** The node's reasons as JSON Forms errors, so each shows on its field (#305). */
-  protected readonly fieldErrors = computed((): ErrorObject[] =>
-    this.issues().map((i) => ({
-      instancePath: i.pointer,
-      schemaPath: '',
-      keyword: 'sparewall',
-      params: {},
-      message: i.message,
-    })),
-  );
+  /**
+   * The node's reasons as JSON Forms errors, so each shows on its field
+   * (#305); its warnings too, marked as such (#375), which the form draws
+   * in the warning style ([WarningFields]).
+   */
+  protected readonly fieldErrors = computed((): ErrorObject[] => [
+    ...this.issues().map((i) => fieldError(i, 'sparewall', i.message)),
+    ...this.warnings().map((w) => fieldError(w, WARNING_KEYWORD, `${WARNING_PREFIX}${w.message}`)),
+  ]);
   /** Sections holding a field the node refused. */
   protected readonly flaggedSections = computed(
     () => new Set(this.issues().map((i) => sectionOf(i.pointer))),
   );
+  /** Sections holding a field a warning concerns, and none refused. */
+  protected readonly warnedSections = computed(() => {
+    const flagged = this.flaggedSections();
+    return new Set(
+      this.warnings()
+        .map((w) => sectionOf(w.pointer))
+        .filter((s) => !flagged.has(s)),
+    );
+  });
 
   /** Sections whose draft differs from the active document. */
   protected readonly editedSections = computed(() => {
@@ -122,6 +135,14 @@ export class Config extends DraftPage {
       target.classList.add('found');
       setTimeout(() => target.classList.remove('found'), 2000);
     });
+  }
+
+  /** A warning's place: its section, and the field brought into view. */
+  protected override showPlace(pointer: string): void {
+    const [section, ...rest] = segmentsOf(pointer);
+    // Entry names and list indexes aren't labels on the page: the keys are.
+    const find = rest.filter((k) => !/^\d+$/.test(k)).join('.');
+    void this.nav.navigate(['/config', section], { queryParams: find ? { find } : {} });
   }
 
   protected edited(data: Document): void {
@@ -162,5 +183,17 @@ export class Config extends DraftPage {
 
 /** The top-level section a JSON Pointer is in: `/networks/lan/mtu` → `networks`. */
 export function sectionOf(pointer: string): string {
-  return (pointer.split('/')[1] ?? '').replace(/~1/g, '/').replace(/~0/g, '~');
+  return segmentsOf(pointer)[0] ?? '';
+}
+
+/** A JSON Pointer's segments, unescaped: `/a~1b/c` → `['a/b', 'c']`. */
+export function segmentsOf(pointer: string): string[] {
+  return pointer
+    .split('/')
+    .slice(1)
+    .map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
+}
+
+function fieldError(i: FieldIssue, keyword: string, message: string): ErrorObject {
+  return { instancePath: i.pointer, schemaPath: '', keyword, params: {}, message };
 }
