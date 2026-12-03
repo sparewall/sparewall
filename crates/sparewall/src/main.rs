@@ -1777,7 +1777,14 @@ impl App {
                 strict,
                 cmd: None,
             } => {
-                let h = self.conn().await?.health(Some(verbose)).await??;
+                // Structured output always carries the checks: -v is for
+                // the text alone (#470).
+                let structured = matches!(self.output, Some(Output::Json) | Some(Output::Yaml));
+                let h = self
+                    .conn()
+                    .await?
+                    .health(Some(verbose || structured))
+                    .await??;
                 match self.output {
                     Some(Output::Json) | Some(Output::Yaml) => {
                         print_value(&serde_json::to_value(&h).unwrap_or_default(), self.output)

@@ -121,6 +121,31 @@ fn apply_set_get_rollback() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("No change"));
 }
 
+/// #470: `health -o json` (or yaml) always carries the checks, `-v` or
+/// not; the text gives them only with `-v`.
+#[test]
+fn structured_health_has_its_checks() {
+    let Some(d) = start() else { return };
+    ok(&d, &["apply", "-f", &example(), "--confirm", "0"]);
+    for args in [
+        &["health", "-o", "json"][..],
+        &["health", "-o", "json", "-v"],
+    ] {
+        // Its exit code follows the level, which the fake system sets.
+        let o = sw(&d, args);
+        let h: serde_json::Value = serde_json::from_slice(&o.stdout)
+            .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&o.stderr)));
+        assert!(
+            h["checks"].as_array().is_some_and(|c| !c.is_empty()),
+            "{args:?}: {h}"
+        );
+    }
+    let y = String::from_utf8(sw(&d, &["health", "-o", "yaml"]).stdout).unwrap();
+    assert!(y.contains("checks:") && !y.contains("checks: null"), "{y}");
+    let text = String::from_utf8(sw(&d, &["health"]).stdout).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+}
+
 /// With `SPAREWALL_TOKEN`, the CLI works through the restricted socket
 /// with the token's role (#11).
 #[test]
