@@ -493,10 +493,61 @@ pub struct Backoff {
     pub key: String,
 }
 
+/// The secrets a certificate's settings name (`secret:<name>`): its
+/// credentials, TSIG key, external account binding.
+pub fn secret_refs(cert: &Certificate) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                if let Some(n) = s.strip_prefix("secret:") {
+                    out.push(n.to_string());
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&serde_json::to_value(cert).unwrap_or_default(), &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// A certificate's settings, as a back-off's key: a change to its names,
-/// its CA or its DNS provider starts again.
-pub fn settings_key(cert: &Certificate) -> String {
-    hex::encode(Sha256::digest(serde_json::to_vec(cert).unwrap_or_default()))
+/// its CA or its DNS provider starts again, and so does a new version of
+/// a secret it names (`versions`, by name): new credentials after an
+/// authentication failure are tried at once (review of #485). Only the
+/// versions count, never a secret's value.
+pub fn settings_key(cert: &Certificate, versions: &[(String, u64)]) -> String {
+    let mut h = Sha256::new();
+    h.update(serde_json::to_vec(cert).unwrap_or_default());
+    for (n, v) in versions {
+        h.update(format!("\0{n}={v}").as_bytes());
+    }
+    hex::encode(h.finalize())
+}
+
+/// [`settings_key`], with the versions of its secrets as stored now.
+async fn settings_key_now(
+    core: &Core,
+    events: &broadcast::Sender<Value>,
+    cert: &Certificate,
+) -> String {
+    let refs = secret_refs(cert);
+    let versions = with_core_raw(core, events, move |c| {
+        Ok(refs
+            .into_iter()
+            .map(|n| {
+                let v = c.secret_info(&n).ok().flatten().map_or(0, |i| i.version);
+                (n, v)
+            })
+            .collect::<Vec<_>>())
+    })
+    .await
+    .unwrap_or_default();
+    settings_key(cert, &versions)
 }
 
 /// When the CA says a limit lifts, from its problem's text: Let's
@@ -577,11 +628,16 @@ pub enum Step {
 }
 
 /// The step for a certificate: `pending`, one issued but not stored;
-/// `needs`, the stored one is missing, due or for other names.
+/// `needs`, the stored one is missing, due or for other names. Only the
+/// active node stores or orders: a node no longer the master drops what
+/// it holds, which the master's certificate would replace (review of
+/// #485).
 pub fn step(pending: bool, needs: bool, active: bool, backoff: Option<&Backoff>, now: i64) -> Step {
-    if pending {
+    if !active {
+        Step::Nothing
+    } else if pending {
         Step::Store
-    } else if !needs || !active {
+    } else if !needs {
         Step::Nothing
     } else if backoff.is_some_and(|b| now < b.next) {
         Step::Wait
@@ -590,9 +646,12 @@ pub fn step(pending: bool, needs: bool, active: bool, backoff: Option<&Backoff>,
     }
 }
 
-/// Certificates issued but not yet stored, by name: stored again each
-/// round, and served meanwhile, never ordered again (#450).
-pub type Pending = std::collections::BTreeMap<String, Issued>;
+/// Certificates issued but not yet stored, by name, with the settings key
+/// they were issued for: stored again each round while those settings
+/// hold, and served meanwhile, never ordered again (#450). Only in
+/// memory, as it holds the private key; a storage failure also keeps a
+/// back-off on disk, so a restart that loses it doesn't order at once.
+pub type Pending = std::collections::BTreeMap<String, (String, Issued)>;
 
 /// Keep certificates issued and the management listener serving the
 /// right one. Runs every fifteen minutes.
@@ -637,16 +696,22 @@ async fn once(
         .await
         .ok();
     let mut problems = Vec::new();
-    pending.retain(|n, i| {
-        t.certificates
-            .get(n)
-            .is_some_and(|c| c.acme.is_some() && c.names == i.names)
-    });
+    pending.retain(|n, _| t.certificates.get(n).is_some_and(|c| c.acme.is_some()));
+    if !active && !pending.is_empty() {
+        tracing::info!(
+            "no longer the master: dropping certificates not yet stored; the master's replace them"
+        );
+        pending.clear();
+    }
     for (name, cert) in &t.certificates {
         if cert.acme.is_none() {
             continue;
         }
-        let key = settings_key(cert);
+        let key = settings_key_now(core, events, cert).await;
+        if pending.get(name).is_some_and(|(k, _)| *k != key) {
+            tracing::info!(certificate = %name, "settings changed: dropping the certificate not yet stored");
+            pending.remove(name);
+        }
         let backoff = root.as_deref().and_then(|r| load_backoff(r, name, &key));
         let have = match stored_or_why(core, events, name).await {
             Ok(h) => h,
@@ -665,7 +730,7 @@ async fn once(
             backoff.as_ref(),
             now,
         ) {
-            Step::Store => pending.remove(name),
+            Step::Store => pending.remove(name).map(|(_, i)| i),
             Step::Order => match issue(core, events, name, cert).await {
                 Ok(i) => {
                     tracing::info!(certificate = %name, not_after = i.not_after, "issued certificate");
@@ -720,13 +785,23 @@ async fn once(
                 Err(e) => {
                     tracing::warn!(certificate = %name, error = %e, "cannot store the issued certificate; trying again next round");
                     problems.push(format!("{name}: issued, but cannot be stored: {e}"));
-                    pending.insert(name.clone(), i);
+                    // Should this process lose it (a restart), the next
+                    // order still waits (review of #485).
+                    if let Some(r) = &root {
+                        let why = format!("issued, but couldn't be stored: {e}");
+                        save_backoff(
+                            r,
+                            name,
+                            Some(&next_backoff(backoff.as_ref(), &why, &key, now)),
+                        );
+                    }
+                    pending.insert(name.clone(), (key.clone(), i));
                 }
             }
         }
         if let Some(i) = pending
             .get(name)
-            .cloned()
+            .map(|(_, i)| i.clone())
             .or(stored(core, events, name).await)
         {
             if i.not_after <= now {
@@ -747,7 +822,7 @@ async fn once(
     match mgmt {
         Some(m) => match pending
             .get(m.as_str())
-            .cloned()
+            .map(|(_, i)| i.clone())
             .or(stored(core, events, m).await)
             .filter(|i| i.not_after > now)
         {
@@ -848,7 +923,9 @@ mod tests {
             key: "k".into(),
         };
         assert_eq!(step(true, true, true, Some(&b), now), Step::Store);
-        assert_eq!(step(true, false, false, None, now), Step::Store);
+        assert_eq!(step(true, false, true, None, now), Step::Store);
+        // No longer the master: never stores what it holds.
+        assert_eq!(step(true, false, false, None, now), Step::Nothing);
         assert_eq!(step(false, true, true, None, now), Step::Order);
         assert_eq!(step(false, true, true, Some(&b), now), Step::Wait);
         assert_eq!(step(false, true, true, Some(&b), now + 60), Step::Order);
@@ -858,19 +935,38 @@ mod tests {
 
     #[test]
     fn a_settings_change_is_another_key() {
-        let c = |names: Value| -> Certificate {
+        let c = |names: Value, directory: &str| -> Certificate {
             serde_json::from_value(serde_json::json!({
                 "names": names,
-                "acme": {"directory": "https://acme.example/dir", "email": "ops@example.com"}
+                "acme": {"directory": directory, "email": "ops@example.com",
+                         "dns": {"provider": "cloudflare", "credentials": "secret:cf-token"}}
             }))
             .unwrap()
         };
-        let a = c(serde_json::json!(["fw.example.com"]));
-        assert_eq!(settings_key(&a), settings_key(&a.clone()));
-        assert_ne!(
-            settings_key(&a),
-            settings_key(&c(serde_json::json!(["vpn.example.com"])))
+        let a = c(
+            serde_json::json!(["fw.example.com"]),
+            "https://acme.example/dir",
         );
+        assert_eq!(secret_refs(&a), ["cf-token"]);
+        let v1 = [("cf-token".to_string(), 1)];
+        assert_eq!(settings_key(&a, &v1), settings_key(&a.clone(), &v1));
+        // Other names, another CA (staging to production), a new version
+        // of its credentials: each another key.
+        let b = c(
+            serde_json::json!(["vpn.example.com"]),
+            "https://acme.example/dir",
+        );
+        let d = c(
+            serde_json::json!(["fw.example.com"]),
+            "https://acme.example/prod",
+        );
+        for other in [
+            settings_key(&b, &v1),
+            settings_key(&d, &v1),
+            settings_key(&a, &[("cf-token".to_string(), 2)]),
+        ] {
+            assert_ne!(settings_key(&a, &v1), other);
+        }
     }
 
     /// A coordinator with no configuration, for issuing certificates.
