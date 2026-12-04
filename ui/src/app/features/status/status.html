@@ -231,8 +231,9 @@
             @for (s of schedules(); track s[0]) {
               <dt>
                 {{ s[0] }}
-                <span [class]="s[1].on ? 'on' : 'off'">{{ s[1].on ? 'on' : 'off' }}</span>
-                <span class="detail">until {{ wallTime(s[1].until) }}</span>
+                <span [class]="s[1].on ? 'on' : 'off'">{{
+                  s[1].on ? 'on' : 'off'
+                }}</span>&ngsp;<span class="detail">until {{ wallTime(s[1].until) }}</span>
               </dt>
               <dd>{{ s[1].rules.join(', ') }}</dd>
             }
