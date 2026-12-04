@@ -249,6 +249,12 @@ describe('Status, schedules (#331)', () => {
       'until Tue 07:00',
       'until Tue 16:00',
     ]);
+    // The whole line, as read: a space between the state and "until"
+    // (#492: Angular drops whitespace-only text between elements).
+    expect(dts.map((d) => words(d))).toEqual([
+      'bedtime on until Tue 07:00',
+      'homework off until Tue 16:00',
+    ]);
     expect([...card.querySelectorAll('dd')].map(words)).toEqual([
       'kids->wan:bedtime, kids->wan:late-ok',
       'kids->wan:games',
