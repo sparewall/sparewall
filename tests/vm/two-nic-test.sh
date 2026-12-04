@@ -953,6 +953,25 @@ jq -e '.[] | select(.name == "laptop") | .cap_down == 4000000 and .cap_up == 200
        and .rate_down > 2500000 and .rate_down < 5000000' devices.json >/dev/null \
     || fail "sparewall devices doesn't show the laptop's rate against its cap: $(jq -c '.[] | select(.name == "laptop")' devices.json)"
 echo "the laptop's download rate as shown: $(jq '.[] | select(.name == "laptop") | .rate_down' devices.json) bit/s of 4000000"
+# A new rate for a cap that's there (#491): the same classes, set in
+# place, as the kernel shows them, with the queues kept (the same
+# handles) and the shaping check ok.
+leaf() { at fw1 "tc qdisc show dev $1 parent $2" | awk '{print $2, $3}'; }
+shaping_fine() { at fw1 'sudo sparewall health -v' | grep -qE '^ *shaping +ok'; }
+before_down=$(leaf lan0 5343:3) before_up=$(leaf wan0 5343:3)
+jq -n --arg m "$cmac" '{devices: {laptop: {mac: [$m], cap: {down: "3mbit", up: "1mbit"}}}}' \
+    | at fw1 'cat > /tmp/caps.json'
+at fw1 'sudo sparewall merge -f /tmp/caps.json --confirm 0' >/dev/null
+recapped() {
+    at fw1 'tc class show dev lan0' | grep -q 'class htb 5343:3 parent 5343:1 .*ceil 3Mbit' \
+        && at fw1 'tc class show dev wan0' | grep -q 'class htb 5343:3 parent 5343:1 .*ceil 1Mbit'
+}
+wait_for 60 "the laptop's classes at its new cap" recapped
+sleep 15 # more than a round: a failing tree would have said so by now
+shaping_fine || fail "the shaping check after a cap's new rate: $(at fw1 'sudo sparewall health -v' | grep shaping)
+$(at fw1 'sudo journalctl -u sparewalld -g shaping --no-pager -n 10' 2>&1)"
+[ "$(leaf lan0 5343:3)" = "$before_down" ] && [ "$(leaf wan0 5343:3)" = "$before_up" ] \
+    || fail "the laptop's queues were rebuilt, not changed in place: $before_down -> $(leaf lan0 5343:3), $before_up -> $(leaf wan0 5343:3)"
 # A network's cap, for each address in its pool: the client, by its lease,
 # with no device named.
 jq -n '{devices: null, networks: {lan: {device_cap: {down: "3mbit"}}}}' | at fw1 'cat > /tmp/caps.json'
@@ -983,6 +1002,18 @@ m=$(metrics) || fail "/metrics refused a monitor token"
     && [ "$(sample "$m" "sparewall_cap_sent_bytes_total{$addr}")" -gt 2600000 ] \
     || fail "the client's address's class in /metrics: $(printf '%s\n' "$m" | grep '^sparewall_cap' | head -20)"
 tree wan0 && fail "a download-only cap left a tree on the WAN"
+# A new rate for the network's cap (#491): each address's fq_codel queue
+# (flows 64, which can't be changed) kept, the classes at the new rate.
+before=$(leaf lan0 "$cls")
+jq -n '{networks: {lan: {device_cap: {down: "2mbit"}}}}' | at fw1 'cat > /tmp/caps.json'
+at fw1 'sudo sparewall merge -f /tmp/caps.json --confirm 0' >/dev/null
+recapped() { at fw1 'tc class show dev lan0' | grep -q "class htb $cls parent 5343:1 .*ceil 2Mbit"; }
+wait_for 60 "the client's address's class at the network's new cap" recapped
+sleep 15
+shaping_fine || fail "the shaping check after the network cap's new rate: $(at fw1 'sudo sparewall health -v' | grep shaping)
+$(at fw1 'sudo journalctl -u sparewalld -g shaping --no-pager -n 10' 2>&1)"
+[ "$(leaf lan0 "$cls")" = "$before" ] \
+    || fail "the address's queue was rebuilt, not changed in place: $before -> $(leaf lan0 "$cls")"
 # Removed, the trees go.
 jq -n '{networks: {wan: {cake: null}, lan: {device_cap: null}}, policy: {"lan->wan": {rules: {calls: null}}}}' \
     | at fw1 'cat > /tmp/caps.json'
