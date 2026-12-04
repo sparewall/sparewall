@@ -159,11 +159,39 @@ pub fn tree_steps(want: &Wanted, seen: &Seen, changed: &[String]) -> Vec<TreeSte
             out.push(TreeStep {
                 link: b.link.clone(),
                 rebuild,
-                lines: b.lines.clone(),
+                lines: if there && !rebuild {
+                    in_place(b, &shape)
+                } else {
+                    b.lines.clone()
+                },
             });
         }
     }
     out
+}
+
+/// A build's lines for a tree already there with its classes (#491): set
+/// in place, its queues and counters kept. Without the root `qdisc
+/// replace`, which the kernel takes as a change of the HTB root that HTB
+/// refuses ("Change operation not supported"), and without an fq_codel
+/// queue's where one is already there: it refuses a change of `flows`
+/// ("Invalid argument"), and its settings never change for a class. The
+/// classes' rates, and CAKE's settings, change in place.
+pub fn in_place(b: &caps::Build, shape: &Shape) -> Vec<String> {
+    let root = format!("qdisc replace dev {} root ", b.link);
+    let kept: Vec<String> = b
+        .leaves
+        .iter()
+        .filter(|(m, kind)| {
+            *kind == "fq_codel" && shape.leaves.get(m).map(String::as_str) == Some("fq_codel")
+        })
+        .map(|(m, _)| format!("qdisc replace dev {} parent {} ", b.link, caps::classid(*m)))
+        .collect();
+    b.lines
+        .iter()
+        .filter(|l| !l.starts_with(&root) && !kept.iter().any(|k| l.starts_with(k)))
+        .cloned()
+        .collect()
 }
 
 /// The links whose tree isn't as built.
@@ -550,10 +578,10 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
                         }
                     }
                     let trees = tree_steps(want, &before, &rebuilt);
+                    // Each link's tree is its own: one that fails doesn't
+                    // stop the others (#491).
+                    let trees = if error.is_some() { vec![] } else { trees };
                     for t in &trees {
-                        if error.is_some() {
-                            break;
-                        }
                         if t.rebuild {
                             // Its classes aren't the tree's: from nothing.
                             let del = ["tc", "qdisc", "del", "dev", &t.link, "root", "handle"];
@@ -573,7 +601,7 @@ pub async fn shaping_loop(core: Core, events: broadcast::Sender<Value>) {
                             .collect();
                         if let Err(e) = run_with(&batch, Some(t.lines.join("\n") + "\n")).await {
                             tracing::warn!("couldn't set the caps' tree on {}: {e}", t.link);
-                            error = Some(e);
+                            error.get_or_insert(e);
                         }
                     }
                     // After a failure nothing counts as set: a batch that
@@ -758,6 +786,68 @@ mod tests {
         let t = tree_steps(&w, &Seen::default(), &[]);
         assert!(!t[0].rebuild);
         assert_eq!(t[0].lines, build().lines);
+    }
+
+    /// #491: a tree already there with its classes is set in place: no
+    /// root `qdisc replace` (HTB refuses it as a change), and no fq_codel
+    /// queue's line where one is there (it refuses a change of flows);
+    /// classes and CAKE queues are set again, with their new rates.
+    #[test]
+    fn a_tree_there_is_set_in_place() {
+        let b = caps::Build {
+            link: "guests".into(),
+            lines: vec![
+                "qdisc replace dev guests root handle 5343: htb default 2".into(),
+                "class replace dev guests parent 5343: classid 5343:1 htb rate 400000000bit ceil 400000000bit quantum 50000".into(),
+                "class replace dev guests parent 5343:1 classid 5343:2 htb rate 1000000bit ceil 400000000bit quantum 1514".into(),
+                "qdisc replace dev guests parent 5343:2 fq_codel".into(),
+                "class replace dev guests parent 5343:1 classid 5343:3 htb rate 1000000bit ceil 5000000bit quantum 1514".into(),
+                "qdisc replace dev guests parent 5343:3 cake unlimited flows diffserv4".into(),
+                "class replace dev guests parent 5343:1 classid 5343:4 htb rate 1000000bit ceil 5000000bit quantum 1514".into(),
+                "qdisc replace dev guests parent 5343:4 fq_codel flows 64".into(),
+            ],
+            classes: [(1, 0), (2, 1), (3, 1), (4, 1)].into_iter().collect(),
+            leaves: [(2, "fq_codel"), (3, "cake"), (4, "fq_codel")]
+                .into_iter()
+                .map(|(m, k)| (m, k.to_string()))
+                .collect(),
+        };
+        let mut w = want(false, false);
+        w.builds = vec![b.clone()];
+        w.trees = vec!["guests".into()];
+        let shape = Shape {
+            classes: b.classes.clone(),
+            leaves: b.leaves.clone(),
+        };
+        let seen = Seen {
+            trees: vec!["guests".into()],
+            shapes: [("guests".to_string(), shape.clone())]
+                .into_iter()
+                .collect(),
+            ..Seen::default()
+        };
+        // A rate changed: the same classes, so in place.
+        let t = tree_steps(&w, &seen, &["guests".into()]);
+        assert!(!t[0].rebuild);
+        assert_eq!(
+            t[0].lines,
+            [
+                b.lines[1].as_str(),
+                b.lines[2].as_str(),
+                b.lines[4].as_str(),
+                b.lines[5].as_str(),
+                b.lines[6].as_str(),
+            ]
+        );
+        // A queue that is gone, or of another kind, is put there.
+        let mut gone = shape.clone();
+        gone.leaves.remove(&4);
+        assert!(in_place(&b, &gone).contains(&b.lines[7]));
+        let mut other = shape;
+        other.leaves.insert(2, "cake".into());
+        assert!(in_place(&b, &other).contains(&b.lines[3]));
+        // Not there yet, or rebuilt: every line, the root's first.
+        assert_eq!(tree_steps(&w, &Seen::default(), &[])[0].lines, b.lines);
     }
 
     #[test]
