@@ -355,7 +355,7 @@ fn run(args: Args) -> Result<(), String> {
     let (tx, _) = broadcast::channel::<Value>(256);
     let pair: peer::Pair = Default::default();
     let wake = Arc::new(tokio::sync::Notify::new());
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto_provider().install_default();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -613,4 +613,13 @@ fn run(args: Args) -> Result<(), String> {
             _ = tokio::signal::ctrl_c() => Ok(()),
         }
     })
+}
+
+/// The TLS crypto provider: *ring*. rustls 0.23.48 deprecated its
+/// `default_provider()` because *ring* has no post-quantum key exchange;
+/// moving to aws-lc-rs is a separate decision, so the deprecation is
+/// allowed here, in the one place that names the provider.
+#[allow(deprecated)]
+pub(crate) fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
