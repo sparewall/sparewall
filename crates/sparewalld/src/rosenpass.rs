@@ -33,8 +33,8 @@ use sparewall_config::Document;
 use sparewall_config::topology::SYNC_TUNNEL_IFACE;
 use sparewall_core::{Check, Level};
 use sparewall_render::rosenpass::{
-    OWN_PUBLIC_KEY, PEER_DIR, PEER_KEY, PUBLISHED, STATE_DIR, STATE_PEER_FOR, STATE_PEER_KEY,
-    STATE_PSK, UNIT, is_key, kept_psk,
+    OWN_PUBLIC_KEY, PEER_DIR, PEER_KEY, PUBLISHED, STATE_DIR, STATE_IGNORED, STATE_PEER_FOR,
+    STATE_PEER_KEY, STATE_PSK, UNIT, is_key, kept_psk,
 };
 use sparewall_render::{SYNC_PSK_RUNTIME, ZERO_KEY};
 use tokio::sync::broadcast;
@@ -86,9 +86,6 @@ struct State {
     wanted_since: Option<Instant>,
     /// Why the peer's key couldn't be had, for health.
     ask_error: Option<String>,
-    /// What Rosenpass had published when the peer was replaced, or this
-    /// node fell back: never installed again.
-    ignored: Option<String>,
     /// Back on WireGuard's "none" after a tunnel down for [`FALLBACK`].
     fell_back: bool,
 }
@@ -159,13 +156,12 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             || (!kept.trim().is_empty() && kept_psk(&kept, &peer_sync_key).is_none());
         if replaced {
             tracing::info!(peer, "a new peer: its post-quantum key starts over");
+            // First, so that a restart midway still never installs it.
+            ignore_published(state_dir);
             for f in [STATE_PEER_KEY, STATE_PEER_FOR, STATE_PSK] {
                 let _ = std::fs::remove_file(state_dir.join(f));
             }
             let _ = std::fs::remove_file(Path::new(PEER_DIR).join(PEER_KEY));
-            st.ignored = std::fs::read_to_string(PUBLISHED)
-                .ok()
-                .map(|s| s.trim().to_string());
             restart_rosenpass().await;
         }
         // What the tunnel holds now: the kept key, which the coordinator
@@ -236,8 +232,8 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
         let psk = published.trim();
         if is_key(psk)
             && psk != ZERO_KEY
-            && st.ignored.as_deref() != Some(psk)
             && st.installed.as_ref().is_none_or(|(k, _)| k != psk)
+            && !ignored(state_dir, psk)
         {
             match keep_psk(state_dir, &peer_sync_key, psk) {
                 Ok(()) => match install(&peer_sync_key, psk).await {
@@ -247,6 +243,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
                         }
                         st.installed = Some((psk.to_string(), SystemTime::now()));
                         st.fell_back = false;
+                        let _ = std::fs::remove_file(state_dir.join(STATE_IGNORED));
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "cannot put a new post-quantum key on the sync tunnel")
@@ -279,10 +276,8 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             peer,
             "no handshake on the sync tunnel for 10 minutes: back to WireGuard's own key exchange until Rosenpass exchanges a new key"
         );
+        ignore_published(state_dir);
         let _ = std::fs::remove_file(state_dir.join(STATE_PSK));
-        st.ignored = std::fs::read_to_string(PUBLISHED)
-            .ok()
-            .map(|s| s.trim().to_string());
         match install(&peer_sync_key, ZERO_KEY).await {
             Ok(()) => {
                 st.installed = Some((ZERO_KEY.into(), SystemTime::now()));
@@ -385,6 +380,26 @@ async fn ask_peer(
         return Err("the peer's key does not match its digest".into());
     }
     Ok(Some(key))
+}
+
+/// Never install what Rosenpass has published now (see [`STATE_IGNORED`]).
+fn ignore_published(dir: &Path) {
+    let Ok(published) = std::fs::read_to_string(PUBLISHED) else {
+        return;
+    };
+    let digest = hex::encode(Sha256::digest(published.trim().as_bytes()));
+    if let Err(e) = write_private(
+        &dir.join(STATE_IGNORED),
+        format!("{digest}\n").as_bytes(),
+        0o600,
+    ) {
+        tracing::warn!(error = %e, "cannot keep which post-quantum key not to install");
+    }
+}
+
+fn ignored(dir: &Path, psk: &str) -> bool {
+    std::fs::read_to_string(dir.join(STATE_IGNORED))
+        .is_ok_and(|d| d.trim() == hex::encode(Sha256::digest(psk.as_bytes())))
 }
 
 fn keep_peer_key(dir: &Path, peer_sync_key: &str, key: &[u8]) -> std::io::Result<()> {
@@ -540,6 +555,21 @@ mod tests {
         let h = health(&s, "fw2", min(1), true);
         assert_eq!(h.level, Level::Degraded, "{h:?}");
         assert!(h.message.contains("went back to WireGuard's own"), "{h:?}");
+    }
+
+    #[test]
+    fn ignored_keys_stay_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!ignored(dir.path(), K));
+        write_private(
+            &dir.path().join(STATE_IGNORED),
+            format!("{}\n", hex::encode(Sha256::digest(K.as_bytes()))).as_bytes(),
+            0o600,
+        )
+        .unwrap();
+        // Read from disk each time: a restarted coordinator honours it.
+        assert!(ignored(dir.path(), K));
+        assert!(!ignored(dir.path(), ZERO_KEY));
     }
 
     #[test]
