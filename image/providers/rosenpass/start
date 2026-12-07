@@ -4,8 +4,8 @@
 #
 # - Makes this node's key pair on first start, in the state volume;
 #   sparewalld hands the public key to the peer.
-# - Without a configuration (sparewalld writes one once it holds the
-#   peer's public key), waits.
+# - Waits until it has a configuration (rendered with the generation) and
+#   the peer's public key (which sparewalld fetches over the peer link).
 # - Otherwise runs the key exchange, and publishes each *exchanged* key
 #   to /run/rosenpass/psk for sparewalld to install on the sync tunnel.
 #   A *stale* key, the random one Rosenpass writes after three minutes
@@ -16,6 +16,7 @@ set -euo pipefail
 umask 077
 state=/var/lib/rosenpass
 conf=/etc/rosenpass/config.toml
+peer=/etc/rosenpass-peer/peer.pk
 out=/run/rosenpass
 # Where the configuration's key_out points: private to the container.
 key=/tmp/psk
@@ -41,11 +42,10 @@ fi
 # re-enter the trap until bash runs out of stack.
 trap 'trap - TERM INT; kill $(jobs -p) 2>/dev/null; wait; exit 0' TERM INT
 
-if [ ! -s "$conf" ]; then
-    sleep infinity &
+until [ -s "$conf" ] && [ -s "$peer" ]; do
+    sleep 5 &
     wait $!
-    exit 0
-fi
+done
 
 publish() {
     while IFS= read -r line; do

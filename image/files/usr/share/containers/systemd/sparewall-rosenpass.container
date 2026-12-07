@@ -18,8 +18,10 @@ Network=host
 DropCapability=all
 NoNewPrivileges=true
 ReadOnly=true
-# Its configuration and the peer's public key, from sparewalld.
+# Its configuration, rendered with the generation.
 Volume=/run/sparewall/rosenpass:/etc/rosenpass:ro
+# The peer's public key, which sparewalld fetches over the peer link.
+Volume=/run/sparewall/rosenpass-peer:/etc/rosenpass-peer:ro
 # This node's key pair.
 Volume=sparewall-rosenpass-state:/var/lib/rosenpass:z
 # The keys it publishes.
@@ -27,6 +29,9 @@ Volume=/run/rosenpass:/run/rosenpass:z
 LogDriver=passthrough
 
 [Service]
+# Its mounts, in case it starts before sparewalld has written them; -Z
+# gives them the policy's labels, which the container may read.
+ExecStartPre=/usr/bin/install -d -Z -m 0755 /run/sparewall/rosenpass /run/sparewall/rosenpass-peer
 ExecStartPre=/usr/bin/install -d -m 0700 /run/rosenpass
 Restart=on-failure
 RestartSec=5s
