@@ -184,6 +184,59 @@ fn pair_with_sync_keys_renders_tunnel() {
     assert_nft_ok(&r);
 }
 
+/// Rosenpass on the sync tunnel (#497): its configuration, its unit, the
+/// preshared key networkd reads, and its port from the peer only; none of
+/// it unpaired, or with `cluster.sync_post_quantum: false`.
+#[test]
+fn paired_sync_tunnel_gets_rosenpass() {
+    let r = render(&paired(), "fw1").unwrap();
+    insta::assert_snapshot!("paired_fw1__rosenpass", r.files["rosenpass/config.toml"]);
+    let svc = &r.meta.services["sync-pq"];
+    assert_eq!(svc.unit, "sparewall-rosenpass.service");
+    assert!(svc.management && !svc.reload);
+    let nd = &r.files["network/40-sparewall-swsync.netdev"];
+    assert!(
+        nd.contains("PresharedKeyFile=/run/systemd/network/sparewall-sync.psk"),
+        "{nd}"
+    );
+    let nft = &r.files["nftables/sparewall.nft"];
+    assert!(
+        nft.contains(
+            r#"iifname "sync" ip saddr 10.255.0.2 udp dport 51872 accept comment "infra:sync-pq""#
+        ),
+        "{nft}"
+    );
+    assert_nft_ok(&r);
+    // The other node's mirrors it.
+    let r2 = render(&paired(), "fw2").unwrap();
+    let c2 = &r2.files["rosenpass/config.toml"];
+    assert!(c2.contains(r#"listen = ["10.255.0.2:51872"]"#), "{c2}");
+    assert!(c2.contains(r#"endpoint = "10.255.0.1:51872""#), "{c2}");
+    // A port of its own follows the tunnel's.
+    let mut doc = paired();
+    doc.cluster.sync_port = Some(40000);
+    let r = render(&doc, "fw1").unwrap();
+    assert!(r.files["rosenpass/config.toml"].contains(":40001"));
+    // Off, and unpaired: nothing.
+    let mut off = paired();
+    off.cluster.sync_post_quantum = Some(false);
+    for (what, doc) in [("off", off), ("unpaired", example("pair.yaml"))] {
+        let r = render(&doc, "fw1").unwrap();
+        assert!(!r.files.contains_key("rosenpass/config.toml"), "{what}");
+        assert!(!r.meta.services.contains_key("sync-pq"), "{what}");
+        assert!(
+            !r.files["nftables/sparewall.nft"].contains("infra:sync-pq"),
+            "{what}"
+        );
+        if let Some(nd) = r.files.get("network/40-sparewall-swsync.netdev") {
+            assert!(!nd.contains("PresharedKeyFile"), "{what}: {nd}");
+        }
+    }
+    // Standalone: nothing.
+    let r = render(&example("standalone.yaml"), "fw1").unwrap();
+    assert!(!r.files.keys().any(|k| k.starts_with("rosenpass/")));
+}
+
 #[test]
 fn bootstrap_untagged_and_tagged() {
     let mut id = Identity {

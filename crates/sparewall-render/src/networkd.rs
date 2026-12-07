@@ -854,11 +854,17 @@ fn sync_tunnel(doc: &Document, node: &str, out: &mut Rendered) {
         .set("PrivateKeyFile", SYNC_KEY_RUNTIME)
         .set("ListenPort", port);
     let peer_tunnel = sync_tunnel_addr(doc, peer).expect("peer is a node");
-    nd.section("WireGuardPeer")
+    let wp = nd
+        .section("WireGuardPeer")
         .set("PublicKey", peer_key)
         .set("Endpoint", format!("{}:{port}", peer_addr.0.addr()))
         .set("AllowedIPs", format!("{}/32", peer_tunnel.addr()))
         .set("PersistentKeepalive", 5);
+    // Rosenpass's key (#497): all zeros, WireGuard's "none", until the
+    // first exchange, so a netdev networkd recreates reads the live key.
+    if crate::rosenpass::ends(doc, node).is_some() {
+        wp.set("PresharedKeyFile", crate::SYNC_PSK_RUNTIME);
+    }
     out.add(
         Subsystem::Networkd,
         format!("40-sparewall-{SYNC_TUNNEL_IFACE}.netdev"),

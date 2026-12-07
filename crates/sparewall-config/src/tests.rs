@@ -3330,3 +3330,62 @@ fn priorities_are_checked() {
     );
     assert!(has_error(&to_self, "priorities apply to forwarded traffic"));
 }
+
+/// The sync tunnel's post-quantum key (#497): on by default in a pair,
+/// on the tunnel's port plus one, which no VPN may take; off, a warning.
+#[test]
+fn sync_post_quantum() {
+    let pair = load(PAIR);
+    assert!(crate::topology::sync_post_quantum(&pair));
+    assert_eq!(crate::topology::rosenpass_port(&pair), Some(51872));
+    assert!(
+        warnings(&pair)
+            .iter()
+            .all(|w| !w.contains("sync_post_quantum"))
+    );
+    // The default needs nothing newer; saying so, or turning it off, does.
+    assert!(crate::schema::revision(&crate::to_value(&pair)) < 11);
+    let off = edit(PAIR, json!({"cluster": {"sync_post_quantum": false}}));
+    assert_valid(&off);
+    assert!(!crate::topology::sync_post_quantum(&off));
+    assert_eq!(crate::schema::revision(&crate::to_value(&off)), 11);
+    assert!(
+        warnings(&off)
+            .iter()
+            .any(|w| w.contains("cluster.sync_post_quantum") && w.contains("X25519")),
+        "{:?}",
+        warnings(&off)
+    );
+    // The tunnel on the last port leaves Rosenpass none.
+    let last = edit(PAIR, json!({"cluster": {"sync_port": 65535}}));
+    assert!(
+        has_error(&last, "cluster.sync_port"),
+        "{:?}",
+        error_paths(&last)
+    );
+    assert_valid(&edit(
+        PAIR,
+        json!({"cluster": {"sync_port": 65535, "sync_post_quantum": false}}),
+    ));
+    // A VPN on Rosenpass's port.
+    let vpn = |port: u16, pq: bool| {
+        edit(
+            PAIR,
+            json!({"cluster": {"sync_post_quantum": pq},
+                   "vpn": {"roadwarrior": {"listen_port": port}}}),
+        )
+    };
+    assert!(has_error(
+        &vpn(51872, true),
+        "vpn.roadwarrior.listen_port: port already in use"
+    ));
+    assert!(!has_error(&vpn(51872, false), "port already in use"));
+    // Standalone: ignored, with a warning.
+    let single = edit(STANDALONE, json!({"cluster": {"sync_post_quantum": false}}));
+    assert_valid(&single);
+    assert!(
+        warnings(&single)
+            .iter()
+            .any(|w| w.contains("ignored on a standalone node"))
+    );
+}

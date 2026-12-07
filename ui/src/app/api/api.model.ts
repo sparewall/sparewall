@@ -215,6 +215,13 @@ export interface Schemas {
     "sync_network"?: string | null;
     /** UDP port of the sync tunnel. */
     "sync_port"?: number | null;
+    /** Post-quantum protection for the sync tunnel (#497): Rosenpass, on
+     * each node, agrees a fresh WireGuard preshared key with the peer
+     * every two minutes, on UDP `sync_port` + 1 between the nodes' sync
+     * addresses, so a recording of the tunnel can't be decrypted later
+     * by a quantum computer. On by default; false runs the tunnel on
+     * WireGuard's own key exchange alone. */
+    "sync_post_quantum"?: boolean | null;
     /** VRRP settings for a pair. */
     "vrrp"?: Schemas["Document.Vrrp"] | null;
   };

@@ -1267,6 +1267,18 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
                 doc.cluster.sync_port.unwrap_or(SYNC_TUNNEL_PORT)
             )
             .unwrap();
+            // Rosenpass, the tunnel's post-quantum key exchange (#497),
+            // beside it: from the peer's sync address only, as WireGuard.
+            if let Some(e) = crate::rosenpass::ends(doc, node) {
+                writeln!(
+                    input,
+                    "iifname {} ip saddr {} udp dport {} accept comment \"infra:sync-pq\"",
+                    q(sync_if),
+                    e.peer,
+                    e.port
+                )
+                .unwrap();
+            }
             writeln!(
                 input,
                 "iifname {} accept comment \"infra:sync-peer\"",

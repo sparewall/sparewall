@@ -1,0 +1,568 @@
+//! The sync tunnel's post-quantum key (#497): Rosenpass, in its provider
+//! container, agrees a fresh WireGuard preshared key with the peer every
+//! two minutes and publishes it (only an *exchanged* key: never the
+//! random one it writes after three minutes without an exchange). This
+//! module installs each on the tunnel, keeps it and the peer's Rosenpass
+//! public key, and says in health how old the key is.
+//!
+//! - **Installed as it comes.** `wg set` puts it on the tunnel's peer, and
+//!   networkd's key file gets it too, so a netdev networkd recreates
+//!   reads the same. WireGuard uses a new preshared key from its next
+//!   handshake; the session in progress carries on, so the two nodes
+//!   installing it a moment apart costs one retried handshake at most.
+//! - **Kept.** The key last installed and the peer's public key are kept
+//!   under [`STATE_DIR`], each with the peer's sync key they belong to. A
+//!   node that reboots comes back with the key its peer still holds, and
+//!   Rosenpass runs before the tunnel, which the peer's public key is
+//!   fetched through, is up. For a peer with another sync key (a node
+//!   replaced), the coordinator installs all zeros, WireGuard's "none",
+//!   and the pair starts over.
+//! - **Never broken by Rosenpass stopping.** Without an exchange the
+//!   tunnel keeps the last key: still post-quantum against a recording,
+//!   only no longer fresh. Health degrades after [`STALE`].
+//! - **Turned off** (`cluster.sync_post_quantum: false`): back to zeros.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use base64::Engine;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sparewall_api::RosenpassKeyReply;
+use sparewall_config::Document;
+use sparewall_config::topology::SYNC_TUNNEL_IFACE;
+use sparewall_core::{Check, Level};
+use sparewall_render::rosenpass::{
+    OWN_PUBLIC_KEY, PEER_DIR, PEER_KEY, PUBLISHED, STATE_DIR, STATE_PEER_FOR, STATE_PEER_KEY,
+    STATE_PSK, UNIT, is_key, kept_psk,
+};
+use sparewall_render::{SYNC_PSK_RUNTIME, ZERO_KEY};
+use tokio::sync::broadcast;
+
+use crate::service::{Core, with_core_raw};
+
+const CHECK: &str = "sync-pq";
+const ROUND: Duration = Duration::from_secs(2);
+/// How often to ask the peer whether its public key changed (a Rosenpass
+/// state volume lost, say), once it has one.
+const REASK: Duration = Duration::from_secs(600);
+/// How often to ask a peer that has none yet, or didn't answer.
+const RETRY: Duration = Duration::from_secs(30);
+/// A key older than this, or none this long after pairing, degrades
+/// health. Rosenpass exchanges every two minutes; this rides out a
+/// reboot of the peer.
+const STALE: Duration = Duration::from_secs(600);
+/// How long the tunnel may go without a handshake and without a new key
+/// before this node drops its key for WireGuard's "none" (see
+/// [`round`]), counted from when this process first wanted one, so a
+/// node that just booted keeps its kept key.
+const FALLBACK: Duration = Duration::from_secs(600);
+
+/// This node's public key for the peer, unless it holds it already.
+pub fn key_for_peer(have: Option<&str>) -> RosenpassKeyReply {
+    let Ok(key) = std::fs::read(OWN_PUBLIC_KEY) else {
+        return RosenpassKeyReply {
+            digest: None,
+            key: None,
+        };
+    };
+    let digest = hex::encode(Sha256::digest(&key));
+    let key = (have != Some(digest.as_str()))
+        .then(|| base64::engine::general_purpose::STANDARD.encode(&key));
+    RosenpassKeyReply {
+        digest: Some(digest),
+        key,
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// The key on the tunnel, and since when; for whose sync key.
+    installed: Option<(String, SystemTime)>,
+    for_peer: Option<String>,
+    /// When this node last asked the peer for its public key.
+    asked: Option<Instant>,
+    /// Since when the pair has wanted a key.
+    wanted_since: Option<Instant>,
+    /// Why the peer's key couldn't be had, for health.
+    ask_error: Option<String>,
+    /// What Rosenpass had published when the peer was replaced, or this
+    /// node fell back: never installed again.
+    ignored: Option<String>,
+    /// Back on WireGuard's "none" after a tunnel down for [`FALLBACK`].
+    fell_back: bool,
+}
+
+pub async fn rosenpass_loop(core: Core, events: broadcast::Sender<Value>) {
+    let state_dir = PathBuf::from(STATE_DIR);
+    let mut st = State::default();
+    loop {
+        let (doc, node) = with_core_raw(&core, &events, |c| {
+            Ok((c.active_document()?, c.node().to_string()))
+        })
+        .await
+        .unwrap_or((None, String::new()));
+        let checks = match doc.as_ref() {
+            Some(d) => round(d, &node, &state_dir, &mut st).await,
+            None => Vec::new(),
+        };
+        let _ = with_core_raw(&core, &events, move |c| {
+            c.set_named_checks(CHECK, checks);
+            Ok(())
+        })
+        .await;
+        tokio::time::sleep(ROUND).await;
+    }
+}
+
+async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> Vec<Check> {
+    let Some(peer) = doc.peer_of(node) else {
+        *st = State::default();
+        return Vec::new();
+    };
+    let Some(peer_sync_key) = doc.cluster.sync_keys.get(peer).cloned() else {
+        *st = State::default();
+        return Vec::new();
+    };
+    if !doc.cluster.sync_keys.contains_key(node) {
+        *st = State::default();
+        return Vec::new();
+    }
+    let Some(ends) = sparewall_render::rosenpass::ends(doc, node) else {
+        // Paired with it off: back to WireGuard's "none" on both nodes
+        // (the change reaches each), once.
+        if st.installed.as_ref().is_none_or(|(k, _)| k != ZERO_KEY) {
+            let _ = std::fs::remove_file(state_dir.join(STATE_PSK));
+            match install(&peer_sync_key, ZERO_KEY).await {
+                Ok(()) => st.installed = Some((ZERO_KEY.into(), SystemTime::now())),
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot take the post-quantum key off the sync tunnel")
+                }
+            }
+        }
+        st.wanted_since = None;
+        return Vec::new();
+    };
+    let now = Instant::now();
+    let wanted_since = *st.wanted_since.get_or_insert(now);
+
+    // Another peer (a node replaced): forget everything agreed with the
+    // old one. The netdev, recreated with the new peer's sync key, reads
+    // zeros (kept_psk() refuses the old key for it); Rosenpass waits for
+    // the new peer's public key; and the key it published last, agreed
+    // with the old peer, is never installed.
+    if st.for_peer.as_deref() != Some(peer_sync_key.as_str()) {
+        let kept_for = std::fs::read_to_string(state_dir.join(STATE_PEER_FOR)).unwrap_or_default();
+        let kept = std::fs::read_to_string(state_dir.join(STATE_PSK)).unwrap_or_default();
+        let replaced = st.for_peer.is_some()
+            || (!kept_for.trim().is_empty() && kept_for.trim() != peer_sync_key)
+            || (!kept.trim().is_empty() && kept_psk(&kept, &peer_sync_key).is_none());
+        if replaced {
+            tracing::info!(peer, "a new peer: its post-quantum key starts over");
+            for f in [STATE_PEER_KEY, STATE_PEER_FOR, STATE_PSK] {
+                let _ = std::fs::remove_file(state_dir.join(f));
+            }
+            let _ = std::fs::remove_file(Path::new(PEER_DIR).join(PEER_KEY));
+            st.ignored = std::fs::read_to_string(PUBLISHED)
+                .ok()
+                .map(|s| s.trim().to_string());
+            restart_rosenpass().await;
+        }
+        // What the tunnel holds now: the kept key, which the coordinator
+        // installed when it wrote the netdev, or zeros. Set it live too,
+        // in case the netdev predates the key file (an upgrade from 0.11).
+        let kept = std::fs::read_to_string(state_dir.join(STATE_PSK)).unwrap_or_default();
+        let (psk, when) = match kept_psk(&kept, &peer_sync_key) {
+            Some(k) => (
+                k.to_string(),
+                std::fs::metadata(state_dir.join(STATE_PSK))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH),
+            ),
+            None => (ZERO_KEY.to_string(), SystemTime::UNIX_EPOCH),
+        };
+        if let Err(e) = install(&peer_sync_key, &psk).await {
+            tracing::warn!(error = %e, "cannot put the kept post-quantum key on the sync tunnel");
+        }
+        st.installed = Some((psk, when));
+        st.for_peer = Some(peer_sync_key.clone());
+        st.asked = None;
+    }
+
+    // The peer's public key, where the container reads it.
+    let kept_peer_key = std::fs::read(state_dir.join(STATE_PEER_KEY)).ok();
+    if let Some(k) = &kept_peer_key {
+        let run = Path::new(PEER_DIR).join(PEER_KEY);
+        if std::fs::read(&run).ok().as_ref() != Some(k)
+            && let Err(e) = write_private(&run, k, 0o644)
+        {
+            tracing::warn!(error = %e, "cannot hand Rosenpass the peer's public key");
+        }
+    }
+    let due = match st.asked {
+        None => true,
+        Some(t) if kept_peer_key.is_some() && st.ask_error.is_none() => now - t >= REASK,
+        Some(t) => now - t >= RETRY,
+    };
+    if due {
+        st.asked = Some(now);
+        st.ask_error = match ask_peer(doc, node, kept_peer_key.as_deref()).await {
+            Ok(None) => None,
+            Ok(Some(key)) => {
+                let changed = kept_peer_key.is_some();
+                match keep_peer_key(state_dir, &peer_sync_key, &key) {
+                    Ok(()) => {
+                        let run = Path::new(PEER_DIR).join(PEER_KEY);
+                        if let Err(e) = write_private(&run, &key, 0o644) {
+                            tracing::warn!(error = %e, "cannot hand Rosenpass the peer's public key");
+                        }
+                        tracing::info!(peer, "have the peer's Rosenpass public key");
+                        // A new key replaces the one Rosenpass started
+                        // with; the first it picks up by itself.
+                        if changed {
+                            restart_rosenpass().await;
+                        }
+                        None
+                    }
+                    Err(e) => Some(format!("cannot keep the peer's public key: {e}")),
+                }
+            }
+            Err(e) => Some(e),
+        };
+    }
+
+    // A newly exchanged key.
+    if let Ok(published) = std::fs::read_to_string(PUBLISHED) {
+        let psk = published.trim();
+        if is_key(psk)
+            && psk != ZERO_KEY
+            && st.ignored.as_deref() != Some(psk)
+            && st.installed.as_ref().is_none_or(|(k, _)| k != psk)
+        {
+            match keep_psk(state_dir, &peer_sync_key, psk) {
+                Ok(()) => match install(&peer_sync_key, psk).await {
+                    Ok(()) => {
+                        if st.installed.as_ref().is_none_or(|(k, _)| k == ZERO_KEY) {
+                            tracing::info!(peer, "the sync tunnel has a post-quantum key");
+                        }
+                        st.installed = Some((psk.to_string(), SystemTime::now()));
+                        st.fell_back = false;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cannot put a new post-quantum key on the sync tunnel")
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot keep the sync tunnel's post-quantum key")
+                }
+            }
+        }
+    }
+
+    // The tunnel down, holding a key the peer may not: one rolled back to
+    // a release without Rosenpass, say, or whose kept key was lost. Each
+    // node waits for the other's Rosenpass, which needs no tunnel; with
+    // neither a handshake nor a new key for FALLBACK, it goes back to
+    // WireGuard's own key exchange, which the next exchange replaces. A
+    // node can't tell this from someone blocking the tunnel for as long:
+    // that buys them no more than the pair had before Rosenpass, and
+    // health says so.
+    if let Some((k, at)) = &st.installed
+        && k != ZERO_KEY
+        && now - wanted_since >= FALLBACK
+        && SystemTime::now().duration_since(*at).unwrap_or_default() >= FALLBACK
+        && handshake_age(&peer_sync_key)
+            .await
+            .is_some_and(|a| a >= FALLBACK)
+    {
+        tracing::warn!(
+            peer,
+            "no handshake on the sync tunnel for 10 minutes: back to WireGuard's own key exchange until Rosenpass exchanges a new key"
+        );
+        let _ = std::fs::remove_file(state_dir.join(STATE_PSK));
+        st.ignored = std::fs::read_to_string(PUBLISHED)
+            .ok()
+            .map(|s| s.trim().to_string());
+        match install(&peer_sync_key, ZERO_KEY).await {
+            Ok(()) => {
+                st.installed = Some((ZERO_KEY.into(), SystemTime::now()));
+                st.fell_back = true;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot take the post-quantum key off the sync tunnel")
+            }
+        }
+    }
+
+    vec![health(
+        st,
+        &ends.peer_name,
+        now - wanted_since,
+        kept_peer_key.is_some(),
+    )]
+}
+
+fn health(st: &State, peer: &str, wanted_for: Duration, have_peer_key: bool) -> Check {
+    let age = st
+        .installed
+        .as_ref()
+        .filter(|(k, _)| k != ZERO_KEY)
+        .map(|(_, t)| SystemTime::now().duration_since(*t).unwrap_or_default());
+    match age {
+        Some(a) if a <= STALE => Check::new(
+            CHECK,
+            Level::Ok,
+            format!(
+                "post-quantum key exchanged with {peer} {}s ago",
+                a.as_secs()
+            ),
+        ),
+        Some(a) => Check::new(
+            CHECK,
+            Level::Degraded,
+            format!(
+                "post-quantum key last exchanged with {peer} {} min ago: the tunnel keeps it until \
+                 Rosenpass on both nodes exchanges again (is sparewall-rosenpass running on both?)",
+                a.as_secs() / 60
+            ),
+        ),
+        None if st.fell_back => Check::new(
+            CHECK,
+            Level::Degraded,
+            format!(
+                "no post-quantum key on the sync tunnel: no handshake with {peer} for 10 minutes, so it went \
+                 back to WireGuard's own key exchange until Rosenpass exchanges a new key \
+                 (does {peer} run 0.12.0 or later, with sparewall-rosenpass running?)"
+            ),
+        ),
+        None if wanted_for < STALE => Check::new(
+            CHECK,
+            Level::Ok,
+            format!("waiting for the first post-quantum key exchange with {peer}"),
+        ),
+        None => Check::new(
+            CHECK,
+            Level::Degraded,
+            match (&st.ask_error, have_peer_key) {
+                (Some(e), _) => format!(
+                    "no post-quantum key on the sync tunnel: no Rosenpass public key from {peer} ({e})"
+                ),
+                (None, false) => format!(
+                    "no post-quantum key on the sync tunnel: {peer} has no Rosenpass public key yet \
+                     (does it run 0.12.0 or later?)"
+                ),
+                (None, true) => format!(
+                    "no post-quantum key on the sync tunnel: Rosenpass has not exchanged one with {peer} \
+                     (is sparewall-rosenpass running on both nodes?)"
+                ),
+            },
+        ),
+    }
+}
+
+/// The peer's public key, if it has one and it isn't `have`'s.
+async fn ask_peer(
+    doc: &Document,
+    node: &str,
+    have: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, String> {
+    use sparewall_api::PeerRosenpassProxy;
+    let (own, peer, _) = crate::peer::tunnel_addrs(doc, node).ok_or("not paired")?;
+    let mut conn = crate::peer::connect(crate::peer::Link { own, peer }).await?;
+    let have = have.map(|k| hex::encode(Sha256::digest(k)));
+    let r = tokio::time::timeout(Duration::from_secs(60), conn.rosenpass_key(have.as_deref()))
+        .await
+        .map_err(|_| "the peer did not answer in 60 s".to_string())?
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let Some(b64) = r.key else {
+        return Ok(None);
+    };
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|e| format!("the peer's key is not base64: {e}"))?;
+    if r.digest.as_deref() != Some(hex::encode(Sha256::digest(&key)).as_str()) {
+        return Err("the peer's key does not match its digest".into());
+    }
+    Ok(Some(key))
+}
+
+fn keep_peer_key(dir: &Path, peer_sync_key: &str, key: &[u8]) -> std::io::Result<()> {
+    write_private(
+        &dir.join(STATE_PEER_FOR),
+        format!("{peer_sync_key}\n").as_bytes(),
+        0o600,
+    )?;
+    write_private(&dir.join(STATE_PEER_KEY), key, 0o600)
+}
+
+fn keep_psk(dir: &Path, peer_sync_key: &str, psk: &str) -> std::io::Result<()> {
+    write_private(
+        &dir.join(STATE_PSK),
+        format!("{peer_sync_key} {psk}\n").as_bytes(),
+        0o600,
+    )
+}
+
+/// Write `data` atomically and durably, the file created with `mode`.
+fn write_private(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = path.parent().expect("absolute path");
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.new",
+        path.file_name().expect("file name").to_string_lossy()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Put `psk` on the tunnel's peer, live and in networkd's key file.
+async fn install(peer_sync_key: &str, psk: &str) -> Result<(), String> {
+    let file = Path::new(SYNC_PSK_RUNTIME);
+    write_private(file, format!("{psk}\n").as_bytes(), 0o640).map_err(|e| e.to_string())?;
+    let chgrp = tokio::process::Command::new("chgrp")
+        .args(["systemd-network", SYNC_PSK_RUNTIME])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !chgrp.status.success() {
+        return Err(String::from_utf8_lossy(&chgrp.stderr).trim().to_string());
+    }
+    // No tunnel yet (networkd still creating it): the file is enough.
+    if !Path::new("/sys/class/net").join(SYNC_TUNNEL_IFACE).exists() {
+        return Ok(());
+    }
+    let out = tokio::process::Command::new("wg")
+        .args([
+            "set",
+            SYNC_TUNNEL_IFACE,
+            "peer",
+            peer_sync_key,
+            "preshared-key",
+            SYNC_PSK_RUNTIME,
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("wg: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "wg set: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// How long ago the tunnel's last handshake with the peer was: none
+/// without a tunnel, a very long time with no handshake since it came up.
+async fn handshake_age(peer_sync_key: &str) -> Option<Duration> {
+    let out = tokio::process::Command::new("wg")
+        .args(["show", SYNC_TUNNEL_IFACE, "latest-handshakes"])
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())?;
+    let when: u64 = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix(peer_sync_key))?
+        .trim()
+        .parse()
+        .ok()?;
+    if when == 0 {
+        return Some(Duration::MAX);
+    }
+    Some(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH + Duration::from_secs(when))
+            .unwrap_or_default(),
+    )
+}
+
+async fn restart_rosenpass() {
+    let ok = tokio::process::Command::new("systemctl")
+        .args(["try-restart", UNIT])
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    if !ok {
+        tracing::warn!("cannot restart Rosenpass for the peer's new public key");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn st(installed: Option<(&str, Duration)>, ask_error: Option<&str>) -> State {
+        State {
+            installed: installed.map(|(k, ago)| (k.to_string(), SystemTime::now() - ago)),
+            ask_error: ask_error.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    const K: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWY=";
+
+    #[test]
+    fn health_says_how_old_the_key_is() {
+        let min = |m: u64| Duration::from_secs(60 * m);
+        let h = health(&st(Some((K, min(1))), None), "fw2", min(30), true);
+        assert_eq!(h.level, Level::Ok, "{h:?}");
+        assert!(h.message.contains("60s ago"), "{h:?}");
+        // Rosenpass or the peer down: the old key stays, health degrades.
+        let h = health(&st(Some((K, min(15))), None), "fw2", min(30), true);
+        assert_eq!(h.level, Level::Degraded, "{h:?}");
+        assert!(h.message.contains("15 min ago"), "{h:?}");
+        // None yet: fine at first, then why not.
+        let h = health(&st(None, None), "fw2", min(1), false);
+        assert_eq!(h.level, Level::Ok, "{h:?}");
+        let h = health(&st(Some((ZERO_KEY, min(1))), None), "fw2", min(20), false);
+        assert_eq!(h.level, Level::Degraded, "{h:?}");
+        assert!(h.message.contains("0.12.0"), "{h:?}");
+        let h = health(&st(None, Some("timed out")), "fw2", min(20), false);
+        assert!(h.message.contains("timed out"), "{h:?}");
+        let h = health(&st(None, None), "fw2", min(20), true);
+        assert!(h.message.contains("sparewall-rosenpass"), "{h:?}");
+        // Fell back: said at once.
+        let mut s = st(Some((ZERO_KEY, min(0))), None);
+        s.fell_back = true;
+        let h = health(&s, "fw2", min(1), true);
+        assert_eq!(h.level, Level::Degraded, "{h:?}");
+        assert!(h.message.contains("went back to WireGuard's own"), "{h:?}");
+    }
+
+    #[test]
+    fn private_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        keep_psk(dir.path(), "PEER", K).unwrap();
+        let p = dir.path().join(STATE_PSK);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("PEER {K}\n"));
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            kept_psk(&std::fs::read_to_string(&p).unwrap(), "PEER"),
+            Some(K)
+        );
+        // Rewritten in place, no leftovers.
+        keep_psk(dir.path(), "PEER", ZERO_KEY).unwrap();
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, [STATE_PSK]);
+    }
+}

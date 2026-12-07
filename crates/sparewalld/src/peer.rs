@@ -20,7 +20,7 @@ use sparewall_api::{
     BlocklistCopyReply, DelegatedPrefix, EventReply, FailoverReply, FetchReply, HelloReply,
     LineageEntry, LinkDecisionReply, NetworkReach, PEER_PORT, PEER_PROTOCOL, PeerError,
     PeerGeneration, PeerProxy, PeerSecret, PeerSecretsProxy, PushReply, PutSecretsReply,
-    UpgradeReply,
+    RosenpassKeyReply, UpgradeReply,
 };
 use sparewall_core::pair::{NodeView, SyncState, adopt_peer_base, push_plan, sync_state};
 use sparewall_core::secrets::{ADMIN_PASSWORD, SecretClass, SecretInfo, SharedSecret};
@@ -474,6 +474,22 @@ impl PeerInterface {
             Box::pin(tokio_stream::empty())
         };
         tokio_stream::once(head).chain(rest)
+    }
+
+    /// This node's Rosenpass public key, for the sync tunnel's
+    /// post-quantum key exchange (#497), unless the caller holds it.
+    async fn rosenpass_key(
+        &mut self,
+        have: Option<String>,
+    ) -> Result<RosenpassKeyReply, PeerError> {
+        Ok(
+            tokio::task::spawn_blocking(move || crate::rosenpass::key_for_peer(have.as_deref()))
+                .await
+                .unwrap_or(RosenpassKeyReply {
+                    digest: None,
+                    key: None,
+                }),
+        )
     }
 
     /// This node's kept copy of a blocklist its active document names
