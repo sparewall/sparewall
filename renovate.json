@@ -70,6 +70,16 @@
     },
     {
       "customType": "regex",
+      "description": "Rosenpass, built from its release tarball in its provider image (#497): Fedora doesn't package it. Its checksum fails the build until updated with it.",
+      "managerFilePatterns": ["/^image/providers/rosenpass/Containerfile$/"],
+      "matchStrings": ["ARG ROSENPASS_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "datasourceTemplate": "github-releases",
+      "packageNameTemplate": "rosenpass/rosenpass",
+      "depNameTemplate": "rosenpass",
+      "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
+    },
+    {
+      "customType": "regex",
       "description": "The Renovate release CI checks this file with.",
       "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
       "matchStrings": ["--package renovate@(?<currentValue>\\d+\\.\\d+\\.\\d+)"],

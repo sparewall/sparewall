@@ -1,0 +1,37 @@
+# Rosenpass for Sparewall (#497): a post-quantum key exchange that gives
+# the pair's sync tunnel a fresh WireGuard preshared key every two
+# minutes. Fedora doesn't package it, so it's built here from a pinned
+# upstream release.
+FROM quay.io/fedora/fedora:45 AS build
+ARG ROSENPASS_VERSION=0.2.3
+ARG ROSENPASS_SHA256=6f6972b516a6b86f6a37f5772f817e266181efa95c684dc99c8088dedc78fb5d
+# clang and cmake: liboqs, through oqs-sys. libsodium: through pkg-config.
+RUN dnf -y install --setopt=install_weak_deps=0 cargo rust clang cmake gcc-c++ make \
+        libsodium-devel pkgconf-pkg-config \
+    && dnf clean all
+WORKDIR /src
+# The release's own lock file (--locked); Fedora's Rust rather than the
+# toolchain upstream pins.
+RUN curl -fsSL -o rosenpass.tar.gz \
+        "https://github.com/rosenpass/rosenpass/archive/refs/tags/v${ROSENPASS_VERSION}.tar.gz" \
+    && echo "${ROSENPASS_SHA256}  rosenpass.tar.gz" | sha256sum -c - \
+    && tar xzf rosenpass.tar.gz --strip-components=1 \
+    && rm -f rust-toolchain.toml \
+    && cargo build --release --locked -p rosenpass --bin rosenpass
+
+FROM quay.io/fedora/fedora-minimal:45
+RUN microdnf -y install --setopt=install_weak_deps=0 libsodium \
+    && microdnf clean all \
+    && rm -rf /var/cache/* /var/log/*
+COPY --from=build /src/target/release/rosenpass /usr/bin/rosenpass
+COPY start /usr/libexec/sparewall-rosenpass-start
+RUN rosenpass --version \
+    && /usr/libexec/sparewall-rosenpass-start --check 'output-key peer AAAA= key-file "/tmp/psk" exchanged' \
+    && ! /usr/libexec/sparewall-rosenpass-start --check 'output-key peer AAAA= key-file "/tmp/psk" stale' \
+    && ! /usr/libexec/sparewall-rosenpass-start --check 'something else exchanged' \
+    && install -d -m 0700 /var/lib/rosenpass /run/rosenpass
+LABEL org.opencontainers.image.title="Sparewall Rosenpass" \
+      org.opencontainers.image.source="https://github.com/sparewall/sparewall" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+ENTRYPOINT []
+CMD ["/usr/libexec/sparewall-rosenpass-start"]
