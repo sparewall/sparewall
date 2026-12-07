@@ -156,8 +156,13 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             || (!kept.trim().is_empty() && kept_psk(&kept, &peer_sync_key).is_none());
         if replaced {
             tracing::info!(peer, "a new peer: its post-quantum key starts over");
-            // First, so that a restart midway still never installs it.
-            ignore_published(state_dir);
+            // First, so that a restart midway still never installs it;
+            // until it's recorded, nothing is dropped, and nothing new is
+            // installed (st.for_peer still names the old peer, so the
+            // next round comes back here).
+            if let Err(e) = ignore_published(state_dir) {
+                return cannot_reset(&e);
+            }
             for f in [STATE_PEER_KEY, STATE_PEER_FOR, STATE_PSK] {
                 let _ = std::fs::remove_file(state_dir.join(f));
             }
@@ -276,7 +281,9 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             peer,
             "no handshake on the sync tunnel for 10 minutes: back to WireGuard's own key exchange until Rosenpass exchanges a new key"
         );
-        ignore_published(state_dir);
+        if let Err(e) = ignore_published(state_dir) {
+            return cannot_reset(&e);
+        }
         let _ = std::fs::remove_file(state_dir.join(STATE_PSK));
         match install(&peer_sync_key, ZERO_KEY).await {
             Ok(()) => {
@@ -383,18 +390,39 @@ async fn ask_peer(
 }
 
 /// Never install what Rosenpass has published now (see [`STATE_IGNORED`]).
-fn ignore_published(dir: &Path) {
-    let Ok(published) = std::fs::read_to_string(PUBLISHED) else {
-        return;
+/// An error means the marker may not be on disk: the caller must not go
+/// on to drop what it would protect, but try again next round.
+fn ignore_published(dir: &Path) -> std::io::Result<()> {
+    let published = match std::fs::read_to_string(PUBLISHED) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
     let digest = hex::encode(Sha256::digest(published.trim().as_bytes()));
-    if let Err(e) = write_private(
+    write_private(
         &dir.join(STATE_IGNORED),
         format!("{digest}\n").as_bytes(),
         0o600,
-    ) {
-        tracing::warn!(error = %e, "cannot keep which post-quantum key not to install");
+    )?;
+    if ignored(dir, published.trim()) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("the marker reads back wrong"))
     }
+}
+
+/// Health while a reset waits on [`ignore_published`].
+fn cannot_reset(e: &std::io::Error) -> Vec<Check> {
+    tracing::warn!(error = %e, "cannot keep which post-quantum key not to install; trying again");
+    vec![Check::new(
+        CHECK,
+        Level::Degraded,
+        format!(
+            "cannot record which post-quantum key never to install again ({e}) under {}: \
+             the sync tunnel's key is left as it is until that works",
+            STATE_DIR
+        ),
+    )]
 }
 
 fn ignored(dir: &Path, psk: &str) -> bool {
