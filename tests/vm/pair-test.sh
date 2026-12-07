@@ -116,6 +116,27 @@ for n in fw1 fw2; do
         || fail "$n doesn't admit Rosenpass from its peer"
 done
 
+log "the post-quantum key: rotated, and kept when Rosenpass stops (#497)"
+rotated() { pq_keyed && [ "$(psk fw1)" != "$first_psk" ]; }
+wait_for 300 "a new post-quantum key on both nodes" rotated
+# Stopped on the backup past the three minutes after which the master's
+# Rosenpass writes a stale key: that key is never installed, so the
+# tunnel keeps the last good one, and nothing fails over.
+kept_psk=$(psk fw1)
+if is_backup fw2; then master=fw1 backup=fw2; else master=fw2 backup=fw1; fi
+is_master $master || fail "no master before stopping Rosenpass: $(role fw1), $(role fw2)"
+at $backup 'sudo systemctl stop sparewall-rosenpass'
+sleep 200
+at $master 'sudo journalctl -b -u sparewall-rosenpass --no-pager' | grep -q ' stale$' \
+    || fail "$master's Rosenpass never reported a stale key with $backup's stopped"
+[ "$(psk fw1)" = "$kept_psk" ] && [ "$(psk fw2)" = "$kept_psk" ] \
+    || fail "the post-quantum key changed while $backup's Rosenpass was stopped"
+is_master $master && is_backup $backup || fail "the pair failed over while $backup's Rosenpass was stopped"
+in_sync $backup >/dev/null || fail "$backup fell out of sync while its Rosenpass was stopped"
+at $backup 'sudo systemctl start sparewall-rosenpass'
+fresh() { pq_keyed && [ "$(psk fw1)" != "$kept_psk" ]; }
+wait_for 120 "a fresh post-quantum key once $backup's Rosenpass is back" fresh
+
 log "a change on fw1 reaches fw2"
 at fw1 'sudo sparewall set dhcp.users.lease_time=3600 --confirm 0'
 gen=$(at fw1 'sudo sparewall status -o json' | jq .sync.active)
@@ -644,27 +665,6 @@ traded=$(at fw1 "sudo journalctl -u sparewalld --since '-120s' --no-pager" | gre
 [ "$traded" = 0 ] || fail "fw1 took fw2's copy again $traded times in 2 min: the two trade it"
 
 vpn_before_loss
-log "the post-quantum key: rotated, and kept when Rosenpass stops (#497)"
-rotated() { pq_keyed && [ "$(psk fw1)" != "$first_psk" ]; }
-wait_for 300 "a new post-quantum key on both nodes" rotated
-# Stopped on the backup past the three minutes after which the master's
-# Rosenpass writes a stale key: that key is never installed, so the
-# tunnel keeps the last good one, and nothing fails over.
-kept_psk=$(psk fw1)
-if is_backup fw2; then master=fw1 backup=fw2; else master=fw2 backup=fw1; fi
-is_master $master || fail "no master before stopping Rosenpass: $(role fw1), $(role fw2)"
-at $backup 'sudo systemctl stop sparewall-rosenpass'
-sleep 200
-at $master 'sudo journalctl -b -u sparewall-rosenpass --no-pager' | grep -q ' stale$' \
-    || fail "$master's Rosenpass never reported a stale key with $backup's stopped"
-[ "$(psk fw1)" = "$kept_psk" ] && [ "$(psk fw2)" = "$kept_psk" ] \
-    || fail "the post-quantum key changed while $backup's Rosenpass was stopped"
-is_master $master && is_backup $backup || fail "the pair failed over while $backup's Rosenpass was stopped"
-in_sync $backup >/dev/null || fail "$backup fell out of sync while its Rosenpass was stopped"
-at $backup 'sudo systemctl start sparewall-rosenpass'
-fresh() { pq_keyed && [ "$(psk fw1)" != "$kept_psk" ]; }
-wait_for 120 "a fresh post-quantum key once $backup's Rosenpass is back" fresh
-
 log "failover"
 sudo kill "$(sudo cat fw1.pid)"; rm -f fw1.pid
 vpn_moved "master loss"
