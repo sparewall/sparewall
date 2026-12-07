@@ -235,11 +235,16 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
     // A newly exchanged key.
     if let Ok(published) = std::fs::read_to_string(PUBLISHED) {
         let psk = published.trim();
-        if is_key(psk)
+        // A marker that can't be read might name this key: install nothing
+        // until it can.
+        let fresh = is_key(psk)
             && psk != ZERO_KEY
             && st.installed.as_ref().is_none_or(|(k, _)| k != psk)
-            && !ignored(state_dir, psk)
-        {
+            && match ignored(state_dir, psk) {
+                Ok(ignore) => !ignore,
+                Err(e) => return unreadable_marker(&e),
+            };
+        if fresh {
             match keep_psk(state_dir, &peer_sync_key, psk) {
                 Ok(()) => match install(&peer_sync_key, psk).await {
                     Ok(()) => {
@@ -404,7 +409,7 @@ fn ignore_published(dir: &Path) -> std::io::Result<()> {
         format!("{digest}\n").as_bytes(),
         0o600,
     )?;
-    if ignored(dir, published.trim()) {
+    if ignored(dir, published.trim())? {
         Ok(())
     } else {
         Err(std::io::Error::other("the marker reads back wrong"))
@@ -425,9 +430,28 @@ fn cannot_reset(e: &std::io::Error) -> Vec<Check> {
     )]
 }
 
-fn ignored(dir: &Path, psk: &str) -> bool {
-    std::fs::read_to_string(dir.join(STATE_IGNORED))
-        .is_ok_and(|d| d.trim() == hex::encode(Sha256::digest(psk.as_bytes())))
+/// Health while the marker can't be read: no new key goes on.
+fn unreadable_marker(e: &std::io::Error) -> Vec<Check> {
+    tracing::warn!(error = %e, "cannot read which post-quantum key not to install; installing none");
+    vec![Check::new(
+        CHECK,
+        Level::Degraded,
+        format!(
+            "cannot read which post-quantum key never to install ({e}) under {}: \
+             no new key goes on the sync tunnel until it can",
+            STATE_DIR
+        ),
+    )]
+}
+
+/// Whether the marker names `psk`. No marker names nothing; one that
+/// can't be read is an error, never "not ignored".
+fn ignored(dir: &Path, psk: &str) -> std::io::Result<bool> {
+    match std::fs::read_to_string(dir.join(STATE_IGNORED)) {
+        Ok(d) => Ok(d.trim() == hex::encode(Sha256::digest(psk.as_bytes()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn keep_peer_key(dir: &Path, peer_sync_key: &str, key: &[u8]) -> std::io::Result<()> {
@@ -588,7 +612,7 @@ mod tests {
     #[test]
     fn ignored_keys_stay_ignored() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!ignored(dir.path(), K));
+        assert!(!ignored(dir.path(), K).unwrap());
         write_private(
             &dir.path().join(STATE_IGNORED),
             format!("{}\n", hex::encode(Sha256::digest(K.as_bytes()))).as_bytes(),
@@ -596,8 +620,12 @@ mod tests {
         )
         .unwrap();
         // Read from disk each time: a restarted coordinator honours it.
-        assert!(ignored(dir.path(), K));
-        assert!(!ignored(dir.path(), ZERO_KEY));
+        assert!(ignored(dir.path(), K).unwrap());
+        assert!(!ignored(dir.path(), ZERO_KEY).unwrap());
+        // Unreadable is an error, not "not ignored".
+        std::fs::remove_file(dir.path().join(STATE_IGNORED)).unwrap();
+        std::fs::create_dir(dir.path().join(STATE_IGNORED)).unwrap();
+        assert!(ignored(dir.path(), K).is_err());
     }
 
     #[test]
