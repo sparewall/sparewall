@@ -180,9 +180,18 @@ mod tests {
 
     #[test]
     fn no_pq_names_what_it_loses() {
-        let c = assess("DEFAULT:NO-PQ", &all(SSHD_NO_PQ, OPENSSL_NO_PQ, GNUTLS_NO_PQ));
+        let c = assess(
+            "DEFAULT:NO-PQ",
+            &all(SSHD_NO_PQ, OPENSSL_NO_PQ, GNUTLS_NO_PQ),
+        );
         assert_eq!(c.level, Level::Degraded);
-        for what in ["DEFAULT:NO-PQ", "SSH (", "OpenSSL", "chrony", "--set DEFAULT"] {
+        for what in [
+            "DEFAULT:NO-PQ",
+            "SSH (",
+            "OpenSSL",
+            "chrony",
+            "--set DEFAULT",
+        ] {
             assert!(c.message.contains(what), "{what}: {}", c.message);
         }
     }
