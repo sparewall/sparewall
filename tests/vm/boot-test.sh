@@ -265,7 +265,8 @@ expect_group X25519 -groups X25519:P-256 -tls1_2
 
 log "the OS's own key exchange is post-quantum (#499)"
 # Fedora's crypto policy decides it for sshd, OpenSSL and GnuTLS: on the
-# host, and in each provider image, which carries its own.
+# host, and in each provider image, which carries its own (cat as the
+# entrypoint: lego's is lego).
 policy=$(vm 'cat /etc/crypto-policies/state/current')
 [ "$policy" = DEFAULT ] || fail "the host's crypto policy is $policy, not DEFAULT"
 # -C: the node's sshd_config has Match blocks, which -T alone refuses.
@@ -275,7 +276,7 @@ kex=$(sed -nE 's/^[Kk]ex[Aa]lgorithms //p' <<<"$sshd_t")
 [ "${kex%%,*}" = mlkem768x25519-sha256 ] || fail "sshd's first key exchange is not mlkem768x25519-sha256: $kex"
 for f in $(vm 'ls /usr/share/containers/systemd/sparewall-*.container /usr/share/containers/systemd/sparewall-*.image'); do
     img=$(vm "sed -n 's/^Image=//p' $f")
-    p=$(vm "sudo podman --storage-opt=additionalimagestore=/usr/lib/bootc/storage run --rm --network none $img cat /etc/crypto-policies/state/current") \
+    p=$(vm "sudo podman --storage-opt=additionalimagestore=/usr/lib/bootc/storage run --rm --network none --entrypoint cat $img /etc/crypto-policies/state/current") \
         || fail "cannot read the crypto policy of $img"
     [ "$p" = DEFAULT ] || fail "$img's crypto policy is $p, not DEFAULT"
 done
