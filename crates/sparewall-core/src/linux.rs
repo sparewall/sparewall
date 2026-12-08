@@ -32,6 +32,9 @@ pub struct Linux {
     pub quadlet_dir: PathBuf,
     /// The sync tunnel's private key (readable by systemd-network).
     pub sync_key: PathBuf,
+    /// What sparewalld keeps of Rosenpass's exchange (#497), for the
+    /// sync tunnel's preshared key.
+    pub rosenpass_state: PathBuf,
     /// Services started so far. The first start is the coordinator's own
     /// startup, which must not wait for a provider (one waiting for
     /// network-online, say): those starts are queued, not awaited.
@@ -73,6 +76,7 @@ pub const PROVIDER_UNITS: &[&str] = &[
     sparewall_render::logging::SYSLOG_UNIT,
     sparewall_render::web::UNIT,
     sparewall_render::metrics::UNIT,
+    sparewall_render::rosenpass::UNIT,
 ];
 
 impl Default for Linux {
@@ -85,6 +89,7 @@ impl Default for Linux {
             runtime_dir: "/run/sparewall".into(),
             quadlet_dir: "/usr/share/containers/systemd".into(),
             sync_key: sparewall_render::SYNC_KEY_FILE.into(),
+            rosenpass_state: sparewall_render::rosenpass::STATE_DIR.into(),
             started: false,
         }
     }
@@ -781,6 +786,28 @@ impl System for Linux {
                 .to_string_lossy()
                 .into_owned();
             self.install_key(&name, &key, "systemd-network")?;
+        }
+        // The sync tunnel's preshared key (#497): the one Rosenpass last
+        // exchanged with this peer, or all zeros, WireGuard's "none",
+        // before the first exchange or for a peer since replaced. The
+        // netdev names the peer's sync key; the kept key says whose it is.
+        if let Some(nd) = new
+            .values()
+            .find(|c| c.contains(sparewall_render::SYNC_PSK_RUNTIME))
+        {
+            use sparewall_render::rosenpass::{STATE_PSK, kept_psk};
+            let peer = nd
+                .lines()
+                .find_map(|l| l.strip_prefix("PublicKey="))
+                .unwrap_or_default();
+            let kept = fs::read_to_string(self.rosenpass_state.join(STATE_PSK)).unwrap_or_default();
+            let psk = kept_psk(&kept, peer).unwrap_or(sparewall_render::ZERO_KEY);
+            let name = std::path::Path::new(sparewall_render::SYNC_PSK_RUNTIME)
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .into_owned();
+            self.install_key(&name, format!("{psk}\n").as_bytes(), "systemd-network")?;
         }
         for (name, content) in new {
             let p = dir.join(name);

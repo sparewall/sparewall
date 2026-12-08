@@ -393,6 +393,22 @@ impl Validator<'_> {
         if !pair && !c.sync_keys.is_empty() {
             self.warn("cluster.sync_keys", "ignored on a standalone node");
         }
+        if !pair && c.sync_post_quantum.is_some() {
+            self.warn("cluster.sync_post_quantum", "ignored on a standalone node");
+        }
+        if pair && crate::topology::sync_post_quantum(self.doc) {
+            if crate::topology::rosenpass_port(self.doc).is_none() {
+                self.err(
+                    "cluster.sync_port",
+                    "Rosenpass, the sync tunnel's post-quantum key exchange, uses the next port: use a lower one",
+                );
+            }
+        } else if pair {
+            self.warn(
+                "cluster.sync_post_quantum",
+                "the sync tunnel relies on WireGuard's X25519 alone: what it carries, cluster secrets included, can be recorded now and decrypted once a quantum computer breaks X25519",
+            );
+        }
         if let Some(vrrp) = &c.vrrp {
             if !pair {
                 self.warn("cluster.vrrp", "ignored on a standalone node");
@@ -3120,19 +3136,24 @@ impl Validator<'_> {
     fn vpn(&mut self) {
         let doc = self.doc;
         let mut ports = BTreeSet::new();
+        // Rosenpass's, beside the sync tunnel's (#497).
+        let pq_port = (doc.is_pair() && crate::topology::sync_post_quantum(doc))
+            .then(|| crate::topology::rosenpass_port(doc))
+            .flatten();
+        let taken = |p: u16| doc.cluster.sync_port == Some(p) || pq_port == Some(p);
         for (name, v) in &doc.vpn {
             let p = format!("vpn.{}", seg(name));
             if !iface_name_ok(name) || reserved_iface(name) {
                 self.err(&p, "VPN names become interface names: lowercase, start with a letter, at most 15 characters");
             }
-            if !ports.insert(v.listen_port) || doc.cluster.sync_port == Some(v.listen_port) {
+            if !ports.insert(v.listen_port) || taken(v.listen_port) {
                 self.err(format!("{p}.listen_port"), "port already in use");
             }
             for (i, &port) in v.extra_ports.iter().enumerate() {
                 let ep = format!("{p}.extra_ports[{i}]");
                 if port == 0 {
                     self.err(ep, "not a port");
-                } else if !ports.insert(port) || doc.cluster.sync_port == Some(port) {
+                } else if !ports.insert(port) || taken(port) {
                     self.err(ep, "port already in use by a VPN");
                 } else if let Some(what) = wan_udp_user(doc, port) {
                     self.err(ep, format!("{what} already uses UDP {port} on the WAN"));

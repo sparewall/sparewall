@@ -10,6 +10,23 @@ use crate::model::{Document, Ipv6Mode, Match, MatchItem, Network, NetworkRole, O
 pub const SYNC_TUNNEL_IFACE: &str = "swsync";
 /// Default UDP port of the sync tunnel.
 pub const SYNC_TUNNEL_PORT: u16 = 51871;
+
+/// The sync tunnel's UDP port.
+pub fn sync_port(doc: &Document) -> u16 {
+    doc.cluster.sync_port.unwrap_or(SYNC_TUNNEL_PORT)
+}
+
+/// Whether a pair's sync tunnel gets Rosenpass's post-quantum preshared
+/// key (#497): unless `cluster.sync_post_quantum` is false.
+pub fn sync_post_quantum(doc: &Document) -> bool {
+    doc.cluster.sync_post_quantum != Some(false)
+}
+
+/// Rosenpass's UDP port between the nodes' sync addresses: the sync
+/// tunnel's plus one. None when the tunnel's is the last port.
+pub fn rosenpass_port(doc: &Document) -> Option<u16> {
+    sync_port(doc).checked_add(1)
+}
 /// The built-in zone for traffic to and from the firewall itself.
 pub const SELF_ZONE: &str = "self";
 /// The public side of a pair's WAN with private node addresses (#54,

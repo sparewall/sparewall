@@ -27,6 +27,7 @@ const PROVIDER_SUBSYSTEMS: &[Subsystem] = &[
     Subsystem::Logging,
     Subsystem::Ssh,
     Subsystem::Metrics,
+    Subsystem::Rosenpass,
 ];
 
 fn subsystem_files(r: &Rendered, s: Subsystem) -> Files {

@@ -17,6 +17,7 @@ pub mod logging;
 pub mod metrics;
 pub mod networkd;
 pub mod nft;
+pub mod rosenpass;
 pub mod ssh;
 pub mod sysctl;
 pub mod unbound;
@@ -28,6 +29,13 @@ pub mod web;
 pub const KEY_DIR: &str = "/run/systemd/network";
 /// networkd's copy of the sync tunnel key.
 pub const SYNC_KEY_RUNTIME: &str = "/run/systemd/network/sparewall-sync.key";
+/// The sync tunnel's preshared key, as networkd reads it (#497): the key
+/// Rosenpass last exchanged, or all zeros (WireGuard's "none") until the
+/// first exchange. The coordinator keeps it, and the tunnel's live key,
+/// in step.
+pub const SYNC_PSK_RUNTIME: &str = "/run/systemd/network/sparewall-sync.psk";
+/// WireGuard's "no preshared key".
+pub const ZERO_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 /// The file (in [`KEY_DIR`]) networkd reads a remote-access instance's
 /// server key from. The renderer and the coordinator, which installs it,
 /// must agree on it.
@@ -74,6 +82,7 @@ pub enum Subsystem {
     Ssh,
     Web,
     Metrics,
+    Rosenpass,
 }
 
 impl Subsystem {
@@ -93,6 +102,7 @@ impl Subsystem {
             Subsystem::Ssh => "ssh",
             Subsystem::Web => "web",
             Subsystem::Metrics => "metrics",
+            Subsystem::Rosenpass => "rosenpass",
         }
     }
 
@@ -110,6 +120,7 @@ impl Subsystem {
             Subsystem::Ssh,
             Subsystem::Web,
             Subsystem::Metrics,
+            Subsystem::Rosenpass,
         ]
     }
 }
@@ -245,6 +256,7 @@ pub fn render(doc: &Document, node: &str) -> Result<Rendered, Error> {
     ssh::render(doc, &mut out);
     web::render(doc, &mut out);
     metrics::render(doc, node, &mut out);
+    rosenpass::render(doc, node, &mut out);
     out.meta.timezone = doc.timezone.clone();
     Ok(out)
 }

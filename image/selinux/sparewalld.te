@@ -336,7 +336,9 @@ allow sparewalld_t conntrackd_var_run_t:sock_file write;
 allow sparewalld_t conntrackd_t:unix_stream_socket connectto;
 allow sparewalld_t container_var_lib_t:dir search;
 allow sparewalld_t container_file_t:dir search;
-allow sparewalld_t container_file_t:file { open read };
+# Files providers write for it: Rosenpass's published key and its public
+# key (#497), among others; reading one stats it.
+allow sparewalld_t container_file_t:file { getattr open read };
 allow sparewalld_t container_file_t:sock_file write;
 allow sparewalld_t container_t:unix_stream_socket connectto;
 

@@ -16,9 +16,9 @@ const PLAIN = new Set(
   hairpin hash hold hook hostname hourly intercept interval kea keepalive key keys kill
   last lease length limit listen lists lockout log logging management max members name
   metrics minutes mode monthly names network networks nodes objects offload
-  options order overhead pair password peer peers ping policy pool port ports position
+  options order overhead pair password peer peers ping policy pool port ports position post
   preempt prefix preshared primary priority private proto protocol provider
-  public rate raw records refresh remote repository reservation reservations retention role route
+  public quantum rate raw records refresh remote repository reservation reservations retention role route
   router rules schedule schedules schema serve servers size source sources subnet
   suffixes switch sync time timeout to type unbound unicast up updates upload use web weekly
   window yearly zone zones`.split(/\s+/),

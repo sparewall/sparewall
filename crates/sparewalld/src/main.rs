@@ -29,6 +29,7 @@ mod peer;
 mod qos_metrics;
 mod reach;
 mod remote;
+mod rosenpass;
 mod rules;
 mod schedule;
 mod scheduled;
@@ -550,6 +551,13 @@ fn run(args: Args) -> Result<(), String> {
                 }
                 blocklists::blocklist_loop(core.clone(), tx.clone(), args.state.clone(), pair.clone())
                     .await
+            } => Ok(()),
+            () = async {
+                // A fake system has no sync tunnel to key.
+                if args.fake_system {
+                    std::future::pending::<()>().await
+                }
+                rosenpass::rosenpass_loop(core.clone(), tx.clone()).await
             } => Ok(()),
             () = async {
                 // A fake system has no ruleset with devices' sets.

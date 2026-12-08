@@ -678,6 +678,29 @@ pub trait PeerBlocklistProxy {
     ) -> zlink::Result<Result<BlocklistCopyReply, PeerError>>;
 }
 
+/// A node's Rosenpass public key, for its peer (#497).
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RosenpassKeyReply {
+    /// SHA-256 of the callee's public key, hex; none while it has none
+    /// (Rosenpass not started yet).
+    pub digest: Option<String>,
+    /// The key, base64 (512 KiB of key): only when its digest isn't the
+    /// caller's `have`.
+    pub key: Option<String>,
+}
+
+#[zlink::proxy("org.sparewall.Peer")]
+pub trait PeerRosenpassProxy {
+    /// The callee's Rosenpass public key, for the sync tunnel's
+    /// post-quantum key exchange (#497), unless the caller holds it
+    /// already (`have`: the SHA-256 of its copy, hex). Public keys only:
+    /// a recording of this reveals nothing of the keys agreed with them.
+    async fn rosenpass_key(
+        &mut self,
+        have: Option<&str>,
+    ) -> zlink::Result<Result<RosenpassKeyReply, PeerError>>;
+}
+
 // ---------------------------------------------------------------------------
 // Users, tokens and roles.
 

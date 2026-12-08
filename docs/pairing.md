@@ -48,6 +48,51 @@ Private keys never leave their node; only public keys are in the document.
 Cluster secrets (such as the remote-access VPN server key) are sent through
 the tunnel and re-encrypted by the receiving node.
 
+### The sync tunnel's post-quantum key
+
+WireGuard's own key exchange is X25519. Someone who records the sync
+traffic today could decrypt it once a quantum computer can break X25519,
+and everything replication carries is in it, cluster secrets included.
+So each node also runs [Rosenpass](https://rosenpass.eu/), a post-quantum
+key exchange, in a container with no privileges (#497). Every two minutes
+the two nodes agree a fresh WireGuard preshared key with it, and
+sparewalld puts the key on the tunnel. A recording of a tunnel with such a
+key reveals nothing, even to a quantum computer.
+
+- **Nothing to set up.** Once both sync keys are in the document, the
+  nodes swap their Rosenpass public keys through the tunnel and start.
+  The first key is there within seconds; the `sync-pq` health check says
+  how old the key is. A pair upgraded from an earlier release gets it
+  once both nodes run 0.12.0.
+- **It never breaks the tunnel.** If Rosenpass stops on either node, or
+  can't reach the other, the tunnel keeps the last key: still safe
+  against a recording, only no longer fresh. `sync-pq` is degraded after
+  10 minutes without an exchange; the pair never fails over for it. Each
+  node keeps the last key on disk (`/var/lib/sparewall/rosenpass/`, root
+  only), so one that reboots comes back with the key its peer still
+  holds.
+- **Nor does a peer without it.** If the tunnel has had no handshake
+  for 10 minutes and no new key has come in that time (the other node
+  rolled back to a release without Rosenpass, say), a node goes back to
+  WireGuard's own key exchange, and `sync-pq` says so. The next exchange
+  puts a post-quantum key back. Someone who blocks the tunnel for 10
+  minutes gets the same, which is no less than the pair had before.
+- **Rosenpass's port** is the sync tunnel's plus one (UDP 51872 by
+  default), between the nodes' sync addresses. nft admits it from the
+  peer's sync address only, as it does the tunnel.
+- **A node replaced** (its sync key changed in the document) starts over:
+  the tunnel runs on WireGuard's key exchange alone until the first new
+  exchange, seconds later.
+- **Turning it off:** `cluster.sync_post_quantum: false`. Validation warns
+  that the tunnel then relies on X25519 alone.
+
+**Secrets that crossed the tunnel before** the first post-quantum key
+was only protected by X25519. On a pair set up before 0.12.0, replace
+the cluster secrets once `sync-pq` is ok on both nodes: the remote-access
+VPN server keys and peers' preshared keys, DNS and ACME credentials, the
+backup password, API tokens, and the admin password. `sparewall secret
+list` shows what the pair holds.
+
 ## The WAN
 
 The nodes need no public address of their own. Give them private

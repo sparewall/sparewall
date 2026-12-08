@@ -21,7 +21,7 @@ use serde_json::Value;
 /// (#168). A value that earlier releases reject as not built yet says so
 /// too, with `x-since-values` (`{"syslog": 4}`) on its field, and a
 /// combination of fields does in [`crate::schema::revision`] itself.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// A whole deployment: one node or an HA pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -157,6 +157,15 @@ pub struct Cluster {
     /// UDP port of the sync tunnel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_port: Option<u16>,
+    /// Post-quantum protection for the sync tunnel (#497): Rosenpass, on
+    /// each node, agrees a fresh WireGuard preshared key with the peer
+    /// every two minutes, on UDP `sync_port` + 1 between the nodes' sync
+    /// addresses, so a recording of the tunnel can't be decrypted later
+    /// by a quantum computer. On by default; false runs the tunnel on
+    /// WireGuard's own key exchange alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 11))]
+    pub sync_post_quantum: Option<bool>,
     /// VRRP settings for a pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vrrp: Option<Vrrp>,

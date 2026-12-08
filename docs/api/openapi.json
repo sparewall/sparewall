@@ -665,6 +665,14 @@
               "null"
             ]
           },
+          "sync_post_quantum": {
+            "description": "Post-quantum protection for the sync tunnel (#497): Rosenpass, on\neach node, agrees a fresh WireGuard preshared key with the peer\nevery two minutes, on UDP `sync_port` + 1 between the nodes' sync\naddresses, so a recording of the tunnel can't be decrypted later\nby a quantum computer. On by default; false runs the tunnel on\nWireGuard's own key exchange alone.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "x-since": 11
+          },
           "vrrp": {
             "anyOf": [
               {

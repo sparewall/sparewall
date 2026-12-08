@@ -94,6 +94,49 @@ log "each node is named for itself (#109)"
 hostnames() { for n in fw1 fw2; do [ "$(at $n hostname)" = $n ] || return 1; done; }
 hostnames || fail "the hostnames are $(at fw1 hostname) and $(at fw2 hostname), not fw1 and fw2"
 
+log "the sync tunnel's post-quantum key, from Rosenpass (#497)"
+# The preshared key each node's tunnel holds for its peer: "(none)" while
+# it's WireGuard's all-zero default.
+psk() { at "$1" 'sudo wg show swsync preshared-keys' | awk '{print $2}'; }
+pq_keyed() {
+    local a b
+    a=$(psk fw1) b=$(psk fw2)
+    [ -n "$a" ] && [ "$a" != "(none)" ] && [ "$a" = "$b" ]
+}
+pq_level() { status "$1" | jq -r '.health.checks[] | select(.name == "sync-pq") | .level'; }
+pq_ok() { [ "$(pq_level "$1")" = ok ]; }
+wait_for 180 "both nodes to hold the same post-quantum key" pq_keyed
+wait_for 30 "fw1's sync-pq check" pq_ok fw1
+wait_for 30 "fw2's sync-pq check" pq_ok fw2
+first_psk=$(psk fw1)
+for n in fw1 fw2; do
+    [ "$(at $n 'sudo stat -c %a /var/lib/sparewall/rosenpass/psk')" = 600 ] \
+        || fail "$n keeps its post-quantum key readable by others"
+    at $n "sudo nft list chain inet sparewall input" | grep -q 'udp dport 51872 accept comment "infra:sync-pq"' \
+        || fail "$n doesn't admit Rosenpass from its peer"
+done
+
+log "the post-quantum key: rotated, and kept when Rosenpass stops (#497)"
+rotated() { pq_keyed && [ "$(psk fw1)" != "$first_psk" ]; }
+wait_for 300 "a new post-quantum key on both nodes" rotated
+# Stopped on the backup past the three minutes after which the master's
+# Rosenpass writes a stale key: that key is never installed, so the
+# tunnel keeps the last good one, and nothing fails over.
+kept_psk=$(psk fw1)
+if is_backup fw2; then master=fw1 backup=fw2; else master=fw2 backup=fw1; fi
+is_master $master || fail "no master before stopping Rosenpass: $(role fw1), $(role fw2)"
+at $backup 'sudo systemctl stop sparewall-rosenpass'
+sleep 200
+at $master 'sudo journalctl -b -u sparewall-rosenpass --no-pager' | grep -q ' stale$' \
+    || fail "$master's Rosenpass never reported a stale key with $backup's stopped"
+[ "$(psk fw1)" = "$kept_psk" ] && [ "$(psk fw2)" = "$kept_psk" ] \
+    || fail "the post-quantum key changed while $backup's Rosenpass was stopped"
+is_master $master && is_backup $backup || fail "the pair failed over while $backup's Rosenpass was stopped"
+in_sync $backup >/dev/null || fail "$backup fell out of sync while its Rosenpass was stopped"
+at $backup 'sudo systemctl start sparewall-rosenpass'
+fresh() { pq_keyed && [ "$(psk fw1)" != "$kept_psk" ]; }
+wait_for 120 "a fresh post-quantum key once $backup's Rosenpass is back" fresh
+
 log "a change on fw1 reaches fw2"
 at fw1 'sudo sparewall set dhcp.users.lease_time=3600 --confirm 0'
 gen=$(at fw1 'sudo sparewall status -o json' | jq .sync.active)
@@ -694,6 +737,10 @@ start "${FW1[@]}"
 wait_for 300 "fw1 SSH" at fw1 true
 wait_for 300 "fw1 in sync" in_sync fw1
 wait_for 120 "fw2 in sync" in_sync fw2
+# Powered off and back: the tunnel came up on the key fw1 kept, and they
+# go on exchanging.
+wait_for 180 "both nodes to hold the same post-quantum key after fw1's return" pq_keyed
+wait_for 60 "fw1's sync-pq check" pq_ok fw1
 fw1_locked() { [ "$(shadow_hash fw1)" = '!' ]; }
 wait_for 60 "fw1 follows the lock made while it was down" fw1_locked
 wait_for 60 "fw1 backup" is_backup fw1
