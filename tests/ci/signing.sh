@@ -20,7 +20,7 @@ for _ in $(seq 30); do curl -sf "http://$reg/v2/" >/dev/null && break; sleep 1; 
 (cd "$tmp" && COSIGN_PASSWORD='' cosign generate-key-pair >/dev/null)
 export COSIGN_PRIVATE_KEY COSIGN_PASSWORD=''
 COSIGN_PRIVATE_KEY=$(cat "$tmp/cosign.key")
-export SIGPOLICY_SCOPE=$reg/sparewall SIGPOLICY_KEY=$tmp/cosign.pub SIGPOLICY_TLS_VERIFY=false
+export SIGPOLICY_SCOPE=$reg/sparewall SIGPOLICY_KEYS=$tmp/cosign.pub SIGPOLICY_TLS_VERIFY=false
 export SIGN_TLOG_UPLOAD=false
 # As on the image job, where `sudo podman login` leaves the default auth
 # file root's: the policy check must not depend on reading it.
@@ -52,4 +52,36 @@ if "$root/.github/check-sigpolicy.sh" "$ref" 2>"$tmp/err"; then
 fi
 grep -q 'A signature was required, but no signature exists' "$tmp/err" || { cat "$tmp/err" >&2; exit 1; }
 echo "default-format signature refused, as on a node"
+
+# A key rotation (#500, docs/releasing.md): nodes trust the old key and
+# the next one for an overlap, and images may carry both signatures.
+for k in next stranger; do
+  mkdir "$tmp/$k" && (cd "$tmp/$k" && COSIGN_PASSWORD='' cosign generate-key-pair >/dev/null 2>&1)
+done
+old=$tmp/cosign.pub next=$tmp/next/cosign.pub
+sign_with() { # key-dir ref
+  COSIGN_PRIVATE_KEY=$(cat "$1/cosign.key") cosign sign --yes --key env://COSIGN_PRIVATE_KEY \
+    --new-bundle-format=false --use-signing-config=false --tlog-upload=false "$2" 2>/dev/null
+}
+accepts() { SIGPOLICY_KEYS=$1 "$root/.github/check-sigpolicy.sh" "$2" >/dev/null 2>"$tmp/err"; }
+refuses() {
+  if accepts "$1" "$2"; then return 1; fi
+  grep -qi 'signature' "$tmp/err" || { cat "$tmp/err" >&2; return 1; }
+}
+ref=$(push by-next)
+sign_with "$tmp/next" "$ref"
+accepts "$old $next" "$ref" || { cat "$tmp/err" >&2; echo "the next key's signature was refused during the overlap" >&2; exit 1; }
+refuses "$old" "$ref" || { echo "a policy without the next key accepted its signature" >&2; exit 1; }
+ref=$(push by-old)
+sign_with "$tmp" "$ref"
+accepts "$old $next" "$ref" || { cat "$tmp/err" >&2; echo "the old key's signature was refused during the overlap" >&2; exit 1; }
+ref=$(push by-both)
+sign_with "$tmp" "$ref"
+sign_with "$tmp/next" "$ref"
+accepts "$old" "$ref" || { cat "$tmp/err" >&2; echo "a doubly signed image was refused by the old key alone" >&2; exit 1; }
+accepts "$next" "$ref" || { cat "$tmp/err" >&2; echo "a doubly signed image was refused by the next key alone" >&2; exit 1; }
+ref=$(push by-stranger)
+sign_with "$tmp/stranger" "$ref"
+refuses "$old $next" "$ref" || { echo "a signature by neither key was accepted" >&2; exit 1; }
+echo "key overlap: either key accepted, a double signature accepted by each, a stranger's refused"
 echo "ok: signing path"

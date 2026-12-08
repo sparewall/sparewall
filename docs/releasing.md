@@ -104,6 +104,64 @@ tag, and on a pull request that changes the packaging (#468).
 A failed suite stops at step 3 with no release. Delete the tag, fix
 `main`, and tag again.
 
+## The signing key
+
+One cosign key, ECDSA P-256, signs the OS and provider images and each
+release's `SHA256SUMS`. Its private half is only in CI's secrets
+(`COSIGN_PRIVATE_KEY`, `COSIGN_PASSWORD`). Its public half is in two
+places:
+
+- `cosign.pub` at the top of the repository, which people verify
+  downloads with;
+- `image/files/usr/share/sparewall/cosign.pub`, which nodes trust: the
+  `keyPaths` of `ghcr.io/sparewall` in `/etc/containers/policy.json`.
+
+It is not post-quantum, and can't be yet (#500). Forging a signature
+takes a quantum computer at the time of the attack, unlike decrypting a
+recorded key exchange, so nothing signed today becomes forgeable later.
+The move waits on upstream:
+
+| Signature | Waits on |
+| --- | --- |
+| Images and `SHA256SUMS` (cosign) | ML-DSA keys in sigstore/cosign, and in containers/image's `sigstoreSigned` checks (bootc, podman) |
+| TLS certificates (ACME, the self-signed one) | ML-DSA certificates from public CAs, and browsers accepting them |
+| SSH host and user keys | ML-DSA keys in OpenSSH |
+| WireGuard static keys | WireGuard itself; preshared keys protect its traffic meanwhile |
+
+The move to an ML-DSA key will be a key rotation, and so is replacing a
+key that leaked. Nodes can trust two keys at once, so the two keys
+overlap and no node is cut off. CI's image signing path job
+(`tests/ci/signing.sh`) proves on every pull request that this works.
+It checks that a policy trusting both keys accepts a signature by either
+one, that an image signed by both is accepted by a node trusting only
+one, and that a signature by any other key is refused.
+
+1. **A new key pair:** `cosign generate-key-pair`, with a new password,
+   on a trusted machine. Keep the private half off CI for now.
+2. **A release that trusts both.** Add the public half as
+   `image/files/usr/share/sparewall/cosign-2.pub`, and append that path
+   to `keyPaths` in `image/files/etc/containers/policy.json`. This
+   release is still signed with the old key, so every node takes it as
+   usual. After it, nodes trust either key.
+3. **Nodes with their own policy.** bootc merges `/etc` three ways, so a
+   node whose `/etc/containers/policy.json` was edited keeps its own copy
+   and never learns the new key. Check each node with
+   `sudo jq '.transports.docker["ghcr.io/sparewall"]' /etc/containers/policy.json`,
+   and add the path by hand where it is missing.
+4. **Sign with the new key.** Put the new private key and password in
+   `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD`, and the new public half in
+   the top-level `cosign.pub`. Every later release is signed with it, and
+   so is each rebuild. A node still on a release from before step 2
+   refuses these. Upgrade it to the step 2 release first
+   (`sparewall upgrade --image ghcr.io/sparewall/sparewall:VERSION`).
+   To spare nodes that step, sign the images with both keys for a while:
+   run `.github/sign-image.sh` once per key, since legacy-format
+   signatures add up on the image's `.sig` tag.
+5. **Drop the old key** from `keyPaths` and from the image once every
+   supported release trusts the new one. For a leaked key, take each
+   step in successive patch releases without waiting, and drop the old
+   key in the very next one.
+
 ## Release branches
 
 New work always lands on `main`. A series gets a branch only when it

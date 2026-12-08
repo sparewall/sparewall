@@ -9,7 +9,9 @@
             "ghcr.io/sparewall": [
                 {
                     "type": "sigstoreSigned",
-                    "keyPath": "/usr/share/sparewall/cosign.pub",
+                    "keyPaths": [
+                        "/usr/share/sparewall/cosign.pub"
+                    ],
                     "signedIdentity": {
                         "type": "matchRepository"
                     }
