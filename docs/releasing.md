@@ -116,10 +116,14 @@ places:
 - `image/files/usr/share/sparewall/cosign.pub`, which nodes trust: the
   `keyPaths` of `ghcr.io/sparewall` in `/etc/containers/policy.json`.
 
-It is not post-quantum, and can't be yet (#500). Forging a signature
-takes a quantum computer at the time of the attack, unlike decrypting a
-recorded key exchange, so nothing signed today becomes forgeable later.
-The move waits on upstream:
+It is not post-quantum, and can't be yet (#500). Unlike a recorded key
+exchange, a signature gives a future quantum computer nothing to
+decrypt. What it could do is forge new signatures under any key still
+trusted then. So the danger is a classical key that is still trusted
+once such a computer exists, not what is signed today. Nothing can
+show that a signature predates that day (these signatures carry no
+trusted timestamp), so the fix is to rotate to an ML-DSA key and drop
+the old one from `keyPaths` before then. The move waits on upstream:
 
 | Signature | Waits on |
 | --- | --- |
