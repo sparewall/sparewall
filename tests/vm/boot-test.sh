@@ -244,17 +244,24 @@ vm 'curl -sk https://localhost/metrics' | grep -q '^node_' && fail "/metrics wit
 
 log "the HTTPS port agrees a post-quantum key exchange (#496)"
 # What the handshake agreed, as openssl reports it, from a client
-# offering only the groups given.
+# offering only the groups given; openssl's whole output if it agreed none.
 https_group() {
-    vm "openssl s_client -connect localhost:443 -groups $1 $2 </dev/null 2>&1" \
-        | sed -nE 's/^(Negotiated TLS1.3 group|Peer Temp Key|Server Temp Key): ([^,]*).*/\2/p' | head -1
+    local out
+    out=$(vm "openssl s_client -connect localhost:443 -servername localhost $* </dev/null 2>&1" || true)
+    sed -nE 's/^(Negotiated TLS1.3 group|Peer Temp Key|Server Temp Key): ([^,]*).*/\2/p' <<<"$out" | head -1 | grep . \
+        || { echo "none:"; tail -15 <<<"$out"; }
 }
-[ "$(https_group X25519MLKEM768)" = X25519MLKEM768 ] \
-    || fail "a client offering only X25519MLKEM768 got '$(https_group X25519MLKEM768)'"
-[ "$(https_group X25519MLKEM768:X25519)" = X25519MLKEM768 ] \
-    || fail "a client offering X25519MLKEM768 first got '$(https_group X25519MLKEM768:X25519)'"
-[ "$(https_group X25519)" = X25519 ] || fail "a classical-only client got '$(https_group X25519)'"
-[ "$(https_group X25519 -tls1_2)" = X25519 ] || fail "a TLS 1.2 client got '$(https_group X25519 -tls1_2)'"
+expect_group() { # want openssl-options...
+    local want=$1 got; shift
+    got=$(https_group "$@")
+    [ "$got" = "$want" ] || fail "openssl s_client $* agreed $got, not $want"
+}
+expect_group X25519MLKEM768 -groups X25519MLKEM768
+expect_group X25519MLKEM768 -groups X25519MLKEM768:X25519
+expect_group X25519 -groups X25519
+# In TLS 1.2 the groups also limit the curve of an ECDSA certificate:
+# the node's is P-256.
+expect_group X25519 -groups X25519:P-256 -tls1_2
 
 log "live firewall drift fails readiness (issue #5)"
 ready() { vm 'curl -sk -o /dev/null -w "%{http_code}" https://localhost/readyz'; }
