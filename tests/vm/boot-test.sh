@@ -270,7 +270,8 @@ policy=$(vm 'cat /etc/crypto-policies/state/current')
 [ "$policy" = DEFAULT ] || fail "the host's crypto policy is $policy, not DEFAULT"
 # -C: the node's sshd_config has Match blocks, which -T alone refuses.
 sshd_t=$(vm 'sudo /usr/sbin/sshd -T -C user=admin,host=localhost,addr=127.0.0.1' 2>&1) || fail "sshd -T: $sshd_t"
-kex=$(sed -n 's/^kexalgorithms //p' <<<"$sshd_t")
+# OpenSSH 10.6 prints the keyword as KexAlgorithms; earlier ones in lower case.
+kex=$(sed -nE 's/^[Kk]ex[Aa]lgorithms //p' <<<"$sshd_t")
 [ "${kex%%,*}" = mlkem768x25519-sha256 ] || fail "sshd's first key exchange is not mlkem768x25519-sha256: $kex"
 for f in $(vm 'ls /usr/share/containers/systemd/sparewall-*.container /usr/share/containers/systemd/sparewall-*.image'); do
     img=$(vm "sed -n 's/^Image=//p' $f")
