@@ -4,8 +4,9 @@
 //! exchange). Every policy Fedora ships offers ML-KEM hybrids first, so
 //! a recording of that traffic stays safe from a future quantum computer;
 //! the `NO-PQ` subpolicy, or a custom one, takes them away. Health says
-//! so, by what each library's generated configuration offers rather than
-//! by the policy's name.
+//! so, by what each library's generated configuration asks for rather
+//! than by the policy's name. That the libraries in the image implement
+//! what it asks for is checked when the image is built (boot-test).
 
 use std::path::Path;
 use std::time::Duration;
@@ -59,7 +60,10 @@ const BACKENDS: &[Backend] = &[
     },
     Backend {
         file: "opensslcnf.config",
-        // Groups = *?X25519MLKEM768:...; `?` marks one OpenSSL may not know.
+        // Groups = *?X25519MLKEM768:...; `?` marks one OpenSSL skips if it
+        // lacks it. This reads what the policy asks for: that the image's
+        // OpenSSL has ML-KEM (OpenSSL 3.5 on) is boot-test's to check,
+        // with a handshake under this configuration.
         offers: |t| {
             values(t, "Groups").any(|v| {
                 v.split([':', '/'])

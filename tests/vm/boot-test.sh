@@ -268,7 +268,9 @@ log "the OS's own key exchange is post-quantum (#499)"
 # host, and in each provider image, which carries its own.
 policy=$(vm 'cat /etc/crypto-policies/state/current')
 [ "$policy" = DEFAULT ] || fail "the host's crypto policy is $policy, not DEFAULT"
-kex=$(vm 'sudo sshd -T' | sed -n 's/^kexalgorithms //p')
+# -C: the node's sshd_config has Match blocks, which -T alone refuses.
+sshd_t=$(vm 'sudo /usr/sbin/sshd -T -C user=admin,host=localhost,addr=127.0.0.1' 2>&1) || fail "sshd -T: $sshd_t"
+kex=$(sed -n 's/^kexalgorithms //p' <<<"$sshd_t")
 [ "${kex%%,*}" = mlkem768x25519-sha256 ] || fail "sshd's first key exchange is not mlkem768x25519-sha256: $kex"
 for f in $(vm 'ls /usr/share/containers/systemd/sparewall-*.container /usr/share/containers/systemd/sparewall-*.image'); do
     img=$(vm "sed -n 's/^Image=//p' $f")
@@ -289,7 +291,14 @@ vm 'rm -rf /tmp/dotpq && mkdir /tmp/dotpq && cd /tmp/dotpq &&
         "  do-not-query-localhost: no" "  module-config: iterator" "  tls-cert-bundle: /w/c.pem" \
         forward-zone: "  name: ." "  forward-tls-upstream: yes" "  forward-addr: 127.0.0.1@8853#dot.test" > u.conf'
 vm 'cd /tmp/dotpq && (timeout 60 openssl s_server -accept 127.0.0.1:8853 -cert c.pem -key k.pem \
-    -tls1_3 -groups X25519MLKEM768 -naccept 1 -brief </dev/null > srv.log 2>&1 &)'
+    -tls1_3 -groups X25519MLKEM768 -naccept 2 -brief </dev/null > srv.log 2>&1 &)'
+# The host's own OpenSSL, with the groups its policy configures (where a
+# `?` group would be skipped if this OpenSSL lacked it), gets through.
+deadline=$((SECONDS + 10))
+until vm 'openssl s_client -connect 127.0.0.1:8853 -servername dot.test </dev/null 2>&1' > dotpq-client.log; do
+    [ $SECONDS -lt $deadline ] || { tail -15 dotpq-client.log; fail "the host's OpenSSL, under its crypto policy, did not agree X25519MLKEM768"; }
+    sleep 1
+done
 unbound_img=$(vm "sed -n 's/^Image=//p' /usr/share/containers/systemd/sparewall-unbound.container")
 vm "sudo podman --storage-opt=additionalimagestore=/usr/lib/bootc/storage run -d --rm --name sw-dotpq \
     --network host -v /tmp/dotpq:/w:Z $unbound_img unbound -d -c /w/u.conf" >/dev/null
