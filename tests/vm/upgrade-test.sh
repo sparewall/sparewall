@@ -343,6 +343,18 @@ if [ "$MODE" = single ] && [ -n "$NEWER" ]; then
     at fw1 "sudo sparewall rollback $GEN" || fail "rollback to generation $GEN failed: $(gen_check)"
     at fw1 'sudo sparewall confirm' >/dev/null 2>&1 || true
 fi
+# A release without Rosenpass (#497) leaves fw2 holding a sync tunnel key
+# fw1 lacks, so the tunnel stays down until fw2, after 10 minutes with
+# neither a handshake nor a new key, goes back to WireGuard's own key
+# exchange. That wait is by design: a peer blocked for less keeps its key.
+if [ "$MODE" = pair ] \
+    && ! git -C "$REPO" cat-file -e "v$FROM:image/files/usr/share/containers/systemd/sparewall-rosenpass.container" 2>/dev/null; then
+    fell_back() {
+        grep -q "back to WireGuard's own key exchange" \
+            <<<"$(at fw2 'sudo journalctl -b -u sparewalld -o cat --no-pager')"
+    }
+    wait_for 1200 "fw2 back on WireGuard's own key exchange, beside $FROM on fw1 (#497)" fell_back
+fi
 settle_health fw1
 wait_for 300 "fw1 healthy on $FROM" healthy fw1
 [ "$(at fw1 "sudo sparewall get $CHANGE")" = "$V" ] || fail "fw1 lost the configuration in the rollback"
