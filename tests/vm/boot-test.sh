@@ -263,6 +263,68 @@ expect_group X25519 -groups X25519
 # the node's is P-256.
 expect_group X25519 -groups X25519:P-256 -tls1_2
 
+log "the OS's own key exchange is post-quantum (#499)"
+# Fedora's crypto policy decides it for sshd, OpenSSL and GnuTLS: on the
+# host, and in each provider image, which carries its own (cat as the
+# entrypoint: lego's is lego).
+policy=$(vm 'cat /etc/crypto-policies/state/current')
+[ "$policy" = DEFAULT ] || fail "the host's crypto policy is $policy, not DEFAULT"
+# -C: the node's sshd_config has Match blocks, which -T alone refuses.
+sshd_t=$(vm 'sudo /usr/sbin/sshd -T -C user=admin,host=localhost,addr=127.0.0.1' 2>&1) || fail "sshd -T: $sshd_t"
+# OpenSSH 10.6 prints the keyword as KexAlgorithms; earlier ones in lower case.
+kex=$(sed -nE 's/^[Kk]ex[Aa]lgorithms //p' <<<"$sshd_t")
+[ "${kex%%,*}" = mlkem768x25519-sha256 ] || fail "sshd's first key exchange is not mlkem768x25519-sha256: $kex"
+for f in $(vm 'ls /usr/share/containers/systemd/sparewall-*.container /usr/share/containers/systemd/sparewall-*.image'); do
+    img=$(vm "sed -n 's/^Image=//p' $f")
+    p=$(vm "sudo podman --storage-opt=additionalimagestore=/usr/lib/bootc/storage run --rm --network none --entrypoint cat $img /etc/crypto-policies/state/current") \
+        || fail "cannot read the crypto policy of $img"
+    [ "$p" = DEFAULT ] || fail "$img's crypto policy is $p, not DEFAULT"
+done
+pq_check() { vm 'sudo sparewall status -o json' | jq -c '.health.checks[] | select(.name == "crypto-policy")'; }
+pq_check | jq -e '.level == "ok"' >/dev/null || fail "the crypto-policy check is not ok: $(pq_check)"
+# Unbound's own TLS client, from its image, forwarding over TLS to a
+# server on the node that agrees X25519MLKEM768 and nothing else: CI has
+# no outside forwarder to try.
+vm 'rm -rf /tmp/dotpq && mkdir /tmp/dotpq && cd /tmp/dotpq &&
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout k.pem -out c.pem \
+        -days 1 -subj /CN=dot.test -addext subjectAltName=DNS:dot.test 2>/dev/null &&
+    printf "%s\n" server: "  interface: 127.0.0.1@5399" "  do-daemonize: no" "  username: \"\"" \
+        "  chroot: \"\"" "  directory: \"\"" "  pidfile: \"\"" "  use-syslog: no" \
+        "  do-not-query-localhost: no" "  module-config: iterator" "  tls-cert-bundle: /w/c.pem" \
+        forward-zone: "  name: ." "  forward-tls-upstream: yes" "  forward-addr: 127.0.0.1@8853#dot.test" > u.conf'
+# One server for each client, each to its first connection, as units of
+# their own: a process left behind by an SSH session did not outlive it.
+# -rev, which ignores stdin: on its stdin's end (/dev/null) s_server
+# drops a connection mid-handshake. Their output goes to the journal.
+for port in 8853 8854; do
+    vm "sudo systemd-run --quiet --collect --unit=sw-dotpq-$port -p RuntimeMaxSec=120 -p WorkingDirectory=/tmp/dotpq \
+        openssl s_server -accept 127.0.0.1:$port -cert c.pem -key k.pem -tls1_3 -groups X25519MLKEM768 -naccept 1 -rev"
+done
+# The host's own OpenSSL, with the groups its policy configures (where a
+# `?` group would be skipped if this OpenSSL lacked it), gets through.
+deadline=$((SECONDS + 10))
+until vm 'openssl s_client -connect 127.0.0.1:8854 -servername dot.test </dev/null 2>&1' > dotpq-client.log \
+    && grep -qE "^(Negotiated TLS1.3 group|Peer Temp Key|Server Temp Key): X25519MLKEM768" dotpq-client.log; do
+    [ $SECONDS -lt $deadline ] || { tail -15 dotpq-client.log; fail "the host's OpenSSL, under its crypto policy, did not agree X25519MLKEM768"; }
+    sleep 1
+done
+unbound_img=$(vm "sed -n 's/^Image=//p' /usr/share/containers/systemd/sparewall-unbound.container")
+vm "sudo podman --storage-opt=additionalimagestore=/usr/lib/bootc/storage run -d --rm --name sw-dotpq \
+    --network host -v /tmp/dotpq:/w:Z $unbound_img unbound -d -c /w/u.conf" >/dev/null
+deadline=$((SECONDS + 30))
+# The server agrees nothing else, so a handshake at all is the proof;
+# openssl's label for the group has varied between versions.
+until grep -qE "^(Negotiated TLS1.3 group|Peer Temp Key|Server Temp Key): X25519MLKEM768" \
+    <<<"$(vm 'sudo journalctl -u sw-dotpq-8853 -o cat')"; do
+    [ $SECONDS -lt $deadline ] || {
+        vm 'sudo journalctl -u sw-dotpq-8853 -o cat --no-pager | cut -c1-200; sudo podman logs sw-dotpq 2>&1 | tail -20' || true
+        fail "Unbound's TLS client did not agree X25519MLKEM768"
+    }
+    vm 'dig +time=2 +tries=1 @127.0.0.1 -p 5399 dot-pq.example. A' >/dev/null 2>&1 || true
+    sleep 1
+done
+vm 'sudo podman rm -f sw-dotpq >/dev/null; sudo systemctl stop sw-dotpq-8853 sw-dotpq-8854 2>/dev/null; sudo rm -rf /tmp/dotpq'
+
 log "live firewall drift fails readiness (issue #5)"
 ready() { vm 'curl -sk -o /dev/null -w "%{http_code}" https://localhost/readyz'; }
 [ "$(ready)" = 200 ] || fail "/readyz is $(ready) before the drift"

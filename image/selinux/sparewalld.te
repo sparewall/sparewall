@@ -122,6 +122,10 @@ corenet_tcp_connect_all_ports(sparewalld_t)
 # Names: ACME directories, backup and log destinations, the DNS-01
 # server. The suites use addresses, so this is granted by interface.
 sysnet_dns_name_resolve(sparewalld_t)
+# The crypto-policy check (#499): /etc/crypto-policies, its back-ends
+# links to /usr/share/crypto-policies.
+files_read_etc_files(sparewalld_t)
+files_read_usr_files(sparewalld_t)
 
 ########################################
 #

@@ -993,6 +993,26 @@ The design once planned `RestrictNetworkInterfaces=` and `IPAddressAllow=` on ss
 - **Packet captures** run outside the coordinator: `sparewall-capture@.service`, a dynamic user with `CAP_NET_RAW` alone, in its own domain, `sparewall_capture_t`, runs tcpdump for each connection the coordinator makes to `sparewall-capture.socket`, and the pcap streams back on that connection with nothing written to disk (#265).
 - **Secure Boot and measured boot** are optional and recommended on physical nodes; binding TPM-sealed secrets to the boot state stops a moved disk from unsealing them.
 
+### Cryptography
+
+Every place Sparewall relies on public-key cryptography, and whether a quantum computer could break it. Key exchange matters now: traffic recorded today could be decrypted once one exists ("harvest now, decrypt later"), so each key exchange is post-quantum wherever both ends allow it. A signature, by contrast, can only be forged by an attacker with a quantum computer at the time, so signatures wait for upstream support (#500).
+
+| What | Protected by | Post-quantum? |
+| --- | --- | --- |
+| SSH: admin logins, the CLI, pairing | OpenSSH, its key exchange from the host's crypto policy | Yes: `mlkem768x25519-sha256` first (needs OpenSSH 9.9 or later on the admin's side) |
+| The coordinator's HTTPS: web UI, API, health, metrics | rustls with aws-lc-rs (#496) | Yes: `X25519MLKEM768` first, with any client that offers it (current browsers, OpenSSL 3.5 or later) |
+| The coordinator's own TLS clients: ACME, the `dns-tls` probe | rustls with aws-lc-rs | Yes, with any server that offers it |
+| The sync tunnel | WireGuard, with a preshared key from Rosenpass (#497) | Yes: Rosenpass's key exchange is post-quantum, and WireGuard mixes in its key. If Rosenpass stops, the tunnel keeps its last key; only a tunnel with no handshake and no new key for 10 minutes goes back to X25519 alone, and `sync-pq` says so |
+| Remote-access and site-to-site WireGuard peers | WireGuard, with a preshared key per peer (#498) | With a `preshared_key`, yes; without one, X25519 alone, and validation warns |
+| DNS over TLS (`dns.tls_forwarders`) | Unbound, OpenSSL in its provider image | Yes: `X25519MLKEM768`, with a forwarder that offers it |
+| NTS (`ntp.nts`) | chrony, GnuTLS | Yes: `X25519-MLKEM768`, with a server that offers it |
+| Image pulls and upgrades, backups | bootc, podman and skopeo; restic (Go `crypto/tls`) | Yes: Go offers `X25519MLKEM768` by default |
+| Log forwarding, journal upload | rsyslog and systemd-journal-upload, OpenSSL or GnuTLS under the host's crypto policy | Yes, with a receiver that offers it |
+| Image and release signatures | cosign, ECDSA P-256 | No: waits on ML-DSA in sigstore and containers/image (#500) |
+| TLS certificates, SSH host and user keys, WireGuard static keys | ECDSA, Ed25519, X25519 | No: signatures and static keys wait on upstream (#500). The preshared keys above protect the WireGuard traffic all the same |
+
+OpenSSH, OpenSSL and GnuTLS on the host take their key exchange from Fedora's system-wide crypto policy. Every policy Fedora ships offers ML-KEM hybrids first, but the `NO-PQ` subpolicy, or a custom policy, can take them away, so the `crypto-policy` health check reads what each library is configured to offer and is degraded, naming what is lost, when one offers no ML-KEM. Each provider image carries its own policy (`DEFAULT`), and the VM tests check that, the host's, sshd's key exchange, and Unbound's TLS handshake on every built image.
+
 ## Bootstrap
 
 A fresh node boots into a safe built-in default that is reachable only on its management port, and receives its real configuration through the same `sparewall apply` path as every later change. Install time carries only a tiny identity, and optionally a first configuration that the node applies itself through that same path, confirming it once healthy (no secrets, no pairing).

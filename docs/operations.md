@@ -166,6 +166,18 @@ management:
 The firewall still limits SSH to what the policy allows (the
 anti-lockout rule opens it on the management network only).
 
+### Your SSH client
+
+The node's sshd offers a post-quantum key exchange first
+(`mlkem768x25519-sha256`), so a recording of an admin session today
+stays safe from a future quantum computer. An SSH client gets it from
+OpenSSH 9.9 on; an older one falls back to X25519 alone, which works
+but doesn't have that protection. To check, connect with
+`ssh -v admin@fw1 true` and look for `kex: algorithm:` in the output.
+The same goes for the `sparewall` CLI on your machine, which talks to
+the node through your own `ssh`. What else is and isn't post-quantum is
+in [design.md](design.md#cryptography).
+
 ### Tokens for scripts
 
 As root (`sudo sparewall`, or over SSH with `sudo sparewall bridge`),
@@ -1190,6 +1202,7 @@ running system, each repeated on every health request:
 | `dns-tls` | With `dns.tls_forwarders`, at least one forwarder address answers a query over TLS, its certificate verified against its name, as the resolver asks it; each that doesn't is named, with why. Asked every 5 minutes and after each change. Degraded, never failed | That the forwarder's answers are right |
 | `dns-listen` | With the default resolver, it answers on each IPv4 address it listens on that the node holds: each served network's gateway address, VPN addresses it serves, and loopback. Each is asked, from that address, for `localhost.`, which the resolver answers itself. A pair's standby holds no gateway addresses, so it asks loopback alone. Asked every 5 minutes (every 30 seconds while an address is deaf), after each change, and when the node becomes master or backup, with a few tries over 15 seconds while the resolver restarts. Degraded, never failed | IPv6, and that names resolve upstream |
 | `ddns` | On the node that updates them (standalone, or the master), each dynamic DNS entry's last update succeeded, its address is public, and its names resolve to it. Degraded, never failed | That resolvers elsewhere have the new address yet |
+| `crypto-policy` | The host's system-wide crypto policy offers a post-quantum (ML-KEM) key exchange to sshd, OpenSSL and GnuTLS (chrony's NTS), as its generated configuration under `/etc/crypto-policies/back-ends` says. Every policy Fedora ships does; the `NO-PQ` subpolicy, or a custom one, may not, and the check names what each library loses ([design.md](design.md#cryptography)). Read every 10 minutes. Degraded, never failed | The provider images' own policies, which the image's tests check |
 | `selinux` | SELinux is enforcing, and no denial by the coordinator's domain or on its types has been logged since the last acknowledgement. Degraded, never failed; it stays degraded, across reboots, until `sparewall health ack selinux`, or Acknowledge on the web UI's status page (which records who acknowledged). `sparewall_selinux_denials_total` on `/metrics` counts every denial, for alerting | Denials before sparewalld started, or of other domains on other types |
 
 Any change to the firewall made outside Sparewall (`nft flush`, an extra
@@ -1750,7 +1763,7 @@ once: when it opens, the node checks the channel and, if a newer image is
 there, starts the upgrade. It skips the window, and records why, unless:
 
 - health is `ok`, counting only the checks that bear on the node's
-  fitness (#452). A degraded `blocklists`, `dns-filters`, `devices`,
+  fitness (#452). A degraded `blocklists`, `crypto-policy`, `dns-filters`, `devices`,
   `tls`, `ddns`, `backup`, `upgrade`, `selinux`, `services` (degraded
   only for the web UI and metrics units), `reach`, `ntp-nts`, `schedules`, `shaping`,
   `log-forwarding` or `seed` doesn't skip a window: an outside
