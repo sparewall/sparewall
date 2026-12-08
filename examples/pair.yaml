@@ -88,3 +88,7 @@ vpn:
       alice-laptop:
         public_key: "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
         addresses: [10.99.0.10/32]
+        # Mixed into the key exchange, so a recording of the tunnel stays
+        # safe once quantum computers break X25519 (#498):
+        # sparewall secret set psk-alice-laptop --generate
+        preshared_key: "secret:psk-alice-laptop"

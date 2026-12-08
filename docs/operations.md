@@ -920,14 +920,37 @@ configured with the generated key then need the new one.
 
 ### Preshared keys
 
-A peer may also use a WireGuard preshared key. Like the server key it is
-a cluster secret, referenced by name; the document never holds it:
+Give every peer a WireGuard preshared key. WireGuard's own key exchange
+is X25519 alone: someone who records a tunnel's traffic today could
+decrypt it once a quantum computer can break X25519. A preshared key is
+mixed into each handshake, and a recording of a tunnel with one reveals
+nothing, as long as the key itself never crossed a link protected only by
+X25519 (#498). Validation warns about each peer without one
+(`sparewall config validate`, and the review before an apply).
+
+Like the server key, it is a cluster secret, referenced by name; the
+document never holds it:
 
 ```shell
-wg genpsk | sparewall secret set psk-laptop
+sparewall secret set psk-laptop --generate   # a new random key, as wg genpsk makes
 sparewall set "vpn.roadwarrior.peers.laptop.preshared_key=secret:psk-laptop"
 sparewall vpn client-config laptop --qr      # now includes PresharedKey
 ```
+
+In the web UI, the VPN page shows which peers have one, and **Add a
+preshared key** does all three: a new key, the change that references it
+(reviewed and applied as any other), then the peer's configuration under
+**Configuration**. The Secrets page's dialog can also generate one.
+
+**Getting it to the device.** The key goes in the peer's configuration,
+so hand that over on a channel that is itself safe from a recording:
+scan the QR code on screen, or copy it over SSH (OpenSSH negotiates a
+post-quantum key exchange). Not by email or chat.
+
+**Existing peers.** Both ends must change together: once the key is
+applied, the peer can't complete a handshake until its device has the new
+configuration, so each peer is cut off for as long as that takes. Add
+keys one peer at a time, with the device at hand.
 
 Changing the secret takes effect at once. While a referenced key is not
 set, the apply warns and health is degraded (`vpn`): that peer cannot
@@ -1026,7 +1049,7 @@ vpn_clients:
       public_key: "<the service's public key>"
       endpoint: nl1.provider.example:51820
       keepalive: 25                      # the default
-      # preshared_key: secret:provider-psk
+      preshared_key: secret:provider-psk   # if the service issues one
     dns: [10.64.0.1]                     # optional: its resolvers
     route:
       networks: [guests]

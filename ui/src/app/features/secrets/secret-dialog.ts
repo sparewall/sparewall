@@ -18,6 +18,7 @@ import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 
 import { secretNameOk } from './references';
+import { wireguardKey } from './wireguard-key';
 
 export interface SecretData {
   /** Replacing this secret; absent to add one. */
@@ -77,7 +78,12 @@ export interface SecretResult {
         @if (format(); as f) {
           <p class="hint" data-testid="format">{{ f }}</p>
         }
-        @if (file(); as f) {
+        @if (generated()) {
+          <p class="file" data-testid="generated">
+            A new random key, in WireGuard’s format.
+            <button matButton type="button" (click)="clearFile()">Clear</button>
+          </p>
+        } @else if (file(); as f) {
           <p class="file" data-testid="file">
             Read {{ f.name }}, {{ f.size }} bytes.
             <button matButton type="button" (click)="clearFile()">Clear</button>
@@ -123,6 +129,9 @@ export interface SecretResult {
           }
         }
         <p>
+          <button matButton type="button" (click)="generate()" data-testid="generate">
+            Generate a WireGuard key
+          </button>
           <button matButton type="button" (click)="picker.click()">Read from a file…</button>
           <input #picker type="file" hidden (change)="readFile(picker)" data-testid="picker" />
         </p>
@@ -180,6 +189,8 @@ export class SecretDialog {
   });
   /** A value read from a file: its name and size, never its text. */
   protected readonly file = signal<{ name: string; size: number } | undefined>(undefined);
+  /** The value is a key made here, for a VPN peer's preshared key (#498). */
+  protected readonly generated = signal(false);
   protected readonly format = computed(() =>
     expectedFormat(this.data.usedBy?.(this.model().name.trim()) ?? []),
   );
@@ -196,7 +207,7 @@ export class SecretDialog {
     required(p.value, { message: 'Enter the value.' });
     // Typed twice only when it's hidden as it's typed.
     validate(p.again, ({ value, valueOf }) =>
-      valueOf(p.lines) || this.file() || value() === valueOf(p.value)
+      valueOf(p.lines) || this.file() || this.generated() || value() === valueOf(p.value)
         ? undefined
         : { kind: 'differ', message: 'The values differ.' },
     );
@@ -248,12 +259,22 @@ export class SecretDialog {
     input.value = '';
     if (!f) return;
     const text = await f.text();
+    this.generated.set(false);
     this.file.set({ name: f.name, size: f.size });
     this.model.update((m) => ({ ...m, value: text, again: text }));
   }
 
+  /** A new random key as the value, never shown. */
+  protected generate(): void {
+    const key = wireguardKey();
+    this.file.set(undefined);
+    this.generated.set(true);
+    this.model.update((m) => ({ ...m, lines: false, value: key, again: key }));
+  }
+
   protected clearFile(): void {
     this.file.set(undefined);
+    this.generated.set(false);
     this.model.update((m) => ({ ...m, value: '', again: '' }));
   }
 

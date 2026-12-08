@@ -3,11 +3,47 @@ import { MAT_DIALOG_DATA } from '@angular/material/dialog';
 import { provideNoopAnimations } from '@angular/platform-browser/animations';
 
 import { ApiClient } from '../../api/api-client';
-import { peerRows } from './vpn';
+import { peerRows, pskName, withPsk } from './vpn';
 import { VpnConfig, VpnConfigData, qrSvg } from './vpn-config';
 
 const CONF =
   '[Interface]\nPrivateKey = aaaa\nAddress = 10.99.0.10/32\n\n[Peer]\nPublicKey = bbbb\nEndpoint = vpn.example.org:51820\n';
+
+describe('preshared keys (#498)', () => {
+  it('marks the peers that have one', () => {
+    const rows = peerRows({
+      ra: {
+        listen_port: 51820,
+        peers: { a: { preshared_key: 'secret:psk-a' }, b: {} },
+      },
+    });
+    expect(rows.map((r) => [r.peer, r.psk])).toEqual([
+      ['a', true],
+      ['b', false],
+    ]);
+  });
+
+  it('names a new key for its peer, clear of the secrets there are', () => {
+    expect(pskName('ra', 'alice', new Set())).toBe('psk-ra-alice');
+    expect(pskName('ra', 'alice', new Set(['psk-ra-alice', 'psk-ra-alice-2']))).toBe(
+      'psk-ra-alice-3',
+    );
+    expect(pskName('ra', 'bob laptop', new Set())).toBe('psk-ra-bob-laptop');
+    expect(pskName('ra', 'x'.repeat(80), new Set()).length).toBeLessThanOrEqual(64);
+  });
+
+  it('references it from the peer, leaving the document it came from alone', () => {
+    const doc = {
+      vpn: { ra: { listen_port: 51820, peers: { alice: { addresses: ['10.99.0.10/32'] } } } },
+    };
+    const draft = withPsk(doc, 'ra', 'alice', 'psk-ra-alice');
+    expect(draft.vpn.ra.peers.alice).toEqual({
+      addresses: ['10.99.0.10/32'],
+      preshared_key: 'secret:psk-ra-alice',
+    });
+    expect(doc.vpn.ra.peers.alice).toEqual({ addresses: ['10.99.0.10/32'] });
+  });
+});
 
 describe('peerRows', () => {
   it('lists each instance’s peers, with its ports, site-to-site by endpoint', () => {
@@ -29,6 +65,7 @@ describe('peerRows', () => {
         addresses: '10.99.0.10/32',
         site: false,
         ports: [51820, 53, 443],
+        psk: false,
       },
       {
         instance: 'ra',
@@ -36,6 +73,7 @@ describe('peerRows', () => {
         addresses: '10.98.0.2/30',
         site: true,
         ports: [51820, 53, 443],
+        psk: false,
       },
     ]);
     expect(peerRows(undefined)).toEqual([]);

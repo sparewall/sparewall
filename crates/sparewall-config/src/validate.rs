@@ -3168,6 +3168,9 @@ impl Validator<'_> {
             let mut used: BTreeSet<Ipv4Addr> = v.addresses.iter().map(|a| a.0.addr()).collect();
             for (pn, peer) in &v.peers {
                 let pp = format!("{p}.peers.{}", seg(pn));
+                if peer.preshared_key.is_none() {
+                    self.warn(&pp, NO_PSK);
+                }
                 if !wg_key_ok(&peer.public_key) {
                     self.err(
                         format!("{pp}.public_key"),
@@ -3250,6 +3253,14 @@ impl Validator<'_> {
             }
             if doc.vpn.contains_key(name) {
                 self.err(&p, "name is already used by a VPN instance");
+            }
+            if c.peer.preshared_key.is_none() {
+                self.warn(
+                    format!("{p}.peer"),
+                    "no preshared_key: the tunnel's key exchange is X25519 alone, so traffic \
+                     recorded now could be decrypted once quantum computers break it; add the \
+                     service's, if it issues one",
+                );
             }
             if !doc.zones.contains_key(&c.zone) {
                 self.err(format!("{p}.zone"), format!("no zone named {:?}", c.zone));
@@ -3713,3 +3724,9 @@ pub fn syslog_target(dest: &str) -> Option<(&str, Option<u16>)> {
     };
     Some((host, port))
 }
+
+/// A VPN peer without a preshared key (#498).
+const NO_PSK: &str = "no preshared_key: the tunnel's key exchange is X25519 alone, so traffic \
+                      recorded now could be decrypted once quantum computers break it; add one \
+                      (sparewall secret set NAME --generate, then preshared_key: secret:NAME), and \
+                      the same key on the peer";

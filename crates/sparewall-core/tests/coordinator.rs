@@ -1013,7 +1013,14 @@ fn pair_example() -> Value {
         "/../../examples/pair.yaml"
     ))
     .unwrap();
-    sparewall_config::parse_value(&text, sparewall_config::Format::Yaml).unwrap()
+    let mut v = sparewall_config::parse_value(&text, sparewall_config::Format::Yaml).unwrap();
+    // The example's peer has a preshared key (#498), a secret these
+    // nodes don't hold; the tests that want one set their own.
+    v["vpn"]["roadwarrior"]["peers"]["alice-laptop"]
+        .as_object_mut()
+        .unwrap()
+        .remove("preshared_key");
+    v
 }
 
 fn pair_node(name: &str) -> T {
