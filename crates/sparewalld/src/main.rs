@@ -7,6 +7,7 @@ mod backup;
 mod blocklists;
 mod capture;
 mod capture_check;
+mod crypto_policy;
 mod ddns;
 mod dhcp_ha;
 mod discover;
@@ -586,6 +587,13 @@ fn run(args: Args) -> Result<(), String> {
                     std::future::pending::<()>().await
                 }
                 ntp_nts::ntp_nts_loop(core.clone(), tx.clone()).await
+            } => Ok(()),
+            () = async {
+                // A fake system's crypto policy is the test host's.
+                if args.fake_system {
+                    std::future::pending::<()>().await
+                }
+                crypto_policy::crypto_policy_loop(core.clone(), tx.clone()).await
             } => Ok(()),
             () = scheduled::schedules_loop(core.clone(), tx.clone()) => Ok(()),
             () = shaping::shaping_loop(core.clone(), tx.clone()) => Ok(()),

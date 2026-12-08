@@ -33,7 +33,8 @@ impl Level {
 /// Checks whose `degraded` doesn't make a node unfit to hold the gateway
 /// addresses, or to be upgraded (#452): an outside service's answer
 /// (blocklists, DNS filters, certificates, dynamic DNS, backups, the NTS
-/// probe), a device set filled by its own device, a management-only unit
+/// probe), the host's crypto policy (#499: the peer's is likely the
+/// same), a device set filled by its own device, a management-only unit
 /// (`services` is degraded only for those; a data-plane one fails), a
 /// condition only an upgrade clears (SELinux), or the peer's fault seen
 /// from here (`reach`: the peer doesn't answer). `dns-tls` gates: a node
@@ -42,6 +43,7 @@ impl Level {
 pub const ADVISORY: &[&str] = &[
     "backup",
     "blocklists",
+    "crypto-policy",
     "ddns",
     "devices",
     "dns-filters",
