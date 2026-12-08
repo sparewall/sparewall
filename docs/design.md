@@ -1074,7 +1074,7 @@ Every image a node runs is built in CI, signed, and verified on the node; upgrad
 
 ### Verify on the node
 
-The image ships a containers signature policy requiring the project's signature; bootc enforces it on `switch` and `upgrade`, and Podman enforces it for Quadlet images. Unsigned or wrongly signed images are refused.
+The image ships a containers signature policy requiring the project's signature; bootc enforces it on `switch` and `upgrade`, and Podman enforces it for Quadlet images. Unsigned or wrongly signed images are refused. The policy lists the keys it trusts (`keyPaths`), so a rotation, including the eventual move to a post-quantum key, can overlap the old key and the new ([releasing.md](releasing.md#the-signing-key), #500).
 
 ### Upgrade policy
 
