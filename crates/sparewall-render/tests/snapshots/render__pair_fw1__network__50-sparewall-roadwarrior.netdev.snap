@@ -16,3 +16,4 @@ ListenPort=51820
 [WireGuardPeer]
 PublicKey=xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=
 AllowedIPs=10.99.0.10/32
+PresharedKeyFile=/run/systemd/network/sparewall-vpn-roadwarrior-alice-laptop.psk

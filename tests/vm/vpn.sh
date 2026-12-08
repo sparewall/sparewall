@@ -150,6 +150,13 @@ vpn_setup() {
     psk_of() { at "$1" 'sudo sparewall vpn client-config vpna' | sed -n 's/^PresharedKey = //p'; }
     both_psk() { [ "$(psk_of fw1)" = "$(cat "$WORK/vpna.psk")" ] && [ "$(psk_of fw2)" = "$(cat "$WORK/vpna.psk")" ]; }
     wait_for 120 "both nodes hold vpna's preshared key" both_psk
+    # vpnb has none: X25519 alone, which validation points out (#498).
+    at fw1 'sudo sparewall get -o json | sudo sparewall validate -f -' > validate.txt 2>&1 \
+        || fail "the live document doesn't validate: $(cat validate.txt)"
+    grep -q 'vpn.ra.peers.vpnb: no preshared_key' validate.txt \
+        || fail "no warning for vpnb's missing preshared key: $(cat validate.txt)"
+    grep -q 'vpn.ra.peers.vpna: no preshared_key' validate.txt \
+        && fail "a warning for vpna, which has a preshared key"
     VPN_PUB=$(server_key fw1)
     at fw1 'sudo sparewall vpn client-config vpnb --port 53' | grep -qx "Endpoint = .*:53" \
         || fail "client-config --port 53 does not use port 53"

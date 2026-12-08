@@ -678,3 +678,35 @@ fn admin_password_set_and_locked() {
     ok(&d, &["passwd", "--lock"]);
     assert_eq!(version(&d), Some(2));
 }
+
+/// `secret set --generate` stores a new random WireGuard key each time,
+/// read from nowhere, and says where it goes (#498).
+#[test]
+fn secret_set_generates_a_wireguard_key() {
+    let Some(d) = start() else { return };
+    ok(&d, &["apply", "-f", &example(), "--confirm", "0"]);
+    let set = || {
+        let o = sw(
+            &d,
+            &["secret", "set", "psk-laptop", "--generate", "--fingerprint"],
+        );
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{err}");
+        err
+    };
+    let first = set();
+    assert!(
+        first.contains("version 1") && first.contains(": 44 bytes"),
+        "{first}"
+    );
+    assert!(
+        first.contains("preshared_key to secret:psk-laptop"),
+        "{first}"
+    );
+    let second = set();
+    assert!(second.contains("version 2"), "{second}");
+    let fp = |s: &str| s.split("fingerprint ").nth(1).map(|f| f[..8].to_string());
+    assert_ne!(fp(&first), fp(&second), "{first}{second}");
+    let o = sw(&d, &["secret", "set", "x", "--generate", "--no-confirm"]);
+    assert!(!o.status.success());
+}

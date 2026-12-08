@@ -587,6 +587,12 @@ enum SecretCmd {
         /// long random passwords.
         #[arg(long)]
         fingerprint: bool,
+        /// Store a new random key instead of reading one: 32 bytes in
+        /// WireGuard's format, as `wg genpsk` makes, for a VPN peer's
+        /// `preshared_key`. It's made here and sent over this command's
+        /// connection; the peer's client configuration shows it.
+        #[arg(long, conflicts_with = "no_confirm")]
+        generate: bool,
     },
     /// List secret names and versions.
     List,
@@ -813,6 +819,14 @@ fn warn_paste_slip(what: &str, v: &str) {
 }
 
 /// The first 8 hex digits of a value's SHA-256.
+/// A new random 32-byte key, base64 as WireGuard writes keys (`wg genpsk`).
+fn wireguard_key() -> Result<String, Fail> {
+    use base64::Engine;
+    let mut k = [0u8; 32];
+    getrandom::fill(&mut k).map_err(|e| Fail::other(format!("no random bytes: {e}")))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(k))
+}
+
 fn fingerprint(v: &str) -> String {
     use sha2::Digest;
     hex::encode(&sha2::Sha256::digest(v.as_bytes())[..4])
@@ -2213,9 +2227,15 @@ impl App {
                 node,
                 no_confirm,
                 fingerprint: show,
+                generate,
             }) => {
-                let value = read_confirmed(&name, no_confirm)?;
-                warn_paste_slip(&format!("the value for {name}"), &value);
+                let value = if generate {
+                    wireguard_key()?
+                } else {
+                    let v = read_confirmed(&name, no_confirm)?;
+                    warn_paste_slip(&format!("the value for {name}"), &v);
+                    v
+                };
                 let r = self.conn().await?.set(&name, &value, Some(!node)).await??;
                 self.say(format!(
                     "Stored {} (version {}, {}): {} bytes{}.",
@@ -2229,6 +2249,14 @@ impl App {
                         String::new()
                     }
                 ));
+                if generate {
+                    self.say(format!(
+                        "A new random key. For a VPN peer: set its preshared_key to secret:{name}, \
+                         and give the peer the configuration `sparewall vpn client-config PEER` \
+                         shows, over a channel that is itself safe (on screen with --qr, or SSH, \
+                         not email)."
+                    ));
+                }
             }
             Cmd::Passwd { lock } => {
                 let value = if lock {
@@ -3467,5 +3495,25 @@ mod cap_tests {
         assert!(t.contains("down 1.2M/20M up -/5M"), "{t}");
         assert_eq!(bits(800_000), "800k");
         assert_eq!(bits(1_000_000_000), "1G");
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    #[test]
+    fn generated_keys_are_wireguard_keys() {
+        use base64::Engine;
+        let (a, b) = (wireguard_key().unwrap(), wireguard_key().unwrap());
+        assert_eq!(a.len(), 44, "{a}");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&a)
+                .unwrap()
+                .len(),
+            32
+        );
+        assert_ne!(a, b);
     }
 }

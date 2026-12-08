@@ -78,6 +78,11 @@ export function qrSvg(text: string): string {
           <img class="qr" [src]="qr()" alt="QR code of the configuration" />
         }
         <pre>{{ config() }}</pre>
+        <p class="hint" data-testid="handover">
+          Give it to the device on screen{{ data.site ? '' : ', by the QR code,' }} or over SSH, not
+          by email or chat: a copy recorded there could be read once quantum computers break today’s
+          key exchange, and the preshared key with it.
+        </p>
       }
       @if (failure(); as f) {
         <p class="error" role="alert">{{ f }}</p>
@@ -98,6 +103,10 @@ export function qrSvg(text: string): string {
     </mat-dialog-actions>
   `,
   styles: `
+    .hint {
+      color: var(--mat-sys-on-surface-variant);
+      font: var(--mat-sys-body-small);
+    }
     pre {
       font: var(--mat-sys-body-small);
       font-family: monospace;

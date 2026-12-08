@@ -132,6 +132,21 @@ describe('SecretDialog', () => {
     });
   });
 
+  it('generates a WireGuard key, never showing it (#498)', async () => {
+    const { fixture, el } = await open({ name: 'psk-ra-alice', pair: false });
+    (el.querySelector('[data-testid=generate]') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    expect(el.querySelector('[data-testid=generated]')).not.toBeNull();
+    expect(el.querySelector('input[type=password]')).toBeNull();
+    el.querySelector('form')!.dispatchEvent(new Event('submit'));
+    await fixture.whenStable();
+    const r = close.mock.calls.at(-1)![0] as { name: string; value: string; cluster: boolean };
+    expect(r.name).toBe('psk-ra-alice');
+    expect(r.value).toMatch(/^[A-Za-z0-9+/]{43}=$/);
+    expect(atob(r.value).length).toBe(32);
+    expect(el.textContent).not.toContain(r.value);
+  });
+
   it('starts the next line on Shift+Enter in the hidden value', async () => {
     const { fixture, el } = await open({ name: 'creds', pair: false });
     const value = el.querySelectorAll('input[type=password]')[0] as HTMLInputElement;

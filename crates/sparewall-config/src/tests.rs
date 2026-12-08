@@ -1069,7 +1069,8 @@ fn vpn_clients() {
     let base = || {
         json!({"private_key": "secret:provider-key", "addresses": ["10.64.12.34/32"],
                "zone": "egress",
-               "peer": {"public_key": KEY, "endpoint": "nl1.provider.example:51820"},
+               "peer": {"public_key": KEY, "endpoint": "nl1.provider.example:51820",
+                        "preshared_key": "secret:provider-psk"},
                "dns": ["10.64.0.1"], "route": {"networks": ["users"]}})
     };
     let d = client(base());
@@ -3387,5 +3388,48 @@ fn sync_post_quantum() {
         warnings(&single)
             .iter()
             .any(|w| w.contains("ignored on a standalone node"))
+    );
+}
+
+/// A WireGuard peer without a preshared key is X25519 alone: a warning,
+/// with its place, for remote-access and site-to-site peers and VPN
+/// clients (#498).
+#[test]
+fn vpn_peers_without_preshared_keys_warn() {
+    let pair = load(PAIR);
+    assert!(warnings(&pair).is_empty(), "{:?}", warnings(&pair));
+    let none = edit(
+        PAIR,
+        json!({"vpn": {"roadwarrior": {"peers": {"alice-laptop": {"preshared_key": null}}}}}),
+    );
+    assert_valid(&none);
+    let w = validate(&none);
+    let w: Vec<_> = w
+        .iter()
+        .filter(|i| i.severity == Severity::Warning)
+        .collect();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(w[0].path, "vpn.roadwarrior.peers.alice-laptop");
+    assert!(w[0].message.contains("X25519 alone"), "{w:?}");
+    assert!(w[0].message.contains("--generate"), "{w:?}");
+    let client = edit(
+        PAIR,
+        json!({"vpn_clients": {"egress": {
+                   "private_key": "secret:provider-key", "addresses": ["10.64.12.34/32"],
+                   "zone": "egress",
+                   "peer": {"public_key": "HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw=",
+                            "endpoint": "nl1.provider.example:51820"},
+                   "route": {"networks": ["users"]}}},
+               "zones": {"egress": {}}}),
+    );
+    assert_valid(&client);
+    assert!(
+        validate(&client)
+            .iter()
+            .any(|i| i.severity == Severity::Warning
+                && i.path == "vpn_clients.egress.peer"
+                && i.message.contains("if it issues one")),
+        "{:?}",
+        warnings(&client)
     );
 }
