@@ -242,6 +242,27 @@ grep -q '^node_network_receive_bytes_total{device="uplink"}' metrics.txt || {
 }
 vm 'curl -sk https://localhost/metrics' | grep -q '^node_' && fail "/metrics without a token leaked host metrics"
 
+log "the HTTPS port agrees a post-quantum key exchange (#496)"
+# What the handshake agreed, as openssl reports it, from a client
+# offering only the groups given; openssl's whole output if it agreed none.
+https_group() {
+    local out
+    out=$(vm "openssl s_client -connect localhost:443 -servername localhost $* </dev/null 2>&1" || true)
+    sed -nE 's/^(Negotiated TLS1.3 group|Peer Temp Key|Server Temp Key): ([^,]*).*/\2/p' <<<"$out" | head -1 | grep . \
+        || { echo "none:"; tail -15 <<<"$out"; }
+}
+expect_group() { # want openssl-options...
+    local want=$1 got; shift
+    got=$(https_group "$@")
+    [ "$got" = "$want" ] || fail "openssl s_client $* agreed $got, not $want"
+}
+expect_group X25519MLKEM768 -groups X25519MLKEM768
+expect_group X25519MLKEM768 -groups X25519MLKEM768:X25519
+expect_group X25519 -groups X25519
+# In TLS 1.2 the groups also limit the curve of an ECDSA certificate:
+# the node's is P-256.
+expect_group X25519 -groups X25519:P-256 -tls1_2
+
 log "live firewall drift fails readiness (issue #5)"
 ready() { vm 'curl -sk -o /dev/null -w "%{http_code}" https://localhost/readyz'; }
 [ "$(ready)" = 200 ] || fail "/readyz is $(ready) before the drift"
