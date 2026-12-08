@@ -10,7 +10,7 @@ import { ApiClient, callUrl } from '../../api/api-client';
 import { Reply, Schemas } from '../../api/api.model';
 import { Session } from '../../core/session';
 import { ConfigChanges } from '../config/config-changes';
-import { secretNameOk } from '../secrets/references';
+import { references, secretNameOk } from '../secrets/references';
 import { wireguardKey } from '../secrets/wireguard-key';
 import { VpnConfig, VpnConfigData } from './vpn-config';
 
@@ -52,14 +52,27 @@ export function peerRows(vpn: Record<string, unknown> | null | undefined): VpnPe
 }
 
 /**
- * A name for a peer's new preshared key, `psk-<instance>-<peer>`, kept
- * to the node's rules for secret names and clear of those `taken`.
+ * A name for a peer's new preshared key, `psk-<instance>-<peer>-<tag>`,
+ * kept to the node's rules for secret names and clear of those `taken`.
+ * The random tag keeps two admins adding keys at once from choosing the
+ * same name, where one's cleanup could remove the other's key.
  */
-export function pskName(instance: string, peer: string, taken: Set<string>): string {
-  const base = `psk-${instance}-${peer}`.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 60);
-  let name = base;
-  for (let n = 2; taken.has(name) || !secretNameOk(name); n++) name = `${base}-${n}`;
-  return name;
+export function pskName(
+  instance: string,
+  peer: string,
+  taken: Set<string>,
+  tag: () => string = randomTag,
+): string {
+  const base = `psk-${instance}-${peer}`.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 55);
+  for (;;) {
+    const name = `${base}-${tag()}`;
+    if (!taken.has(name) && secretNameOk(name)) return name;
+  }
+}
+
+function randomTag(): string {
+  const b = crypto.getRandomValues(new Uint8Array(4));
+  return [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
 }
 
 /** `doc` with the peer's `preshared_key` set to the secret `name`. */
@@ -195,8 +208,11 @@ export class Vpn {
 
   /**
    * Give a peer a new preshared key: made here, stored as a cluster
-   * secret, then the change that references it, reviewed and applied as
-   * any other. Not applied, the secret goes again.
+   * secret under a name of its own, then the change that references it,
+   * reviewed and applied as any other. Not applied, the secret goes
+   * again, but only once the node's active document is seen not to
+   * reference it: a reply lost after the node applied the change would
+   * otherwise look like a refusal.
    */
   protected async addPsk(r: VpnPeerRow): Promise<void> {
     if (!this.config.hasValue()) return;
@@ -229,12 +245,23 @@ export class Vpn {
     } catch (e) {
       this.problems.set([e instanceof Error ? e.message : String(e)]);
     } finally {
-      if (stored) {
-        await this.api
-          .call('org.sparewall.Secrets.Delete', { name: stored })
-          .catch(() => undefined);
-      }
+      if (stored) await this.dropUnused(stored);
       this.busy.set(false);
+    }
+  }
+
+  /** Delete the secret `name` if the active document doesn't use it. */
+  private async dropUnused(name: string): Promise<void> {
+    try {
+      const { config } = await this.api.call('org.sparewall.Firewall.GetConfig', {});
+      if (references(config, name).length) {
+        // Applied after all.
+        this.config.reload();
+        return;
+      }
+      await this.api.call('org.sparewall.Secrets.Delete', { name });
+    } catch {
+      // Unsure: an unused secret is harmless; a deleted one in use isn't.
     }
   }
 

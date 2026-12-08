@@ -23,12 +23,13 @@ describe('preshared keys (#498)', () => {
     ]);
   });
 
-  it('names a new key for its peer, clear of the secrets there are', () => {
-    expect(pskName('ra', 'alice', new Set())).toBe('psk-ra-alice');
-    expect(pskName('ra', 'alice', new Set(['psk-ra-alice', 'psk-ra-alice-2']))).toBe(
-      'psk-ra-alice-3',
+  it('names a new key for its peer, with a tag of its own, clear of the secrets there are', () => {
+    const tags = ['aaaa', 'bbbb'];
+    expect(pskName('ra', 'alice', new Set(['psk-ra-alice-aaaa']), () => tags.shift()!)).toBe(
+      'psk-ra-alice-bbbb',
     );
-    expect(pskName('ra', 'bob laptop', new Set())).toBe('psk-ra-bob-laptop');
+    expect(pskName('ra', 'bob laptop', new Set(), () => '0001')).toBe('psk-ra-bob-laptop-0001');
+    expect(pskName('ra', 'alice', new Set())).toMatch(/^psk-ra-alice-[0-9a-f]{8}$/);
     expect(pskName('ra', 'x'.repeat(80), new Set()).length).toBeLessThanOrEqual(64);
   });
 
