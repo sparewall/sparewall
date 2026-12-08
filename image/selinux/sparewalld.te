@@ -29,7 +29,8 @@ files_type(sparewalld_var_lib_t)
 # /run/sparewall: rendered configs, sockets, the helper spool.
 type sparewalld_var_run_t;
 files_pid_file(sparewalld_var_run_t)
-# /run/sparewall/dhcp, dns and metrics: the providers' rendered configs,
+# /run/sparewall/dhcp, dns, metrics, rosenpass and rosenpass-peer: the
+# providers' rendered configs (and the peer's Rosenpass public key),
 # which their containers read. Mounted without relabelling (no ":z"), so
 # they keep this type and the coordinator can still rewrite them.
 type sparewalld_provider_conf_t;
@@ -142,6 +143,8 @@ manage_dirs_pattern(sparewalld_t, sparewalld_var_run_t, sparewalld_var_run_t)
 filetrans_pattern(sparewalld_t, sparewalld_var_run_t, sparewalld_provider_conf_t, dir, "dhcp")
 filetrans_pattern(sparewalld_t, sparewalld_var_run_t, sparewalld_provider_conf_t, dir, "dns")
 filetrans_pattern(sparewalld_t, sparewalld_var_run_t, sparewalld_provider_conf_t, dir, "metrics")
+filetrans_pattern(sparewalld_t, sparewalld_var_run_t, sparewalld_provider_conf_t, dir, "rosenpass")
+filetrans_pattern(sparewalld_t, sparewalld_var_run_t, sparewalld_provider_conf_t, dir, "rosenpass-peer")
 filetrans_pattern(sparewalld_t, sparewalld_var_run_t, sparewalld_sshd_conf_t, dir, "ssh")
 manage_dirs_pattern(sparewalld_t, sparewalld_sshd_conf_t, sparewalld_sshd_conf_t)
 manage_files_pattern(sparewalld_t, sparewalld_sshd_conf_t, sparewalld_sshd_conf_t)

@@ -71,6 +71,7 @@ jobs:
       unbound: ${{ steps.refs.outputs.unbound }}
       lego: ${{ steps.refs.outputs.lego }}
       prometheus: ${{ steps.refs.outputs.prometheus }}
+      rosenpass: ${{ steps.refs.outputs.rosenpass }}
       minimal: ${{ steps.refs.outputs.minimal }}
       matrix: ${{ steps.suites.outputs.matrix }}
     steps:
@@ -169,7 +170,7 @@ jobs:
           minimal=$(podman image inspect quay.io/fedora/fedora-minimal:45 --format '{{.Digest}}')
           echo "base: $minimal fedora-minimal:45" >> "$GITHUB_STEP_SUMMARY"
           echo "minimal=$minimal" >> "$GITHUB_OUTPUT"
-          for p in kea unbound lego prometheus; do
+          for p in kea unbound lego prometheus rosenpass; do
             repo=ghcr.io/sparewall/$p
             podman build --label org.opencontainers.image.revision=${{ github.sha }} \
               --label org.sparewall.base.minimal="$minimal" \
@@ -261,6 +262,7 @@ jobs:
             --build-arg UNBOUND_IMAGE=${{ needs.providers.outputs.unbound }} \
             --build-arg LEGO_IMAGE=${{ needs.providers.outputs.lego }} \
             --build-arg PROMETHEUS_IMAGE=${{ needs.providers.outputs.prometheus }} \
+            --build-arg ROSENPASS_IMAGE=${{ needs.providers.outputs.rosenpass }} \
             --build-arg SPAREWALL_VERSION="$(.github/version.sh)" \
             --label org.opencontainers.image.revision=${{ github.sha }} \
             --label org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
@@ -446,7 +448,7 @@ jobs:
             echo "::error::cannot read $IMAGE:testing"
             exit 1
           fi
-          for repo in "$IMAGE" ghcr.io/sparewall/{kea,unbound,lego,prometheus}; do
+          for repo in "$IMAGE" ghcr.io/sparewall/{kea,unbound,lego,prometheus,rosenpass}; do
             built="$repo:sha-$short"
             digest=$(skopeo inspect --no-tags "docker://$built" | jq -r .Digest)
             [[ $digest == sha256:* ]] || { echo "::error::no digest for $built"; exit 1; }

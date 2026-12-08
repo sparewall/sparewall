@@ -161,6 +161,12 @@ if ! vm 'sudo podman --storage-opt=additionalimagestore=/usr/lib/bootc/storage i
         sudo journalctl -b --no-pager | grep -i bound | tail -20' || true
     fail "the bound Kea image is not visible to podman"
 fi
+# Rosenpass (#497): a bound image that runs, and no unit running on a
+# standalone node.
+vm 'sudo podman --storage-opt=additionalimagestore=/usr/lib/bootc/storage run --rm --network none $(sed -n "s/^Image=//p" /usr/share/containers/systemd/sparewall-rosenpass.container) sh -c "rosenpass --version && /usr/libexec/sparewall-rosenpass-start --check \"output-key peer A= key-file x exchanged\""' \
+    || fail "the bound Rosenpass image does not run"
+[ "$(vm 'systemctl is-active sparewall-rosenpass' || true)" = inactive ] \
+    || fail "Rosenpass runs on a standalone node"
 
 log "first apply, confirmed over a fresh connection"
 vm 'cat > /tmp/site.yaml' < "$HERE/site.yaml"

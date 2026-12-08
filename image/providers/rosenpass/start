@@ -1,0 +1,60 @@
+#!/bin/bash
+# Rosenpass for the pair's sync tunnel (#497), run by
+# sparewall-rosenpass.service, which sparewalld starts on a node of a pair.
+#
+# - Makes this node's key pair on first start, in the state volume;
+#   sparewalld hands the public key to the peer.
+# - Waits until it has a configuration (rendered with the generation) and
+#   the peer's public key (which sparewalld fetches over the peer link).
+# - Otherwise runs the key exchange, and publishes each *exchanged* key
+#   to /run/rosenpass/psk for sparewalld to install on the sync tunnel.
+#   A *stale* key, the random one Rosenpass writes after three minutes
+#   without an exchange, is never published: the tunnel keeps the last
+#   exchanged key rather than breaking, and sparewalld's health says how
+#   old it is.
+set -euo pipefail
+umask 077
+state=/var/lib/rosenpass
+conf=/etc/rosenpass/config.toml
+peer=/etc/rosenpass-peer/peer.pk
+out=/run/rosenpass
+# Where the configuration's key_out points: private to the container.
+key=/tmp/psk
+
+if [ "${1:-}" = --check ]; then
+    # The publishing filter, on a line Rosenpass prints.
+    case "${2:-}" in
+        "output-key peer "*" exchanged") exit 0 ;;
+        *) exit 1 ;;
+    esac
+fi
+
+if [ ! -s "$state/pk" ] || [ ! -s "$state/sk" ]; then
+    rm -f "$state/pk.new" "$state/sk.new"
+    rosenpass gen-keys --public-key "$state/pk.new" --secret-key "$state/sk.new"
+    mv -f "$state/sk.new" "$state/sk"
+    mv -f "$state/pk.new" "$state/pk"
+fi
+
+# Bash waits out a foreground command before running a trap, so the
+# work runs in the background and the script waits on it. The trap
+# signals only that work: `kill 0` would signal this shell too, and
+# re-enter the trap until bash runs out of stack.
+trap 'trap - TERM INT; kill $(jobs -p) 2>/dev/null; wait; exit 0' TERM INT
+
+until [ -s "$conf" ] && [ -s "$peer" ]; do
+    sleep 5 &
+    wait $!
+done
+
+publish() {
+    while IFS= read -r line; do
+        printf '%s\n' "$line"
+        if "$0" --check "$line"; then
+            cp "$key" "$out/.psk.new"
+            mv -f "$out/.psk.new" "$out/psk"
+        fi
+    done
+}
+rosenpass exchange-config "$conf" | publish &
+wait $!

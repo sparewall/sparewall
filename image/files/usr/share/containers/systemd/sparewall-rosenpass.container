@@ -1,0 +1,37 @@
+# Rosenpass, the post-quantum key exchange for a pair's sync tunnel
+# (#497). Started and stopped by sparewalld on a node of a pair; not
+# enabled on its own. It touches no network device: each key it publishes
+# in /run/rosenpass, sparewalld installs on the tunnel.
+[Unit]
+Description=Sparewall sync tunnel key exchange (Rosenpass)
+Documentation=https://github.com/sparewall/sparewall
+After=network-online.target sparewall-early.service
+Wants=network-online.target
+
+[Container]
+ContainerName=sparewall-rosenpass
+Image=@ROSENPASS_IMAGE@
+Pull=never
+# The image is a logically bound image in bootc's store.
+GlobalArgs=--storage-opt=additionalimagestore=/usr/lib/bootc/storage
+Network=host
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+# Its configuration, rendered with the generation.
+Volume=/run/sparewall/rosenpass:/etc/rosenpass:ro
+# The peer's public key, which sparewalld fetches over the peer link.
+Volume=/run/sparewall/rosenpass-peer:/etc/rosenpass-peer:ro
+# This node's key pair.
+Volume=sparewall-rosenpass-state:/var/lib/rosenpass:z
+# The keys it publishes.
+Volume=/run/rosenpass:/run/rosenpass:z
+LogDriver=passthrough
+
+[Service]
+# Its mounts, in case it starts before sparewalld has written them; -Z
+# gives them the policy's labels, which the container may read.
+ExecStartPre=/usr/bin/install -d -Z -m 0755 /run/sparewall/rosenpass /run/sparewall/rosenpass-peer
+ExecStartPre=/usr/bin/install -d -m 0700 /run/rosenpass
+Restart=on-failure
+RestartSec=5s
