@@ -292,10 +292,12 @@ vm 'rm -rf /tmp/dotpq && mkdir /tmp/dotpq && cd /tmp/dotpq &&
         "  chroot: \"\"" "  directory: \"\"" "  pidfile: \"\"" "  use-syslog: no" \
         "  do-not-query-localhost: no" "  module-config: iterator" "  tls-cert-bundle: /w/c.pem" \
         forward-zone: "  name: ." "  forward-tls-upstream: yes" "  forward-addr: 127.0.0.1@8853#dot.test" > u.conf'
-# One server for each client, each to its first connection.
+# One server for each client, each to its first connection, as units of
+# their own: a process left behind by an SSH session did not outlive it.
 for port in 8853 8854; do
-    vm "cd /tmp/dotpq && (timeout 60 openssl s_server -accept 127.0.0.1:$port -cert c.pem -key k.pem \
-        -tls1_3 -groups X25519MLKEM768 -naccept 1 -brief </dev/null > srv-$port.log 2>&1 &)"
+    vm "sudo systemd-run --quiet --collect --unit=sw-dotpq-$port -p RuntimeMaxSec=120 -p WorkingDirectory=/tmp/dotpq \
+        -p StandardOutput=file:/tmp/dotpq/srv-$port.log -p StandardError=file:/tmp/dotpq/srv-$port.log \
+        openssl s_server -accept 127.0.0.1:$port -cert c.pem -key k.pem -tls1_3 -groups X25519MLKEM768 -naccept 1 -brief"
 done
 # The host's own OpenSSL, with the groups its policy configures (where a
 # `?` group would be skipped if this OpenSSL lacked it), gets through.
@@ -311,15 +313,15 @@ vm "sudo podman --storage-opt=additionalimagestore=/usr/lib/bootc/storage run -d
 deadline=$((SECONDS + 30))
 # The server agrees nothing else, so a handshake at all is the proof;
 # openssl's label for the group has varied between versions.
-until vm 'grep -qE "^(Negotiated TLS1.3 group|Peer Temp Key|Server Temp Key): X25519MLKEM768" /tmp/dotpq/srv-8853.log'; do
+until vm 'sudo grep -qE "^(Negotiated TLS1.3 group|Peer Temp Key|Server Temp Key): X25519MLKEM768" /tmp/dotpq/srv-8853.log'; do
     [ $SECONDS -lt $deadline ] || {
-        vm 'cat /tmp/dotpq/srv-8853.log; sudo podman logs sw-dotpq 2>&1 | tail -20' || true
+        vm 'sudo cat /tmp/dotpq/srv-8853.log; systemctl status sw-dotpq-8853 --no-pager; sudo podman logs sw-dotpq 2>&1 | tail -20' || true
         fail "Unbound's TLS client did not agree X25519MLKEM768"
     }
     vm 'dig +time=2 +tries=1 @127.0.0.1 -p 5399 dot-pq.example. A' >/dev/null 2>&1 || true
     sleep 1
 done
-vm 'sudo podman rm -f sw-dotpq >/dev/null; rm -rf /tmp/dotpq'
+vm 'sudo podman rm -f sw-dotpq >/dev/null; sudo systemctl stop sw-dotpq-8853 sw-dotpq-8854 2>/dev/null; sudo rm -rf /tmp/dotpq'
 
 log "live firewall drift fails readiness (issue #5)"
 ready() { vm 'curl -sk -o /dev/null -w "%{http_code}" https://localhost/readyz'; }
