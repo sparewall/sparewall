@@ -242,6 +242,20 @@ grep -q '^node_network_receive_bytes_total{device="uplink"}' metrics.txt || {
 }
 vm 'curl -sk https://localhost/metrics' | grep -q '^node_' && fail "/metrics without a token leaked host metrics"
 
+log "the HTTPS port agrees a post-quantum key exchange (#496)"
+# What the handshake agreed, as openssl reports it, from a client
+# offering only the groups given.
+https_group() {
+    vm "openssl s_client -connect localhost:443 -groups $1 $2 </dev/null 2>&1" \
+        | sed -nE 's/^(Negotiated TLS1.3 group|Peer Temp Key|Server Temp Key): ([^,]*).*/\2/p' | head -1
+}
+[ "$(https_group X25519MLKEM768)" = X25519MLKEM768 ] \
+    || fail "a client offering only X25519MLKEM768 got '$(https_group X25519MLKEM768)'"
+[ "$(https_group X25519MLKEM768:X25519)" = X25519MLKEM768 ] \
+    || fail "a client offering X25519MLKEM768 first got '$(https_group X25519MLKEM768:X25519)'"
+[ "$(https_group X25519)" = X25519 ] || fail "a classical-only client got '$(https_group X25519)'"
+[ "$(https_group X25519 -tls1_2)" = X25519 ] || fail "a TLS 1.2 client got '$(https_group X25519 -tls1_2)'"
+
 log "live firewall drift fails readiness (issue #5)"
 ready() { vm 'curl -sk -o /dev/null -w "%{http_code}" https://localhost/readyz'; }
 [ "$(ready)" = 200 ] || fail "/readyz is $(ready) before the drift"

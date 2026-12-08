@@ -623,11 +623,10 @@ fn run(args: Args) -> Result<(), String> {
     })
 }
 
-/// The TLS crypto provider: *ring*. rustls 0.23.48 deprecated its
-/// `default_provider()` because *ring* has no post-quantum key exchange;
-/// moving to aws-lc-rs is a separate decision, so the deprecation is
-/// allowed here, in the one place that names the provider.
-#[allow(deprecated)]
+/// The TLS crypto provider, for the HTTPS port and every client:
+/// aws-lc-rs, which offers and prefers the hybrid post-quantum key
+/// exchange X25519MLKEM768, falling back to X25519 for a peer without it
+/// (#496). The one place that names the provider.
 pub(crate) fn crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
 }

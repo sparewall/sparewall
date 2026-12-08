@@ -88,6 +88,9 @@ fn server_config(
     key: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> Result<Arc<rustls::ServerConfig>, String> {
     let provider = Arc::new(crate::crypto_provider());
+    // TLS 1.2 stays, for scrapers and tools that lack 1.3. It costs the
+    // post-quantum key exchange nothing: a client that offers
+    // X25519MLKEM768 speaks 1.3, which can't be downgraded, and gets it.
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
@@ -569,6 +572,111 @@ async fn node_exporter() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Accepts any certificate: the handshake's key exchange is what's
+    /// under test.
+    #[derive(Debug)]
+    struct AnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::client::danger::ServerCertVerifier for AnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &rustls::pki_types::CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                m,
+                c,
+                d,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &rustls::pki_types::CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                m,
+                c,
+                d,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// Handshake with the HTTPS port's configuration from a client
+    /// offering only `groups` over `versions`: the group agreed, or the
+    /// error.
+    async fn handshake(
+        groups: &[rustls::NamedGroup],
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Result<(rustls::NamedGroup, rustls::ProtocolVersion), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let tls = Tls::new(&self_signed(dir.path(), "fw1").unwrap()).unwrap();
+        let mut provider = crate::crypto_provider();
+        provider.kx_groups.retain(|g| groups.contains(&g.name()));
+        let provider = Arc::new(provider);
+        let client = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(versions)
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
+            .with_no_client_auth();
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let acceptor = tls.acceptor();
+        let server = tokio::spawn(async move { acceptor.accept(b).await.map(|_| ()) });
+        let s = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(rustls::pki_types::ServerName::try_from("fw1").unwrap(), a)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (_, conn) = s.get_ref();
+        let got = (
+            conn.negotiated_key_exchange_group().unwrap().name(),
+            conn.protocol_version().unwrap(),
+        );
+        drop(s);
+        let _ = server.await;
+        Ok(got)
+    }
+
+    /// The HTTPS port agrees the hybrid post-quantum key exchange with a
+    /// client that offers it, even only it, and still serves classical
+    /// clients, over TLS 1.2 too (#496).
+    #[tokio::test]
+    async fn https_prefers_post_quantum_key_exchange() {
+        use rustls::NamedGroup::{X25519, X25519MLKEM768, secp256r1};
+        use rustls::ProtocolVersion::{TLSv1_2, TLSv1_3};
+        let all = rustls::ALL_VERSIONS;
+        assert_eq!(
+            handshake(&[X25519MLKEM768], all).await,
+            Ok((X25519MLKEM768, TLSv1_3))
+        );
+        assert_eq!(
+            handshake(&[X25519MLKEM768, X25519, secp256r1], all).await,
+            Ok((X25519MLKEM768, TLSv1_3))
+        );
+        assert_eq!(handshake(&[X25519], all).await, Ok((X25519, TLSv1_3)));
+        assert_eq!(
+            handshake(&[X25519, secp256r1], &[&rustls::version::TLS12]).await,
+            Ok((X25519, TLSv1_2))
+        );
+    }
 
     #[test]
     fn health_paths_stay_here() {
