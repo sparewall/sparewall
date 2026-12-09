@@ -99,8 +99,8 @@ fn hold_for(doc: &Document, node: &str, peer_reads: u32, kept: Option<&str>) -> 
         return None;
     }
     Some(format!(
-        "holding cluster secrets and configuration for {} until the sync tunnel has a \
-         post-quantum key (sync-pq says how that stands)",
+        "the sync tunnel to {} has no post-quantum key yet: cluster secrets and configuration \
+         wait for it (sync-pq says how that stands)",
         ends.peer_name
     ))
 }

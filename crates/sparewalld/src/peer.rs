@@ -254,6 +254,7 @@ impl PeerInterface {
         activate: Option<bool>,
         gated: Option<bool>,
     ) -> Result<PushReply, PeerError> {
+        refuse_held_here(&self.core, &self.events).await?;
         let g = from_peer(&generation);
         let gate = if gated.unwrap_or(false) {
             PeerGate::PeerConfirms
@@ -332,6 +333,7 @@ impl PeerInterface {
         &mut self,
         secrets: Vec<PeerSecret>,
     ) -> Result<PutSecretsReply, PeerError> {
+        refuse_held_here(&self.core, &self.events).await?;
         let mut shared = Vec::new();
         for s in secrets {
             let value = hex::decode(&s.value).map_err(|e| PeerError::Rejected {
@@ -1099,6 +1101,32 @@ async fn confirm_pushed(link: Link, id: u64) -> Result<(), String> {
     bounded("confirm", CALL_TIMEOUT, conn.confirm(id as i64)).await?;
     tracing::info!(id, "the peer confirmed our generation");
     Ok(())
+}
+
+/// Refuse a generation or secrets from the peer while this node's tunnel
+/// has no post-quantum key (#512), as the peer should have held them: a
+/// 0.12 peer doesn't. Until the peer's hello says what it reads, it is
+/// taken to run Rosenpass.
+async fn refuse_held_here(core: &Core, events: &broadcast::Sender<Value>) -> Result<(), PeerError> {
+    let held = with_core_raw(core, events, |c| {
+        let Some(doc) = c.live_document()? else {
+            return Ok(None);
+        };
+        let node = c.node().to_string();
+        let reads = doc
+            .peer_of(&node)
+            .and_then(|p| c.peer_reads_of(p))
+            .unwrap_or(u32::MAX);
+        Ok(crate::rosenpass::hold(&doc, &node, reads))
+    })
+    .await
+    .map_err(peer_error)?;
+    match held {
+        Some(why) => Err(PeerError::Rejected {
+            message: format!("not yet: {why}"),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// The schema revision the peer reads, from its hello. One that does not

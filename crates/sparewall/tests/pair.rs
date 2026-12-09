@@ -50,11 +50,17 @@ fn reexec(name: &str) -> bool {
     true
 }
 
+/// A workspace binary: beside the CLI, or, where Cargo keeps test builds
+/// apart from the final artifacts (a separate build directory), in the
+/// target directory's profile directory.
 fn bin(name: &str) -> Option<PathBuf> {
-    let p = PathBuf::from(env!("CARGO_BIN_EXE_sparewall"))
-        .parent()?
-        .join(name);
-    p.exists().then_some(p)
+    let cli = PathBuf::from(env!("CARGO_BIN_EXE_sparewall"));
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    [cli.parent()?.join(name), target.join("debug").join(name)]
+        .into_iter()
+        .find(|p| p.exists())
 }
 
 struct Node {
@@ -521,7 +527,7 @@ fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
     // Paired, but no key yet: each says so, and holds.
     for n in [&fw1, &fw2] {
         let t0 = Instant::now();
-        while !pair_check(n).contains("until the sync tunnel has a post-quantum key") {
+        while !pair_check(n).contains("has no post-quantum key yet") {
             assert!(
                 t0.elapsed() < Duration::from_secs(40),
                 "{}: the hold isn't reported: {}",
@@ -573,7 +579,8 @@ fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
     }
 
     // fw1's tunnel gets a key, agreed with fw2's current sync key: fw1
-    // sends both. fw2, still without one, holds what it would send.
+    // sends both, and fw2, still without one, refuses them, as it would
+    // from a peer that doesn't hold (0.12).
     let fw2_sync_key = "ZmVkY2JhWllYV1ZVVFNSUVBPTk1MS0pJSEdGRURDQkE=";
     let psk = "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=";
     std::fs::write(
@@ -581,14 +588,20 @@ fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
         format!("{fw2_sync_key} {psk}\n"),
     )
     .unwrap();
-    fw2.wait("fw1's generation", |s| s["sync"]["active"] == active);
-    assert!(fw2.ok(&["secret", "list"]).contains("dns-tsig"));
-    assert_eq!(fw2.ok(&["get", "networks.users.mtu"]).trim(), "1400");
-    assert!(
-        pair_check(&fw2).contains("post-quantum"),
-        "{}",
-        pair_check(&fw2)
-    );
+    let t0 = Instant::now();
+    while !std::fs::read_to_string(fw1.dir.join("log"))
+        .unwrap_or_default()
+        .contains("not yet: the sync tunnel to fw1 has no post-quantum key yet")
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(40),
+            "fw2 did not refuse fw1's secrets: {}",
+            std::fs::read_to_string(fw1.dir.join("log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(!fw2.ok(&["secret", "list"]).contains("dns-tsig"));
+    assert_ne!(fw2.status()["sync"]["active"], active);
 
     // Then fw2's: nothing is held, and both say so.
     let fw1_sync_key = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWY=";
@@ -597,6 +610,9 @@ fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
         format!("{fw1_sync_key} {psk}\n"),
     )
     .unwrap();
+    fw2.wait("fw1's generation", |s| s["sync"]["active"] == active);
+    assert!(fw2.ok(&["secret", "list"]).contains("dns-tsig"));
+    assert_eq!(fw2.ok(&["get", "networks.users.mtu"]).trim(), "1400");
     for n in [&fw1, &fw2] {
         let t0 = Instant::now();
         while !pair_check(n).starts_with("ok") {
