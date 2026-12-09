@@ -530,6 +530,7 @@ impl PeerInterface {
     }
 
     async fn fetch(&mut self, id: Option<i64>) -> Result<FetchReply, PeerError> {
+        refuse_held_here(&self.core, &self.events).await?;
         with_core_raw(&self.core, &self.events, move |c| {
             let id = match id {
                 Some(i) => i.max(0) as u64,
@@ -1103,9 +1104,9 @@ async fn confirm_pushed(link: Link, id: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuse a generation or secrets from the peer while this node's tunnel
-/// has no post-quantum key (#512), as the peer should have held them: a
-/// 0.12 peer doesn't. Until the peer's hello says what it reads, it is
+/// Refuse to take a generation or secrets from the peer, or to hand it a
+/// generation, while this node's tunnel has no post-quantum key (#512),
+/// as the peer should have held them: a 0.12 peer doesn't. Until the peer's hello says what it reads, it is
 /// taken to run Rosenpass.
 async fn refuse_held_here(core: &Core, events: &broadcast::Sender<Value>) -> Result<(), PeerError> {
     let held = with_core_raw(core, events, |c| {

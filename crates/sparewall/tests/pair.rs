@@ -602,6 +602,14 @@ fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
     }
     assert!(!fw2.ok(&["secret", "list"]).contains("dns-tsig"));
     assert_ne!(fw2.status()["sync"]["active"], active);
+    // Nor will fw2 hand fw1 a generation: fw1, keyed, asks; fw2 refuses.
+    let o = fw1.sw(&["sync", "--from", "fw2"]);
+    assert!(!o.status.success(), "fw1 took fw2's generation");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("post-quantum"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
 
     // Then fw2's: nothing is held, and both say so.
     let fw1_sync_key = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWY=";
