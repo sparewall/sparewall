@@ -1192,6 +1192,15 @@ wait_for 120 "fw1 master" is_master fw1
 [ "$(role fw2)" = BACKUP ] || fail "fw2 is $(role fw2), not BACKUP"
 at fw1 'sudo wg show swsync endpoints' | grep -q '192.168.1.3:' \
     || fail "fw1's sync tunnel does not go to fw2's LAN address: $(at fw1 'sudo wg show swsync endpoints')"
+# The client's key crosses to fw2 only once the tunnel has a post-quantum
+# key (#512).
+pq_keyed() {
+    status "$1" | jq -e '.health.checks[] | select(.name == "sync-pq")
+        | .message | startswith("post-quantum key exchanged")' >/dev/null
+}
+for n in fw1 fw2; do wait_for 180 "$n's post-quantum key on the sync tunnel" pq_keyed "$n"; done
+fw2_has_key() { grep -qw egress-key <<<"$(at fw2 'sudo sparewall secret list')"; }
+wait_for 60 "the client's key on fw2" fw2_has_key
 
 log "a lease replicated over the LAN (Kea HA in the tunnel)"
 ns tclient ip addr flush dev eth0

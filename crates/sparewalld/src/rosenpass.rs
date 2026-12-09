@@ -52,8 +52,10 @@ const ROUND: Duration = Duration::from_secs(2);
 /// How often to ask the peer whether its public key changed (a Rosenpass
 /// state volume lost, say), once it has one.
 const REASK: Duration = Duration::from_secs(600);
-/// How often to ask a peer that has none yet, or didn't answer.
-const RETRY: Duration = Duration::from_secs(30);
+/// How often to ask a peer that has none yet, or didn't answer: often,
+/// since secrets and configuration wait for the first key (#512), and the
+/// first ask after pairing often comes before the tunnel is up.
+const RETRY: Duration = Duration::from_secs(5);
 /// A key older than this, or none this long after pairing, degrades
 /// health. Rosenpass exchanges every two minutes; this rides out a
 /// reboot of the peer.
