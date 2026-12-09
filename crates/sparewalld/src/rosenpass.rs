@@ -21,8 +21,14 @@
 //!   tunnel keeps the last key: still post-quantum against a recording,
 //!   only no longer fresh. Health degrades after [`STALE`].
 //! - **Turned off** (`cluster.sync_post_quantum: false`): back to zeros.
+//! - **Nothing sensitive crosses before it** (#512): until the tunnel has
+//!   a key for the peer's current sync key, a node sends the peer neither
+//!   cluster secrets nor a generation ([`hold`]). A node rebuilt, paired
+//!   with a new sync key, gets its secrets and its configuration only once
+//!   Rosenpass has keyed the tunnel, seconds after it comes up.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
@@ -57,6 +63,47 @@ const STALE: Duration = Duration::from_secs(600);
 /// [`round`]), counted from when this process first wanted one, so a
 /// node that just booted keeps its kept key.
 const FALLBACK: Duration = Duration::from_secs(600);
+
+/// The schema revision of the first release with Rosenpass (0.12.0). A
+/// peer that reads less runs none: it is sent to as before (#512).
+const PEER_SINCE: u32 = 11;
+
+/// Where the tunnel's key is kept, for [`hold`]: [`STATE_DIR`] on a real
+/// system. Unset (a fake system, with no Rosenpass), nothing is held.
+static HOLD_STATE: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_hold_state(dir: PathBuf) {
+    let _ = HOLD_STATE.set(dir);
+}
+
+/// Why this node must not send the peer its cluster secrets or a
+/// generation yet (#512): the pair runs Rosenpass, and the tunnel has no
+/// key from it for the peer's current sync key. `peer_reads` is the
+/// schema revision the peer reads, from its hello.
+pub fn hold(doc: &Document, node: &str, peer_reads: u32) -> Option<String> {
+    let dir = HOLD_STATE.get()?;
+    let kept = std::fs::read_to_string(dir.join(STATE_PSK)).ok();
+    hold_for(doc, node, peer_reads, kept.as_deref())
+}
+
+fn hold_for(doc: &Document, node: &str, peer_reads: u32, kept: Option<&str>) -> Option<String> {
+    let ends = sparewall_render::rosenpass::ends(doc, node)?;
+    if peer_reads < PEER_SINCE {
+        return None;
+    }
+    let peer_sync_key = doc.cluster.sync_keys.get(&ends.peer_name)?;
+    if kept
+        .and_then(|k| kept_psk(k, peer_sync_key))
+        .is_some_and(|k| k != ZERO_KEY)
+    {
+        return None;
+    }
+    Some(format!(
+        "holding cluster secrets and configuration for {} until the sync tunnel has a \
+         post-quantum key (sync-pq says how that stands)",
+        ends.peer_name
+    ))
+}
 
 /// This node's public key for the peer, unless it holds it already.
 pub fn key_for_peer(have: Option<&str>) -> RosenpassKeyReply {
@@ -607,6 +654,54 @@ mod tests {
         let h = health(&s, "fw2", min(1), true);
         assert_eq!(h.level, Level::Degraded, "{h:?}");
         assert!(h.message.contains("went back to WireGuard's own"), "{h:?}");
+    }
+
+    fn paired(extra: serde_json::Value) -> Document {
+        let text = std::fs::read_to_string(format!(
+            "{}/../../examples/pair.yaml",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let d = sparewall_config::parse(&text, sparewall_config::Format::Yaml).unwrap();
+        let mut v = sparewall_config::to_value(&d);
+        sparewall_config::merge_patch(
+            &mut v,
+            &serde_json::json!({"cluster": {"sync_keys": {"fw1": K1, "fw2": K2}}}),
+        );
+        sparewall_config::merge_patch(&mut v, &extra);
+        sparewall_config::from_value(v).unwrap()
+    }
+
+    const K1: &str = "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=";
+    const K2: &str = "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjI=";
+
+    #[test]
+    fn nothing_crosses_before_the_tunnel_has_a_post_quantum_key() {
+        let d = paired(serde_json::json!({}));
+        let kept = format!("{K2} {K}\n");
+        // fw1's view: the key it holds was agreed with fw2's current sync key.
+        assert_eq!(hold_for(&d, "fw1", 11, Some(&kept)), None);
+        // None yet (a node rebuilt, or this one's state lost): held.
+        let why = hold_for(&d, "fw1", 11, None).unwrap();
+        assert!(why.contains("fw2") && why.contains("post-quantum"), "{why}");
+        // Fell back to WireGuard's "none": held.
+        assert!(hold_for(&d, "fw1", 11, Some(&format!("{K2} {ZERO_KEY}"))).is_some());
+        // A key agreed with fw2's old sync key (fw2 replaced): held.
+        assert!(hold_for(&d, "fw1", 11, Some(&format!("{K1} {K}"))).is_some());
+        // A peer on a release without Rosenpass (one rolled back to 0.11,
+        // say) is sent to as before.
+        assert_eq!(hold_for(&d, "fw1", 10, None), None);
+        // Turned off: nothing to wait for.
+        let off = paired(serde_json::json!({"cluster": {"sync_post_quantum": false}}));
+        assert_eq!(hold_for(&off, "fw1", 11, None), None);
+        // Not paired yet (no sync keys): nothing to hold for either.
+        let text = std::fs::read_to_string(format!(
+            "{}/../../examples/pair.yaml",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let unkeyed = sparewall_config::parse(&text, sparewall_config::Format::Yaml).unwrap();
+        assert_eq!(hold_for(&unkeyed, "fw1", 11, None), None);
     }
 
     #[test]

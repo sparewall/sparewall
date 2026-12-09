@@ -83,6 +83,16 @@ key reveals nothing, even to a quantum computer.
 - **A node replaced** (its sync key changed in the document) starts over:
   the tunnel runs on WireGuard's key exchange alone until the first new
   exchange, seconds later.
+- **Nothing sensitive crosses before the key** (#512). Until the tunnel
+  has a post-quantum key, a node sends its peer neither cluster secrets
+  nor configuration. `sparewall sync --from` waits too. So a node that is
+  rebuilt and paired again gets its secrets, and the configuration that
+  uses them, only once Rosenpass has keyed the tunnel. The `pair` check
+  says when sync is held. If Rosenpass stays down on either node while
+  the tunnel works, sync stays held, and `sync-pq` says why;
+  `cluster.sync_post_quantum: false` turns the hold off with the rest. A
+  peer on a release without Rosenpass (0.11 or earlier) is sent to as
+  before.
 - **Turning it off:** `cluster.sync_post_quantum: false`. Validation warns
   that the tunnel then relies on X25519 alone.
 

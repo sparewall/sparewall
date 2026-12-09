@@ -11,14 +11,27 @@ fn reexec(name: &str) -> bool {
     if std::env::var_os(INSIDE).is_some() {
         return false;
     }
-    let ok = Command::new("unshare")
+    let missing = if !Command::new("unshare")
         .args(["-rn", "true"])
         .status()
         .is_ok_and(|s| s.success())
+    {
+        Some("no unprivileged user and network namespaces")
+    } else if Command::new("ip").arg("-V").output().is_err() {
         // The test sets up its links with ip.
-        && Command::new("ip").arg("-V").output().is_ok();
-    if !ok || bin("sparewalld").is_none() {
-        eprintln!("skipping {name}: no unprivileged namespaces or ip, or sparewalld not built");
+        Some("no ip command")
+    } else if bin("sparewalld").is_none() {
+        Some("sparewalld isn't built beside the CLI")
+    } else {
+        None
+    };
+    if let Some(why) = missing {
+        // CI must run these, not skip them.
+        assert!(
+            std::env::var_os("SPAREWALL_REQUIRE_NETNS").is_none(),
+            "{name} cannot run: {why}"
+        );
+        eprintln!("skipping {name}: {why}");
         return true;
     }
     let out = Command::new("unshare")
@@ -48,10 +61,17 @@ struct Node {
     name: &'static str,
     dir: PathBuf,
     child: Option<Child>,
+    /// Where it reads the sync tunnel's post-quantum key, which secrets
+    /// and generations wait for (#512); none waits for nothing.
+    pq: Option<PathBuf>,
 }
 
 impl Node {
     fn new(root: &Path, name: &'static str) -> Node {
+        Node::with_pq(root, name, false)
+    }
+
+    fn with_pq(root: &Path, name: &'static str, pq: bool) -> Node {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -59,10 +79,16 @@ impl Node {
             format!("node: {name}\nmanagement: {{ nic: \"52:54:00:aa:00:01\" }}\n"),
         )
         .unwrap();
+        let pq = pq.then(|| {
+            let d = dir.join("pq");
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        });
         let mut n = Node {
             name,
             dir,
             child: None,
+            pq,
         };
         n.start();
         n
@@ -78,6 +104,11 @@ impl Node {
             .arg("--identity")
             .arg(self.dir.join("id.yaml"))
             .args(["--fake-system", "--https", "off"])
+            .args(
+                self.pq
+                    .iter()
+                    .flat_map(|d| [std::ffi::OsStr::new("--pq-state"), d.as_os_str()]),
+            )
             .env("SPAREWALL_LOG", "info")
             .stderr(log)
             .spawn()
@@ -206,6 +237,23 @@ fn pair_pushes_refuses_and_catches_up() {
     fw2.ok(&["apply", "-f", doc, "--confirm", "0"]);
     fw1.wait("in sync", |s| s["sync"]["state"] == "in-sync");
     fw2.wait("in sync", |s| s["sync"]["state"] == "in-sync");
+
+    // The example's peer has a preshared key (#498): set it, once, on fw1.
+    let mut set = Command::new(env!("CARGO_BIN_EXE_sparewall"))
+        .args(["secret", "set", "psk-alice-laptop"])
+        .env("SPAREWALL_SOCKET", fw1.dir.join("fw.sock"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        set.stdin
+            .take()
+            .unwrap()
+            .write_all(b"MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM=\n")
+            .unwrap();
+    }
+    assert!(set.wait().unwrap().success());
 
     // Each node generated a VPN server key when it applied the pairing
     // document; they converge on the first one.
@@ -420,5 +468,145 @@ fn pair_pushes_refuses_and_catches_up() {
             s["sync"]["state"] == "in-sync"
         });
         assert_eq!(n.ok(&["get", "networks.users.mtu"]).trim(), "900");
+    }
+}
+
+/// The pair's own check, from a node's status.
+fn pair_check(n: &Node) -> String {
+    let s = n.status();
+    s["health"]["checks"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["name"] == "pair"))
+        .map(|c| {
+            format!(
+                "{} {}",
+                c["level"].as_str().unwrap_or(""),
+                c["message"].as_str().unwrap_or("")
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// Until the sync tunnel has a post-quantum key, a node sends its peer
+/// neither cluster secrets nor a generation (#512).
+#[test]
+fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
+    if reexec("pair_holds_secrets_and_changes_until_a_post_quantum_key") {
+        return;
+    }
+    for a in ["169.254.77.1/30", "169.254.77.2/30"] {
+        assert!(
+            Command::new("ip")
+                .args(["addr", "add", a, "dev", "lo"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert!(
+        Command::new("ip")
+            .args(["link", "set", "lo", "up"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let root = tempfile::tempdir().unwrap();
+    let doc = pair_doc(root.path());
+    let doc = doc.to_str().unwrap();
+    let fw1 = Node::with_pq(root.path(), "fw1", true);
+    let fw2 = Node::with_pq(root.path(), "fw2", true);
+    fw1.ok(&["apply", "-f", doc, "--confirm", "0"]);
+    fw2.ok(&["apply", "-f", doc, "--confirm", "0"]);
+
+    // Paired, but no key yet: each says so, and holds.
+    for n in [&fw1, &fw2] {
+        let t0 = Instant::now();
+        while !pair_check(n).contains("until the sync tunnel has a post-quantum key") {
+            assert!(
+                t0.elapsed() < Duration::from_secs(40),
+                "{}: the hold isn't reported: {}",
+                n.name,
+                pair_check(n)
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        assert!(pair_check(n).starts_with("degraded"), "{}", pair_check(n));
+    }
+    let mut set = Command::new(env!("CARGO_BIN_EXE_sparewall"))
+        .args(["secret", "set", "dns-tsig"])
+        .env("SPAREWALL_SOCKET", fw1.dir.join("fw.sock"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        set.stdin.take().unwrap().write_all(b"hunter2\n").unwrap();
+    }
+    assert!(set.wait().unwrap().success());
+    fw1.ok(&["set", "networks.users.mtu=1400", "--confirm", "0"]);
+    let active = fw1.status()["sync"]["active"].clone();
+    // Two sync rounds (10 s each) with nothing crossing.
+    std::thread::sleep(Duration::from_secs(22));
+    assert!(
+        !fw2.ok(&["secret", "list"]).contains("dns-tsig"),
+        "the secret crossed before the key"
+    );
+    assert_ne!(
+        fw2.status()["sync"]["active"],
+        active,
+        "the generation crossed before the key"
+    );
+    // `sync --from` moves no generation either way meanwhile.
+    for (n, from) in [(&fw1, "fw1"), (&fw2, "fw1")] {
+        let o = n.sw(&["sync", "--from", from]);
+        assert!(
+            !o.status.success(),
+            "{}: sync --from {from} went through",
+            n.name
+        );
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("post-quantum"),
+            "{}: {}",
+            n.name,
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    // fw1's tunnel gets a key, agreed with fw2's current sync key: fw1
+    // sends both. fw2, still without one, holds what it would send.
+    let fw2_sync_key = "ZmVkY2JhWllYV1ZVVFNSUVBPTk1MS0pJSEdGRURDQkE=";
+    let psk = "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=";
+    std::fs::write(
+        fw1.pq.as_ref().unwrap().join("psk"),
+        format!("{fw2_sync_key} {psk}\n"),
+    )
+    .unwrap();
+    fw2.wait("fw1's generation", |s| s["sync"]["active"] == active);
+    assert!(fw2.ok(&["secret", "list"]).contains("dns-tsig"));
+    assert_eq!(fw2.ok(&["get", "networks.users.mtu"]).trim(), "1400");
+    assert!(
+        pair_check(&fw2).contains("post-quantum"),
+        "{}",
+        pair_check(&fw2)
+    );
+
+    // Then fw2's: nothing is held, and both say so.
+    let fw1_sync_key = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWY=";
+    std::fs::write(
+        fw2.pq.as_ref().unwrap().join("psk"),
+        format!("{fw1_sync_key} {psk}\n"),
+    )
+    .unwrap();
+    for n in [&fw1, &fw2] {
+        let t0 = Instant::now();
+        while !pair_check(n).starts_with("ok") {
+            assert!(
+                t0.elapsed() < Duration::from_secs(40),
+                "{}: still held: {}",
+                n.name,
+                pair_check(n)
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 }
