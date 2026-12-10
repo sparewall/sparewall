@@ -413,6 +413,11 @@ same_secrets() { [ "$(secrets "$1")" = "$(secrets "$2")" ]; }
 # The document without the sync keys (a new install gets a new one).
 unkeyed() { at "$1" 'sudo sparewall export -o json' | jq -S 'del(.cluster.sync_keys)'; }
 holds_lease() { at "$1" "sudo grep -q '^$LEASE,' $LEASES"; }
+# A new connection: the cut in 3 broke the first one.
+sudo pkill -f "$HERE/echo.py client 198.51.100.10" 2>/dev/null || true
+ns users python3 "$HERE/echo.py" client 198.51.100.10 > flow.log 2>&1 &
+wait_for 30 "echoes through fw1 on a new connection" echoes
+count=$(echoes)
 pq_ok() { [ "$(check "$1" sync-pq)" = ok ]; }
 v6_through() { ns users ping -6 -c 1 -W 2 -I "$c6b" 2001:db8:ffff::1 >/dev/null; }
 # What the node's journal says first: the tunnel's post-quantum key, or
