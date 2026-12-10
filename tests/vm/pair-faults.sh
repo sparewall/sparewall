@@ -483,6 +483,9 @@ rebuild() { # node peer (the master)
     sleep 5
     count=$(flowing "$count" "the failover to the rebuilt $n")
     wait_for 120 "$p back as the backup" is_backup "$p"
+    # The backup's own traffic goes out through the new master, once
+    # the handover has settled.
+    wait_for 60 "$p's own traffic out through $n" egress "$p"
     check_lease "$n" "$p"
     wait_for 30 "IPv6 through the rebuilt $n" v6_through
     wait_for 60 "$n advertising $P6B/64 from fe80::1" ra_from_gateway "$P6B"
