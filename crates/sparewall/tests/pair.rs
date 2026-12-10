@@ -116,6 +116,8 @@ impl Node {
                     .flat_map(|d| [std::ffi::OsStr::new("--pq-state"), d.as_os_str()]),
             )
             .env("SPAREWALL_LOG", "info")
+            // To the log file, not the journal (a CI runner sets it).
+            .env_remove("JOURNAL_STREAM")
             .stderr(log)
             .spawn()
             .unwrap();
@@ -260,6 +262,14 @@ fn pair_pushes_refuses_and_catches_up() {
             .unwrap();
     }
     assert!(set.wait().unwrap().success());
+    let t0 = Instant::now();
+    while !fw2.ok(&["secret", "list"]).contains("psk-alice-laptop") {
+        assert!(
+            t0.elapsed() < Duration::from_secs(40),
+            "the preshared key did not reach fw2"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
 
     // Each node generated a VPN server key when it applied the pairing
     // document; they converge on the first one.
@@ -588,18 +598,11 @@ fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
         format!("{fw2_sync_key} {psk}\n"),
     )
     .unwrap();
-    let t0 = Instant::now();
-    while !std::fs::read_to_string(fw1.dir.join("log"))
-        .unwrap_or_default()
-        .contains("not yet: the sync tunnel to fw1 has no post-quantum key yet")
-    {
-        assert!(
-            t0.elapsed() < Duration::from_secs(40),
-            "fw2 did not refuse fw1's secrets: {}",
-            std::fs::read_to_string(fw1.dir.join("log")).unwrap_or_default()
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    fw1.wait("fw2's refusal", |s| {
+        s["sync"]["last_error"].as_str().is_some_and(|e| {
+            e.contains("not yet: the sync tunnel to fw1 has no post-quantum key yet")
+        })
+    });
     assert!(!fw2.ok(&["secret", "list"]).contains("dns-tsig"));
     assert_ne!(fw2.status()["sync"]["active"], active);
     // Nor will fw2 hand fw1 a generation: fw1, keyed, asks; fw2 refuses.
