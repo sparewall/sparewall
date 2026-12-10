@@ -292,6 +292,46 @@ What a hold cannot prove: Kea HA serves nothing while held, so leases
 are first handed out after the cutover; VRRP elections are first held
 then too.
 
+## Rebuilding one node
+
+A node that is lost, or reinstalled on purpose (a new disk, or a new
+root filesystem), is rebuilt beside its peer, which keeps the pair in
+service and hands the new node everything it needs. Nothing needs to
+come from a backup.
+
+1. If the node still runs, move the gateway addresses off it
+   (`sparewall failover --to <peer>`), then shut it down.
+2. Install it again with the **same node name**
+   ([getting-started.md](getting-started.md)). It comes up in bootstrap
+   mode with a new sync key, since a node's keys never leave it.
+3. Read its new key:
+   ```shell
+   ssh admin@fw2 sudo sparewall status | grep 'sync key'
+   ```
+4. On the peer, replace the old key with it. The peer can't reach the
+   node it knew, so the change needs `--allow-diverge`:
+   ```shell
+   ssh admin@fw1 sudo sparewall set cluster.sync_keys.fw2=<new key> --confirm 0 --allow-diverge
+   ```
+5. Apply the peer's document on the new node:
+   ```shell
+   ssh admin@fw1 sudo sparewall export -o json | ssh admin@fw2 'cat > /tmp/pair.json'
+   ssh admin@fw2 sudo sparewall apply -f /tmp/pair.json --confirm 0
+   ```
+6. The tunnel comes up and Rosenpass keys it. Only then does the peer
+   send the cluster secrets and the configuration (#512), so the
+   remote-access keys and preshared keys arrive over a post-quantum
+   tunnel. Kea's HA copies the leases, and conntrackd copies the
+   connection tracking.
+7. Wait until `sparewall status` says `in-sync` on both nodes, and the
+   `sync-pq` and `pair` checks are ok. The new node is the backup.
+   `sparewall failover --to fw2` moves the addresses back to it, if you
+   want it to be the master.
+
+To rebuild both nodes, do one, then the other: the pair stays in service
+throughout. CI rebuilds each node of a pair in turn this way, with a
+connection through the pair that never breaks (#513).
+
 ## Failover
 
 A node whose health is **failed** puts its VRRP instances into FAULT and

@@ -9,7 +9,11 @@
 #      connection move to fw2; fw1 returns as the backup.
 #   3. One service VLAN is cut on the master's side only (an asymmetric
 #      failure): the roles over time are recorded.
-#   4. Both nodes are destroyed, reinstalled and restored from their
+#   4. One node at a time is destroyed, reinstalled and paired again
+#      with its new sync key beside the running peer, which hands it the
+#      configuration, the cluster secrets and the leases; it then takes
+#      over (#513). First fw2, then fw1.
+#   5. Both nodes are destroyed, reinstalled and restored from their
 #      backup bundles, then re-paired with their new sync keys.
 #
 # IPv6 (#215) is turned on between 1 and 2: a leased WAN by DHCPv6 and a
@@ -397,7 +401,93 @@ check_lease fw1 fw2
 settle() { in_sync fw1 && in_sync fw2; }
 wait_for 120 "the pair in sync again" settle
 
-# --- 4. both nodes destroyed and restored
+# --- 4. one node at a time rebuilt beside its running peer (#513)
+# The route each node takes to a new root filesystem (#328): reinstall
+# it, put its new sync key in the document on the peer, and apply the
+# peer's document on it ("One node destroyed" in design.md). The pair
+# carries traffic throughout.
+LEASES=/var/lib/containers/storage/volumes/sparewall-kea-leases/_data/kea-leases4.csv
+LEASE=$(ns users ip -4 -br addr show dev eth0 | awk '{print $3}' | cut -d/ -f1)
+secrets() { at "$1" 'sudo sparewall secret list -o json' | jq -c '[.[].name] | sort'; }
+same_secrets() { [ "$(secrets "$1")" = "$(secrets "$2")" ]; }
+# The document without the sync keys (a new install gets a new one).
+unkeyed() { at "$1" 'sudo sparewall export -o json' | jq -S 'del(.cluster.sync_keys)'; }
+holds_lease() { at "$1" "sudo grep -q '^$LEASE,' $LEASES"; }
+pq_ok() { [ "$(check "$1" sync-pq)" = ok ]; }
+v6_through() { ns users ping -6 -c 1 -W 2 -I "$c6b" 2001:db8:ffff::1 >/dev/null; }
+# What the node's journal says first: the tunnel's post-quantum key, or
+# a cluster secret from the peer (#512). psk-vpna was set on fw1 only, so
+# a rebuilt node only ever stores it as the peer's.
+first_of() { # node
+    at "$1" 'sudo journalctl -b -u sparewalld -o json' | jq -rn 'first(inputs | select(
+        .MESSAGE == "the sync tunnel has a post-quantum key"
+        or (.MESSAGE == "stored secret" and .F_NAME == "psk-vpna"))) | .MESSAGE'
+}
+rebuild() { # node peer (the master)
+    local n=$1 p=$2 since k
+    log "rebuilding $n beside $p, the master"
+    is_master "$p" || fail "$p is not the master"
+    same_secrets "$n" "$p" || fail "$n and $p hold different secrets before the rebuild"
+    holds_lease "$p" || fail "$p does not hold the lease of $LEASE"
+    since=$(at "$p" 'date +%s')
+    # Its report goes with it: take it now.
+    ! declare -F selinux_report >/dev/null || (selinux_report "at $n" "$n") || echo "$n: no SELinux report"
+    stop_vm "$n"
+    rm -f "$n.qcow2"
+    case $n in fw1) boot "${FW1[@]}" ;; fw2) boot "${FW2[@]}" ;; esac
+    wait_for 900 "$n SSH" at "$n" true
+    wait_for 120 "$p to lose $n" unreachable "$p"
+    is_master "$p" || fail "$p gave up the gateway while $n was rebuilt"
+    count=$(flowing "$count" "$n reinstalled")
+    [ "$(role "$n")" = bootstrap ] || fail "the reinstalled $n is not in bootstrap mode"
+    full_audit "at $n" "$n"
+
+    # Its new key into the peer's document (the peer is unreachable, so
+    # with --allow-diverge), then the peer's document onto it.
+    k=$(status "$n" | jq -r .sync.sync_public_key)
+    at "$p" "sudo sparewall set cluster.sync_keys.$n=$k --confirm 0 --allow-diverge"
+    at "$p" 'sudo sparewall export -o json' | at "$n" 'cat > /tmp/pair.json'
+    at "$n" 'sudo sparewall apply -f /tmp/pair.json --confirm 0' || fail "applying the pair's document on $n failed"
+    wait_for 300 "$p in sync with the rebuilt $n" in_sync "$p"
+    wait_for 120 "$n in sync" in_sync "$n"
+    is_master "$p" || fail "$p gave up the gateway when $n was paired again"
+    [ "$(role "$n")" = BACKUP ] || fail "the rebuilt $n is $(role "$n"), not BACKUP"
+    count=$(flowing "$count" "$n paired again")
+
+    # It holds what the pair holds.
+    [ "$(unkeyed "$n")" = "$(unkeyed "$p")" ] || {
+        diff -u <(unkeyed "$p") <(unkeyed "$n") || true
+        fail "the rebuilt $n's document differs from $p's"
+    }
+    wait_for 60 "every cluster secret on $n" same_secrets "$n" "$p"
+    [ "$(at "$n" 'sudo wg show ra public-key')" = "$(at "$p" 'sudo wg show ra public-key')" ] \
+        || fail "the rebuilt $n has its own remote-access key, not the pair's"
+    wait_for 120 "$n to hold the lease of $LEASE (Kea's HA)" holds_lease "$n"
+    for x in "$n" "$p"; do wait_for 60 "$x's sync-pq ok" pq_ok "$x"; done
+    # Nothing secret crossed before the post-quantum key (#512): the peer
+    # held, and the rebuilt node stored the secret after its key.
+    grep -q "the sync tunnel to $n has no post-quantum key yet" \
+        <<<"$(at "$p" "sudo journalctl -u sparewalld --since @$since -o cat")" \
+        || fail "$p never held sync for the rebuilt $n"
+    [ "$(first_of "$n")" = "the sync tunnel has a post-quantum key" ] \
+        || fail "the rebuilt $n stored psk-vpna before the tunnel had a post-quantum key"
+
+    # It takes over, connections and all.
+    wait_for 120 "the rebuilt $n healthy" healthy "$n"
+    at "$p" "sudo sparewall failover --to $n" || fail "failover to the rebuilt $n failed"
+    is_master "$n" || fail "the rebuilt $n is $(role "$n") after the failover"
+    gateway || fail "gateway unreachable after the failover to the rebuilt $n"
+    sleep 5
+    count=$(flowing "$count" "the failover to the rebuilt $n")
+    wait_for 120 "$p back as the backup" is_backup "$p"
+    check_lease "$n" "$p"
+    wait_for 30 "IPv6 through the rebuilt $n" v6_through
+    wait_for 60 "$n advertising $P6B/64 from fe80::1" ra_from_gateway "$P6B"
+}
+rebuild fw2 fw1
+rebuild fw1 fw2
+
+# --- 5. both nodes destroyed and restored
 log "backups of both nodes"
 sudo pkill -f "$HERE/echo.py" 2>/dev/null || true
 start_rest_server
@@ -416,9 +506,7 @@ for n in fw1 fw2; do
     at "$n" 'sudo sparewall backup' 2>&1 | grep -q snapshot || fail "$n's bundle was not sent"
     at "$n" 'sudo sparewall secret list -o json' | jq -c '[.[].name]' > "secrets-$n.json"
 done
-# The document as each node had it, without the sync keys (new installs
-# get new ones).
-unkeyed() { at "$1" 'sudo sparewall export -o json' | jq -S 'del(.cluster.sync_keys)'; }
+# The document as each node had it.
 unkeyed fw1 > before.json
 
 log "destroying both nodes"
