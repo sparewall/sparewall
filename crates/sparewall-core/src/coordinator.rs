@@ -345,6 +345,15 @@ impl<S: System> Coordinator<S> {
         }
     }
 
+    /// The schema revision `peer` reads, as it last said in a hello
+    /// (#224); none until it has.
+    pub fn peer_reads_of(&self, peer: &str) -> Option<u32> {
+        self.peer_reads
+            .as_ref()
+            .filter(|(n, _)| n == peer)
+            .map(|(_, r)| *r)
+    }
+
     /// Record what the peer reads, from its hello, or forget it (`None`:
     /// there is no peer). A failed hello changes nothing: what the peer
     /// last said holds while it is out of reach, and across a restart

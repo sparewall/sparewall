@@ -53,6 +53,10 @@ pub struct PairStatus {
     /// Cluster secret versions last delivered to the peer.
     #[serde(skip)]
     pub secrets_sent: Vec<(String, u64, bool)>,
+    /// Why nothing is sent to the peer yet: no post-quantum key on the
+    /// tunnel (#512).
+    #[serde(skip)]
+    pub held: Option<String>,
     /// While a sync-link change is in doubt: when the peer was last
     /// reached, or this node last switched links to look for it.
     #[serde(skip)]
@@ -250,6 +254,7 @@ impl PeerInterface {
         activate: Option<bool>,
         gated: Option<bool>,
     ) -> Result<PushReply, PeerError> {
+        refuse_held_here(&self.core, &self.events).await?;
         let g = from_peer(&generation);
         let gate = if gated.unwrap_or(false) {
             PeerGate::PeerConfirms
@@ -328,6 +333,7 @@ impl PeerInterface {
         &mut self,
         secrets: Vec<PeerSecret>,
     ) -> Result<PutSecretsReply, PeerError> {
+        refuse_held_here(&self.core, &self.events).await?;
         let mut shared = Vec::new();
         for s in secrets {
             let value = hex::decode(&s.value).map_err(|e| PeerError::Rejected {
@@ -524,6 +530,7 @@ impl PeerInterface {
     }
 
     async fn fetch(&mut self, id: Option<i64>) -> Result<FetchReply, PeerError> {
+        refuse_held_here(&self.core, &self.events).await?;
         with_core_raw(&self.core, &self.events, move |c| {
             let id = match id {
                 Some(i) => i.max(0) as u64,
@@ -797,6 +804,11 @@ fn set_checks(pair: &PairStatus) -> Vec<Check> {
         };
     }
     let peer = pair.peer.clone().unwrap_or_default();
+    if pair.reachable
+        && let Some(why) = &pair.held
+    {
+        return vec![Check::new("pair", Level::Degraded, why.clone())];
+    }
     let (level, msg) = match &pair.state {
         Some(SyncState::InSync) => (Level::Ok, format!("in sync with {peer}")),
         Some(SyncState::Applying) => (Level::Ok, "applying".to_string()),
@@ -855,6 +867,7 @@ async fn sync_once(
         PairStatus {
             secrets_sent: p.secrets_sent.clone(),
             doubt_since: p.doubt_since.filter(|_| doubt.is_some()),
+            held: p.held.clone(),
             ..Default::default()
         }
     };
@@ -873,9 +886,7 @@ async fn sync_once(
                 status.peer_role = h.role.clone();
                 // What the peer reads, for refusing a change it could not
                 // (#168). One that does not say reads revision 1 only.
-                let reads = h
-                    .schema
-                    .map_or(1, |s| s.clamp(1, i64::from(u32::MAX)) as u32);
+                let reads = reads_of(&h);
                 let name = h.node.clone();
                 let _ = with_core_raw(core, events, move |c| {
                     c.set_peer_reads(Some((name, reads)));
@@ -886,11 +897,26 @@ async fn sync_once(
                 if !h.delegated.is_empty() {
                     status.peer_delegated = Some((std::time::Instant::now(), h.delegated.clone()));
                 }
+                // Neither secrets nor a generation before the tunnel has a
+                // post-quantum key (#512).
+                let held = doc
+                    .as_ref()
+                    .and_then(|d| crate::rosenpass::hold(d, &node, reads));
+                match (&status.held, &held) {
+                    (None, Some(why)) => tracing::info!(peer, "{why}"),
+                    (Some(_), None) => tracing::info!(
+                        peer,
+                        "the sync tunnel has a post-quantum key: sending secrets and configuration"
+                    ),
+                    _ => {}
+                }
+                status.held = held;
                 // Tombstones only to a peer that reads them (#442): an
                 // older one would store an empty secret.
                 let tombstones = h.protocol >= 4;
-                if let Err(e) =
-                    send_secrets(core, events, link, tombstones, &mut status.secrets_sent).await
+                if status.held.is_none()
+                    && let Err(e) =
+                        send_secrets(core, events, link, tombstones, &mut status.secrets_sent).await
                 {
                     tracing::warn!(peer, error = %e, "sending secrets to the peer failed");
                     status.last_error = Some(e);
@@ -931,6 +957,7 @@ async fn sync_once(
                     let _ = with_core_raw(core, events, |c| c.peer_followed()).await;
                 }
                 if state == SyncState::PeerBehind
+                    && status.held.is_none()
                     && pending.is_none()
                     && !h.pending
                     && let Err(e) = push_missing(core, events, link, &local, &pv, gated).await
@@ -999,6 +1026,7 @@ async fn sync_once(
                 }
                 // Resend everything once it is back (it may be a new node).
                 status.secrets_sent.clear();
+                status.held = None;
                 status.state = Some(SyncState::PeerUnreachable);
                 status.last_error = Some(e);
             }
@@ -1074,6 +1102,53 @@ async fn confirm_pushed(link: Link, id: u64) -> Result<(), String> {
     bounded("confirm", CALL_TIMEOUT, conn.confirm(id as i64)).await?;
     tracing::info!(id, "the peer confirmed our generation");
     Ok(())
+}
+
+/// Refuse to take a generation or secrets from the peer, or to hand it a
+/// generation, while this node's tunnel has no post-quantum key (#512),
+/// as the peer should have held them: a 0.12 peer doesn't. Until the peer's hello says what it reads, it is
+/// taken to run Rosenpass.
+async fn refuse_held_here(core: &Core, events: &broadcast::Sender<Value>) -> Result<(), PeerError> {
+    let held = with_core_raw(core, events, |c| {
+        let Some(doc) = c.live_document()? else {
+            return Ok(None);
+        };
+        let node = c.node().to_string();
+        let reads = doc
+            .peer_of(&node)
+            .and_then(|p| c.peer_reads_of(p))
+            .unwrap_or(u32::MAX);
+        Ok(crate::rosenpass::hold(&doc, &node, reads))
+    })
+    .await
+    .map_err(peer_error)?;
+    match held {
+        Some(why) => Err(PeerError::Rejected {
+            message: format!("not yet: {why}"),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The schema revision the peer reads, from its hello. One that does not
+/// say reads revision 1 only.
+fn reads_of(h: &HelloReply) -> u32 {
+    h.schema
+        .map_or(1, |s| s.clamp(1, i64::from(u32::MAX)) as u32)
+}
+
+/// Refuse to move a generation either way while the tunnel has no
+/// post-quantum key (#512): it would run without the secrets, which wait
+/// for the key too.
+fn refuse_held(
+    doc: Option<&sparewall_config::Document>,
+    node: &str,
+    h: &HelloReply,
+) -> Result<(), String> {
+    match doc.and_then(|d| crate::rosenpass::hold(d, node, reads_of(h))) {
+        Some(why) => Err(format!("{why}; try again once it has one")),
+        None => Ok(()),
+    }
 }
 
 async fn hello(link: Link, node: &str) -> Result<HelloReply, String> {
@@ -1168,7 +1243,9 @@ pub async fn push_first(
         .and_then(|d| tunnel_addrs(d, &node))
         .ok_or("this node is not paired")?;
     let link = Link { own, peer };
-    if hello(link, &node).await?.protocol < 3 {
+    let h = hello(link, &node).await?;
+    refuse_held(doc.as_ref(), &node, &h)?;
+    if h.protocol < 3 {
         return Err(format!(
             "{name} cannot take a sync-link change first (an older release); upgrade it, \
              or apply the change on both nodes with --allow-diverge"
@@ -1205,6 +1282,7 @@ pub async fn take_from_peer(
         .and_then(|d| tunnel_addrs(d, &node))
         .ok_or("this node is not paired")?;
     let link = Link { own, peer };
+    refuse_held(doc.as_ref(), &node, &hello(link, &node).await?)?;
     let mut conn = connect(link).await?;
     let f = bounded("fetch", CALL_TIMEOUT, conn.fetch(None)).await?;
     let g = from_peer(&f.generation);
@@ -1268,7 +1346,9 @@ pub async fn give_to_peer(
     })
     .await
     .map_err(|e| e.to_string())?;
-    let gated = hello(link, &node).await?.protocol >= 2;
+    let h = hello(link, &node).await?;
+    refuse_held(doc.as_ref(), &node, &h)?;
+    let gated = h.protocol >= 2;
     let mut conn = connect(link).await?;
     bounded(
         "push",

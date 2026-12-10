@@ -107,6 +107,11 @@ struct Args {
     /// Use an in-memory fake system instead of the real one (testing only).
     #[arg(long, hide = true, env = "SPAREWALL_FAKE_SYSTEM")]
     fake_system: bool,
+    /// Where the sync tunnel's post-quantum key is kept, which secrets and
+    /// generations wait for (#512); default /var/lib/sparewall/rosenpass,
+    /// none with a fake system (testing only).
+    #[arg(long, hide = true)]
+    pq_state: Option<PathBuf>,
 }
 
 fn init_logging() {
@@ -307,6 +312,11 @@ fn run(args: Args) -> Result<(), String> {
             }
         }
     };
+    if let Some(dir) = args.pq_state.clone().or_else(|| {
+        (!args.fake_system).then(|| PathBuf::from(sparewall_render::rosenpass::STATE_DIR))
+    }) {
+        rosenpass::set_hold_state(dir);
+    }
     let sys: Box<dyn System> = if args.fake_system {
         Box::new(sparewall_core::system::Fake::default())
     } else {

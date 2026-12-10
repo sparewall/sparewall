@@ -89,6 +89,8 @@ jobs:
           unshare -rn nft list ruleset
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The CLI's pair tests run sparewalld: build it where they find it.
+      - run: cargo build -p sparewalld --locked
       - run: cargo test --workspace --locked
         env:
           # The WAN probe (#363) must run here, not skip.
