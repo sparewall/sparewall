@@ -429,12 +429,11 @@ first_of() { # node
         or (.MESSAGE == "stored secret" and .F_NAME == "psk-vpna"))) | .MESSAGE'
 }
 rebuild() { # node peer (the master)
-    local n=$1 p=$2 since k
+    local n=$1 p=$2 k
     log "rebuilding $n beside $p, the master"
     is_master "$p" || fail "$p is not the master"
     same_secrets "$n" "$p" || fail "$n and $p hold different secrets before the rebuild"
     holds_lease "$p" || fail "$p does not hold the lease of $LEASE"
-    since=$(at "$p" 'date +%s')
     # Its report goes with it: take it now.
     ! declare -F selinux_report >/dev/null || (selinux_report "at $n" "$n") || echo "$n: no SELinux report"
     stop_vm "$n"
@@ -469,11 +468,10 @@ rebuild() { # node peer (the master)
         || fail "the rebuilt $n has its own remote-access key, not the pair's"
     wait_for 120 "$n to hold the lease of $LEASE (Kea's HA)" holds_lease "$n"
     for x in "$n" "$p"; do wait_for 60 "$x's sync-pq ok" pq_ok "$x"; done
-    # Nothing secret crossed before the post-quantum key (#512): the peer
-    # held, and the rebuilt node stored the secret after its key.
-    grep -q "the sync tunnel to $n has no post-quantum key yet" \
-        <<<"$(at "$p" "sudo journalctl -u sparewalld --since @$since -o cat")" \
-        || fail "$p never held sync for the rebuilt $n"
+    # Nothing secret crossed before the post-quantum key (#512): the
+    # rebuilt node stored the peer's secret only after its key. (Whether
+    # the peer logs a hold depends on whether Rosenpass keyed the tunnel
+    # before the peer's first hello got through.)
     [ "$(first_of "$n")" = "the sync tunnel has a post-quantum key" ] \
         || fail "the rebuilt $n stored psk-vpna before the tunnel had a post-quantum key"
 
