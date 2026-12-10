@@ -832,9 +832,14 @@ impl System for Linux {
             }
         }
         // Remove our files that are no longer rendered, including leftovers
-        // from an interrupted apply.
+        // from an interrupted apply. Not the drop-in directories beside
+        // them: the withdrawn prefixes' (#232) are the coordinator's own,
+        // and removing one as a file failed the apply.
         for e in fs::read_dir(dir).map_err(|e| Error::io(dir, e))?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
             if name.contains("-sparewall-") && !new.contains_key(&name) {
                 fs::remove_file(e.path()).map_err(|err| Error::io(&e.path(), err))?;
             }
@@ -1573,6 +1578,38 @@ mod tests {
         assert_eq!(
             fs::read_to_string(swwan.join("forwarding")).unwrap().trim(),
             "0"
+        );
+    }
+
+    /// A network's drop-in directory (the withdrawn prefixes', #232) is
+    /// left alone when the network files are written, and a file no
+    /// longer rendered still goes.
+    #[test]
+    fn networkd_apply_keeps_drop_in_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = dir.path().join("network");
+        let dropins = net.join("40-sparewall-swgw20.network.d");
+        fs::create_dir_all(&dropins).unwrap();
+        fs::write(dropins.join("60-sparewall-withdrawn.conf"), "x").unwrap();
+        fs::write(net.join("30-sparewall-gone.network"), "old").unwrap();
+        let mut l = Linux {
+            network_dir: net.clone(),
+            vendor_network_dir: dir.path().join("vendor"),
+            sync_key: dir.path().join("none"),
+            ..Default::default()
+        };
+        let new: Files = [(
+            "40-sparewall-swgw20.network".to_string(),
+            "[Match]\n".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        l.networkd_apply(&Files::new(), &new, true).unwrap();
+        assert!(dropins.join("60-sparewall-withdrawn.conf").exists());
+        assert!(!net.join("30-sparewall-gone.network").exists());
+        assert_eq!(
+            fs::read_to_string(net.join("40-sparewall-swgw20.network")).unwrap(),
+            "[Match]\n"
         );
     }
 
