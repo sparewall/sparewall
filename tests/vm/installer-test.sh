@@ -38,6 +38,8 @@ cleanup() {
     [ -f installed.pid ] && sudo kill "$(sudo cat installed.pid)" 2>/dev/null || true
 }
 trap cleanup EXIT
+# shellcheck source=conformance.sh
+. "$HERE/conformance.sh"
 
 log "building the installer ISO from $IMAGE"
 if [ ! -f output/bootiso/install.iso ]; then
@@ -52,7 +54,7 @@ if [ ! -f output/bootiso/install.iso ]; then
         -v "$WORK/output:/output" \
         -v "$HERE/../../image/installer.toml:/config.toml:ro" \
         -v /var/lib/containers/storage:/var/lib/containers/storage \
-        "$BIB" --type anaconda-iso --rootfs xfs "$IMAGE"
+        "$BIB" --type anaconda-iso --rootfs ext4 "$IMAGE"
     sudo chown -R "$(id -u):$(id -g)" output
     "$HERE/../../image/embed-bound-images.sh" "$IMAGE" output/bootiso/install.iso
 fi
@@ -190,6 +192,9 @@ until seeded; do
 done
 vm 'sudo sparewall secret list' | grep -q '^admin-password ' \
     || fail "the seeded admin password is not the admin-password secret"
+
+log "the root filesystem: ext4 with fs-verity support (#525)"
+verity_fs vm fw1
 
 log "a seed for another node is refused, and says so"
 refused() {
