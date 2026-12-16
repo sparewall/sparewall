@@ -82,9 +82,12 @@ fn scan(repo: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
 }
 
 /// Whether the config asks for fs-verity: `fsverity` under
-/// `[ex-integrity]` true (or `yes`, as ostree also reads it).
+/// `[ex-integrity]` true (or `yes` or `1`, as ostree also reads it).
+/// GLib merges groups of the same name and the last value of a key
+/// wins, so this reads them all and keeps the last.
 fn config_asks(config: &str) -> bool {
     let mut section = "";
+    let mut asks = false;
     for l in config.lines().map(str::trim) {
         if let Some(s) = l.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             section = s.trim();
@@ -92,10 +95,10 @@ fn config_asks(config: &str) -> bool {
             && let Some((k, v)) = l.split_once('=')
             && k.trim() == "fsverity"
         {
-            return matches!(v.trim(), "true" | "yes");
+            asks = matches!(v.trim(), "true" | "yes" | "1");
         }
     }
-    false
+    asks
 }
 
 /// Why `fsverity enable` failed on one object.
@@ -333,36 +336,29 @@ fn ready() -> Status {
 }
 
 /// `config` with `fsverity=true` under `[ex-integrity]`, everything
-/// else as it was.
+/// else as it was. Every `fsverity` key in every `[ex-integrity]` group
+/// goes (GLib merges same-named groups, last value winning), and the one
+/// `fsverity=true` heads the first such group.
 fn with_verity(config: &str) -> String {
     let mut out = String::new();
+    let mut section = String::new();
     let mut done = false;
-    let mut lines = config.lines().peekable();
-    while let Some(l) = lines.next() {
+    for l in config.lines() {
         let t = l.trim();
         if let Some(s) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = s.trim().to_owned();
             out.push_str(l);
             out.push('\n');
-            if s.trim() == "ex-integrity" && !done {
-                // Replace a key of the same name below, or add it here.
-                let mut rest = Vec::new();
-                while let Some(n) = lines.peek() {
-                    if n.trim().starts_with('[') {
-                        break;
-                    }
-                    rest.push(lines.next().unwrap_or_default());
-                }
+            if section == "ex-integrity" && !done {
                 out.push_str("fsverity=true\n");
-                for r in rest {
-                    if r.split_once('=')
-                        .is_none_or(|(k, _)| k.trim() != "fsverity")
-                    {
-                        out.push_str(r);
-                        out.push('\n');
-                    }
-                }
                 done = true;
             }
+            continue;
+        }
+        if section == "ex-integrity"
+            && t.split_once('=')
+                .is_some_and(|(k, _)| k.trim() == "fsverity")
+        {
             continue;
         }
         out.push_str(l);
@@ -384,12 +380,19 @@ fn ask_for_verity(repo: &Path) -> std::io::Result<()> {
     let old = std::fs::read_to_string(&path)?;
     let mode = std::fs::metadata(&path)?.permissions().mode() & 0o7777;
     let tmp = repo.join(".config.sparewall-tmp");
+    // A leftover from a run that died keeps its own mode, and the umask
+    // trims a new one's: set the mode outright.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(mode)
         .open(&tmp)?;
+    f.set_permissions(std::fs::Permissions::from_mode(mode))?;
     f.write_all(with_verity(&old).as_bytes())?;
     f.sync_all()?;
     std::fs::rename(&tmp, &path)?;
@@ -441,6 +444,27 @@ mod tests {
         assert!(!config_asks("[ex-integrity]\nfsverity=false\n"));
         // The key in another section isn't it.
         assert!(!config_asks("[core]\nfsverity=true\n[ex-integrity]\n"));
+        // Same-named groups merge; the last value wins.
+        assert!(!config_asks(
+            "[ex-integrity]\nfsverity=true\n[core]\nmode=bare\n[ex-integrity]\nfsverity=false\n"
+        ));
+        assert!(config_asks(
+            "[ex-integrity]\nfsverity=false\n[ex-integrity]\nfsverity=1\n"
+        ));
+    }
+
+    #[test]
+    fn clears_every_group_of_the_same_name() {
+        let c = "[ex-integrity]\ncomposefs=true\n\n[core]\nmode=bare\n\n[ex-integrity]\nfsverity=false\nother=x\n";
+        let w = with_verity(c);
+        assert!(config_asks(&w), "{w}");
+        assert_eq!(w.matches("fsverity").count(), 1, "{w}");
+        assert!(
+            w.starts_with("[ex-integrity]\nfsverity=true\ncomposefs=true\n"),
+            "{w}"
+        );
+        assert!(w.contains("[core]\nmode=bare\n"), "{w}");
+        assert!(w.ends_with("[ex-integrity]\nother=x\n"), "{w}");
     }
 
     #[test]
@@ -470,6 +494,22 @@ mod tests {
         assert!(config_asks(&c), "{c}");
         assert!(c.starts_with("[core]\nmode=bare\n"), "{c}");
         assert!(!d.path().join(".config.sparewall-tmp").exists());
+    }
+
+    #[test]
+    fn keeps_the_mode_past_a_leftover() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("config");
+        std::fs::write(&config, "[core]\nmode=bare\n").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let left = d.path().join(".config.sparewall-tmp");
+        std::fs::write(&left, "junk").unwrap();
+        std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o600)).unwrap();
+        ask_for_verity(d.path()).unwrap();
+        let mode = std::fs::metadata(&config).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o664);
+        assert!(config_asks(&std::fs::read_to_string(&config).unwrap()));
     }
 
     #[test]
