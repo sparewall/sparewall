@@ -163,7 +163,10 @@ Where the implementation departs from, or settles open questions in,
   conflict with ostree's open file description locks. Only once an
   object has taken fs-verity does it set `ex-integrity.fsverity` in the
   repository's config: with that set, ostree fails every write on a
-  filesystem that can't hold it. The coordinator only reads what it
+  filesystem that can't hold it. It writes the config itself, still
+  under both locks, so no upgrade can write an object without
+  fs-verity between its last one and ostree's first; `ostree config
+  set` might wait for the repository's lock it holds. The coordinator only reads what it
   found, from `/var/lib/sparewall/verity.json`.
 - **SELinux stays enforcing**, and confined daemons get files they may
   read: networkd's WireGuard keys are copies in `/run/systemd/network`

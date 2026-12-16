@@ -247,42 +247,43 @@ fn ready() -> Status {
     let started = Instant::now();
     let mut failed: Vec<String> = Vec::new();
     let mut failures = 0;
-    {
-        // bootc's order: the sysroot, then the repository.
-        let until = Instant::now() + LOCK_WAIT;
-        let _sysroot = match lock(SYSROOT_LOCK, until) {
-            Ok(l) => l,
-            Err(e) => return run.status(State::Incomplete, e),
-        };
-        let _repo = match lock(REPO_LOCK, until) {
-            Ok(l) => l,
-            Err(e) => return run.status(State::Incomplete, e),
-        };
-        // Again, under the locks: an upgrade may have written since.
-        let objects = match scan(Path::new(REPO)) {
-            Ok(o) => o,
-            Err(e) => return run.status(State::Incomplete, format!("cannot read {REPO}: {e}")),
-        };
-        for (p, _) in objects.iter().filter(|(_, v)| !v) {
-            match enable(p) {
-                Ok(()) => run.enabled += 1,
-                // The filesystem was made without the feature; the first
-                // object says so for all of them.
-                Err(Refused::Unsupported) if run.enabled == 0 => {
-                    return run.status(
-                        State::Unsupported,
-                        "the root filesystem is ext4 made without the verity feature",
-                    );
-                }
-                Err(e) => {
-                    failures += 1;
-                    if failed.len() < 3 {
-                        let e = match e {
-                            Refused::Unsupported => "fs-verity not supported".into(),
-                            Refused::Other(e) => e,
-                        };
-                        failed.push(format!("{}: {e}", p.display()));
-                    }
+    // bootc's order: the sysroot, then the repository. Held until the
+    // config asks for fs-verity, so no upgrade writes an object between
+    // the last one turned on here and ostree's own from then on.
+    let until = Instant::now() + LOCK_WAIT;
+    let _sysroot = match lock(SYSROOT_LOCK, until) {
+        Ok(l) => l,
+        Err(e) => return run.status(State::Incomplete, e),
+    };
+    let _repo = match lock(REPO_LOCK, until) {
+        Ok(l) => l,
+        Err(e) => return run.status(State::Incomplete, e),
+    };
+    // Again, under the locks: an upgrade may have written since.
+    let objects = match scan(Path::new(REPO)) {
+        Ok(o) => o,
+        Err(e) => return run.status(State::Incomplete, format!("cannot read {REPO}: {e}")),
+    };
+    let had = objects.iter().any(|(_, v)| *v);
+    for (p, _) in objects.iter().filter(|(_, v)| !v) {
+        match enable(p) {
+            Ok(()) => run.enabled += 1,
+            // The filesystem was made without the feature; the first
+            // object says so for all of them.
+            Err(Refused::Unsupported) if run.enabled == 0 && !had => {
+                return run.status(
+                    State::Unsupported,
+                    "the root filesystem is ext4 made without the verity feature",
+                );
+            }
+            Err(e) => {
+                failures += 1;
+                if failed.len() < 3 {
+                    let e = match e {
+                        Refused::Unsupported => "fs-verity not supported".into(),
+                        Refused::Other(e) => e,
+                    };
+                    failed.push(format!("{}: {e}", p.display()));
                 }
             }
         }
@@ -292,6 +293,19 @@ fn ready() -> Status {
             "turned on fs-verity for {} objects in {:.1} s",
             run.enabled,
             started.elapsed().as_secs_f64()
+        );
+    }
+    // Only once the filesystem has shown it takes fs-verity: ostree
+    // fails every write on one that doesn't, once this is set. Written
+    // here, under the locks, not with `ostree config set`, which might
+    // wait for the repository's lock itself.
+    if !asks
+        && (had || run.enabled > 0)
+        && let Err(e) = ask_for_verity(Path::new(REPO))
+    {
+        return run.status(
+            State::Incomplete,
+            format!("cannot set ex-integrity.fsverity in {REPO}/config: {e}"),
         );
     }
     if !failed.is_empty() {
@@ -304,33 +318,82 @@ fn ready() -> Status {
             ),
         );
     }
-    // Only once the filesystem has shown it takes fs-verity: ostree
-    // fails every write on one that doesn't, once this is set.
-    if !asks
-        && let Err(e) = run_ok(Command::new("ostree").args([
-            &format!("--repo={REPO}"),
-            "config",
-            "set",
-            "ex-integrity.fsverity",
-            "true",
-        ]))
-    {
-        return run.status(State::Incomplete, e);
-    }
     let s = run.status(State::Ready, "");
     if s.verity < s.objects {
-        // Written between the scan and the config: the next boot gets
-        // them.
         return Status {
             state: State::Incomplete,
             reason: format!(
-                "{} objects written during this run lack fs-verity; the next boot turns it on",
+                "{} objects lack fs-verity after this run; the next boot tries again",
                 s.objects - s.verity
             ),
             ..s
         };
     }
     s
+}
+
+/// `config` with `fsverity=true` under `[ex-integrity]`, everything
+/// else as it was.
+fn with_verity(config: &str) -> String {
+    let mut out = String::new();
+    let mut done = false;
+    let mut lines = config.lines().peekable();
+    while let Some(l) = lines.next() {
+        let t = l.trim();
+        if let Some(s) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            out.push_str(l);
+            out.push('\n');
+            if s.trim() == "ex-integrity" && !done {
+                // Replace a key of the same name below, or add it here.
+                let mut rest = Vec::new();
+                while let Some(n) = lines.peek() {
+                    if n.trim().starts_with('[') {
+                        break;
+                    }
+                    rest.push(lines.next().unwrap_or_default());
+                }
+                out.push_str("fsverity=true\n");
+                for r in rest {
+                    if r.split_once('=')
+                        .is_none_or(|(k, _)| k.trim() != "fsverity")
+                    {
+                        out.push_str(r);
+                        out.push('\n');
+                    }
+                }
+                done = true;
+            }
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    if !done {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str("[ex-integrity]\nfsverity=true\n");
+    }
+    out
+}
+
+/// Set `ex-integrity.fsverity`, replacing the config atomically.
+fn ask_for_verity(repo: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = repo.join("config");
+    let old = std::fs::read_to_string(&path)?;
+    let mode = std::fs::metadata(&path)?.permissions().mode() & 0o7777;
+    let tmp = repo.join(".config.sparewall-tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(&tmp)?;
+    f.write_all(with_verity(&old).as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, &path)?;
+    File::open(repo)?.sync_all()
 }
 
 fn write(s: &Status) -> std::io::Result<()> {
@@ -378,6 +441,35 @@ mod tests {
         assert!(!config_asks("[ex-integrity]\nfsverity=false\n"));
         // The key in another section isn't it.
         assert!(!config_asks("[core]\nfsverity=true\n[ex-integrity]\n"));
+    }
+
+    #[test]
+    fn adds_the_key_and_keeps_the_rest() {
+        let c = "[core]\nrepo_version=1\nmode=bare\n";
+        let w = with_verity(c);
+        assert_eq!(
+            w,
+            "[core]\nrepo_version=1\nmode=bare\n\n[ex-integrity]\nfsverity=true\n"
+        );
+        assert!(config_asks(&w));
+        let c = "[core]\nmode=bare\n\n[ex-integrity]\ncomposefs=true\nfsverity=false\n\n[remote \"x\"]\nurl=y\n";
+        let w = with_verity(c);
+        assert!(config_asks(&w), "{w}");
+        assert!(w.contains("composefs=true\n"), "{w}");
+        assert!(!w.contains("fsverity=false"), "{w}");
+        assert!(w.contains("[remote \"x\"]\nurl=y\n"), "{w}");
+        assert_eq!(w.matches("fsverity").count(), 1, "{w}");
+    }
+
+    #[test]
+    fn writes_the_config_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("config"), "[core]\nmode=bare\n").unwrap();
+        ask_for_verity(d.path()).unwrap();
+        let c = std::fs::read_to_string(d.path().join("config")).unwrap();
+        assert!(config_asks(&c), "{c}");
+        assert!(c.starts_with("[core]\nmode=bare\n"), "{c}");
+        assert!(!d.path().join(".config.sparewall-tmp").exists());
     }
 
     #[test]

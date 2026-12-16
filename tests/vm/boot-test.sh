@@ -868,14 +868,14 @@ lacking() {
 n=$(lacking)
 [ "$n" = 0 ] || fail "$n objects lack fs-verity"
 # Run again, it finds nothing to do, quickly, and changes nothing.
-config=$(vm 'sudo stat -c %Y /sysroot/ostree/repo/config')
+config=$(vm 'sudo stat -c "%i %y" /sysroot/ostree/repo/config')
 t0=$SECONDS
 vm 'sudo systemctl start sparewall-verity-ready.service'
 took=$((SECONDS - t0))
 vm 'sudo cat /var/lib/sparewall/verity.json' | jq -e '.state == "ready" and .enabled == 0' >/dev/null \
     || fail "a second run was not a no-op: $(vm 'sudo cat /var/lib/sparewall/verity.json' || true)"
 [ "$took" -lt 30 ] || fail "a second run took ${took}s"
-[ "$(vm 'sudo stat -c %Y /sysroot/ostree/repo/config')" = "$config" ] \
+[ "$(vm 'sudo stat -c "%i %y" /sysroot/ostree/repo/config')" = "$config" ] \
     || fail "a second run rewrote the repository's config"
 echo "second run: ${took}s"
 
