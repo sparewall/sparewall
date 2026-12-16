@@ -151,6 +151,20 @@ Where the implementation departs from, or settles open questions in,
   unlabelled under `/sysroot`. A deployment it found clean is recorded
   in `/var/lib/sparewall/sysroot-labelled`, and later boots of it skip
   the walk, which costs a few seconds on every boot otherwise.
+- **Readiness for verified boot is a boot-time unit, not the
+  coordinator** (#526). `sparewall-verity-ready` needs `/sysroot`
+  read-write, which it gets in a mount namespace of its own, as
+  `sparewall-label-sysroot` does, and it runs unconfined. It turns
+  fs-verity on for each content object (`objects/*/*.file`) that statx
+  says lacks it, with `fsverity enable` (fsverity-utils): the workspace
+  denies unsafe code, and the ioctl would need it. It holds the
+  sysroot's lock, then the repository's, as bootc takes them, so it
+  never changes an object an upgrade is writing. fcntl record locks
+  conflict with ostree's open file description locks. Only once an
+  object has taken fs-verity does it set `ex-integrity.fsverity` in the
+  repository's config: with that set, ostree fails every write on a
+  filesystem that can't hold it. The coordinator only reads what it
+  found, from `/var/lib/sparewall/verity.json`.
 - **SELinux stays enforcing**, and confined daemons get files they may
   read: networkd's WireGuard keys are copies in `/run/systemd/network`
   (masters stay root-only under `/var/lib/sparewall`); conntrackd's

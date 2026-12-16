@@ -1,0 +1,404 @@
+//! The body of `sparewall-verity-ready.service` (#526): make an ext4
+//! node ready for verified boot (#327), at every boot, in place.
+//!
+//! An image that requires fs-verity (`[composefs] enabled = verity`)
+//! boots only if every ostree content object has it; one without it
+//! stops the boot in the initramfs, with no rollback (#328). So, on a
+//! root filesystem that can hold fs-verity:
+//!
+//! 1. fs-verity (SHA-256, 4 KiB blocks) is turned on for every content
+//!    object that lacks it, with `fsverity enable`. ostree has no
+//!    command for this.
+//! 2. `ex-integrity.fsverity` is set in the repository's config, so
+//!    ostree turns it on for every object it writes from then on.
+//!
+//! The objects are changed only while this holds the sysroot's and the
+//! repository's locks, as bootc and ostree take them, so never while an
+//! upgrade writes. `/sysroot` is read-only; the unit gives this a mount
+//! namespace of its own, where it is remounted read-write.
+//!
+//! XFS has no fs-verity, and ext4 made without the `verity` feature
+//! can't have it: those are only reported, and nothing is changed. What
+//! it found goes to [`verity_status::PATH`], for the coordinator's
+//! `verified-boot` check. Failing to finish isn't a failure of the unit:
+//! it says why there, and tries again at the next boot. A node already
+//! ready is only scanned (a stat of each object) and nothing is written
+//! to the repository.
+
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
+
+use rustix::fs::{AtFlags, FileType, FlockOperation, StatxAttributes, StatxFlags};
+use rustix::io::Errno;
+
+#[path = "../verity_status.rs"]
+mod verity_status;
+use verity_status::{State, Status};
+
+const SYSROOT: &str = "/sysroot";
+const REPO: &str = "/sysroot/ostree/repo";
+/// bootc and `ostree admin` hold this for a whole upgrade.
+const SYSROOT_LOCK: &str = "/sysroot/ostree/lock";
+/// ostree's writers hold this one shared, for each transaction.
+const REPO_LOCK: &str = "/sysroot/ostree/repo/.lock";
+/// How long to wait for an upgrade to let go of the locks.
+const LOCK_WAIT: Duration = Duration::from_secs(30 * 60);
+
+const EXT4_SUPER_MAGIC: i64 = 0xEF53;
+
+/// The repository's content objects (`objects/xx/….file`): regular
+/// files, by path, and whether each has fs-verity.
+fn scan(repo: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
+    let mut out = Vec::new();
+    for d in std::fs::read_dir(repo.join("objects"))? {
+        let d = d?;
+        if !d.file_type()?.is_dir() {
+            continue;
+        }
+        for f in std::fs::read_dir(d.path())? {
+            let p = f?.path();
+            if p.extension().is_none_or(|e| e != "file") {
+                continue;
+            }
+            let st = rustix::fs::statx(
+                rustix::fs::CWD,
+                &p,
+                AtFlags::SYMLINK_NOFOLLOW,
+                StatxFlags::TYPE,
+            )?;
+            // A symbolic link's object is the link itself.
+            if FileType::from_raw_mode(st.stx_mode.into()) != FileType::RegularFile {
+                continue;
+            }
+            let verity = st.stx_attributes.contains(StatxAttributes::VERITY);
+            out.push((p, verity));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the config asks for fs-verity: `fsverity` under
+/// `[ex-integrity]` true (or `yes`, as ostree also reads it).
+fn config_asks(config: &str) -> bool {
+    let mut section = "";
+    for l in config.lines().map(str::trim) {
+        if let Some(s) = l.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = s.trim();
+        } else if section == "ex-integrity"
+            && let Some((k, v)) = l.split_once('=')
+            && k.trim() == "fsverity"
+        {
+            return matches!(v.trim(), "true" | "yes");
+        }
+    }
+    false
+}
+
+/// Why `fsverity enable` failed on one object.
+enum Refused {
+    /// The filesystem can't hold fs-verity.
+    Unsupported,
+    Other(String),
+}
+
+fn enable(path: &Path) -> Result<(), Refused> {
+    let out = Command::new("fsverity")
+        .args(["enable", "--hash-alg=sha256", "--block-size=4096"])
+        .arg(path)
+        .output()
+        .map_err(|e| Refused::Other(format!("fsverity: {e}")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let err = err.trim();
+    // EOPNOTSUPP from ext4 made without the feature; ENOTTY from a
+    // filesystem with no fs-verity at all.
+    if err.contains("Operation not supported") || err.contains("Inappropriate ioctl") {
+        Err(Refused::Unsupported)
+    } else if err.contains("File exists") {
+        // Turned on since the scan.
+        Ok(())
+    } else {
+        Err(Refused::Other(err.to_string()))
+    }
+}
+
+/// An exclusive lock on `path`, as ostree's are taken (fcntl record
+/// locks conflict with its open file description ones), waited for until
+/// `until`. The lock lasts as long as the file stays open.
+fn lock(path: &str, until: Instant) -> Result<File, String> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("cannot open {path}: {e}"))?;
+    let mut said = false;
+    loop {
+        match rustix::fs::fcntl_lock(&f, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(f),
+            Err(Errno::AGAIN | Errno::ACCESS) if Instant::now() < until => {
+                if !said {
+                    println!("waiting for {path}: an upgrade is writing to the repository");
+                    said = true;
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            Err(Errno::AGAIN | Errno::ACCESS) => {
+                return Err(format!(
+                    "{path} stayed locked for {} minutes: an upgrade was writing to the repository",
+                    LOCK_WAIT.as_secs() / 60
+                ));
+            }
+            Err(e) => return Err(format!("cannot lock {path}: {e}")),
+        }
+    }
+}
+
+fn run_ok(cmd: &mut Command) -> Result<(), String> {
+    let out = cmd.output().map_err(|e| format!("{cmd:?}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{cmd:?}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The filesystem's name, for a message.
+fn fs_name(magic: i64) -> String {
+    match magic {
+        EXT4_SUPER_MAGIC => "ext4".into(),
+        0x5846_5342 => "xfs".into(),
+        0x9123_683E => "btrfs".into(),
+        m => format!("filesystem type {m:#x}"),
+    }
+}
+
+struct Run {
+    filesystem: String,
+    enabled: u64,
+}
+
+impl Run {
+    fn status(&self, state: State, reason: impl Into<String>) -> Status {
+        // Counted again, as it is now; an unreadable repository counts
+        // nothing.
+        let objects = scan(Path::new(REPO)).unwrap_or_default();
+        Status {
+            state,
+            filesystem: self.filesystem.clone(),
+            objects: objects.len() as u64,
+            verity: objects.iter().filter(|(_, v)| *v).count() as u64,
+            enabled: self.enabled,
+            reason: reason.into(),
+            at: now(),
+        }
+    }
+}
+
+fn ready() -> Status {
+    let mut run = Run {
+        filesystem: String::new(),
+        enabled: 0,
+    };
+    let magic = match rustix::fs::statfs(REPO) {
+        Ok(s) => s.f_type,
+        Err(e) => return run.status(State::Incomplete, format!("cannot stat {REPO}: {e}")),
+    };
+    run.filesystem = fs_name(magic);
+    if magic != EXT4_SUPER_MAGIC {
+        return run.status(
+            State::Unsupported,
+            format!(
+                "the root filesystem is {}, which has no fs-verity",
+                run.filesystem
+            ),
+        );
+    }
+    let config = std::fs::read_to_string(Path::new(REPO).join("config")).unwrap_or_default();
+    let asks = config_asks(&config);
+    let missing = match scan(Path::new(REPO)) {
+        Ok(o) => o.iter().filter(|(_, v)| !v).count(),
+        Err(e) => return run.status(State::Incomplete, format!("cannot read {REPO}: {e}")),
+    };
+    if asks && missing == 0 {
+        return run.status(State::Ready, "");
+    }
+
+    if let Err(e) = run_ok(Command::new("mount").args(["-o", "remount,bind,rw", SYSROOT])) {
+        return run.status(State::Incomplete, e);
+    }
+    let started = Instant::now();
+    let mut failed: Vec<String> = Vec::new();
+    let mut failures = 0;
+    {
+        // bootc's order: the sysroot, then the repository.
+        let until = Instant::now() + LOCK_WAIT;
+        let _sysroot = match lock(SYSROOT_LOCK, until) {
+            Ok(l) => l,
+            Err(e) => return run.status(State::Incomplete, e),
+        };
+        let _repo = match lock(REPO_LOCK, until) {
+            Ok(l) => l,
+            Err(e) => return run.status(State::Incomplete, e),
+        };
+        // Again, under the locks: an upgrade may have written since.
+        let objects = match scan(Path::new(REPO)) {
+            Ok(o) => o,
+            Err(e) => return run.status(State::Incomplete, format!("cannot read {REPO}: {e}")),
+        };
+        for (p, _) in objects.iter().filter(|(_, v)| !v) {
+            match enable(p) {
+                Ok(()) => run.enabled += 1,
+                // The filesystem was made without the feature; the first
+                // object says so for all of them.
+                Err(Refused::Unsupported) if run.enabled == 0 => {
+                    return run.status(
+                        State::Unsupported,
+                        "the root filesystem is ext4 made without the verity feature",
+                    );
+                }
+                Err(e) => {
+                    failures += 1;
+                    if failed.len() < 3 {
+                        let e = match e {
+                            Refused::Unsupported => "fs-verity not supported".into(),
+                            Refused::Other(e) => e,
+                        };
+                        failed.push(format!("{}: {e}", p.display()));
+                    }
+                }
+            }
+        }
+    }
+    if run.enabled > 0 {
+        println!(
+            "turned on fs-verity for {} objects in {:.1} s",
+            run.enabled,
+            started.elapsed().as_secs_f64()
+        );
+    }
+    if !failed.is_empty() {
+        return run.status(
+            State::Incomplete,
+            format!(
+                "cannot turn on fs-verity for {failures} objects: {}{}",
+                failed.join("; "),
+                if failures > failed.len() { "; …" } else { "" }
+            ),
+        );
+    }
+    // Only once the filesystem has shown it takes fs-verity: ostree
+    // fails every write on one that doesn't, once this is set.
+    if !asks
+        && let Err(e) = run_ok(Command::new("ostree").args([
+            &format!("--repo={REPO}"),
+            "config",
+            "set",
+            "ex-integrity.fsverity",
+            "true",
+        ]))
+    {
+        return run.status(State::Incomplete, e);
+    }
+    let s = run.status(State::Ready, "");
+    if s.verity < s.objects {
+        // Written between the scan and the config: the next boot gets
+        // them.
+        return Status {
+            state: State::Incomplete,
+            reason: format!(
+                "{} objects written during this run lack fs-verity; the next boot turns it on",
+                s.objects - s.verity
+            ),
+            ..s
+        };
+    }
+    s
+}
+
+fn write(s: &Status) -> std::io::Result<()> {
+    let path = Path::new(verity_status::PATH);
+    let tmp = path.with_extension("json.tmp");
+    let mut f = File::create(&tmp)?;
+    f.write_all(serde_json::to_string(s)?.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+fn main() -> ExitCode {
+    let s = ready();
+    match s.state {
+        State::Ready => println!(
+            "ready for verified boot: {}, fs-verity on all {} objects",
+            s.filesystem, s.objects
+        ),
+        State::Unsupported => println!("not ready for verified boot: {}", s.reason),
+        State::Incomplete => println!(
+            "not ready for verified boot yet ({} of {} objects have fs-verity): {}",
+            s.verity, s.objects, s.reason
+        ),
+    }
+    if let Err(e) = write(&s) {
+        eprintln!("cannot write {}: {e}", verity_status::PATH);
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_config_as_ostree_does() {
+        assert!(config_asks(
+            "[core]\nrepo_version=1\nmode=bare\n\n[ex-integrity]\nfsverity=true\n"
+        ));
+        assert!(config_asks(
+            "[ex-integrity]\ncomposefs=true\n fsverity = yes \n"
+        ));
+        assert!(!config_asks("[core]\nmode=bare\n"));
+        assert!(!config_asks("[ex-integrity]\nfsverity=false\n"));
+        // The key in another section isn't it.
+        assert!(!config_asks("[core]\nfsverity=true\n[ex-integrity]\n"));
+    }
+
+    #[test]
+    fn scans_content_objects_only() {
+        let d = tempfile::tempdir().unwrap();
+        let o = d.path().join("objects/ab");
+        std::fs::create_dir_all(&o).unwrap();
+        std::fs::write(o.join("cd.file"), "x").unwrap();
+        std::fs::write(o.join("ef.dirtree"), "x").unwrap();
+        std::os::unix::fs::symlink("cd.file", o.join("01.file")).unwrap();
+        std::fs::write(d.path().join("objects/stray"), "x").unwrap();
+        let found = scan(d.path()).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].0.ends_with("ab/cd.file"));
+        // tmpfs has no fs-verity.
+        assert!(!found[0].1);
+    }
+
+    #[test]
+    fn names_filesystems() {
+        assert_eq!(fs_name(0xEF53), "ext4");
+        assert_eq!(fs_name(0x5846_5342), "xfs");
+    }
+}
