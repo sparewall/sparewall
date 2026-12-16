@@ -166,8 +166,14 @@ Where the implementation departs from, or settles open questions in,
   filesystem that can't hold it. It writes the config itself, still
   under both locks, so no upgrade can write an object without
   fs-verity between its last one and ostree's first; `ostree config
-  set` might wait for the repository's lock it holds. The coordinator only reads what it
-  found, from `/var/lib/sparewall/verity.json`.
+  set` might wait for the repository's lock it holds. It sets it even
+  when some objects failed: that adds no object without fs-verity, and
+  it stops new ones arriving without it, while the result stays
+  `Incomplete` and the next boot retries the rest. The cost is space:
+  each new object then carries its Merkle tree (about 1/128 of its
+  size), so on a nearly full disk an update that would just have fit
+  may not. The coordinator only reads what it found, from
+  `/var/lib/sparewall/verity.json`.
 - **SELinux stays enforcing**, and confined daemons get files they may
   read: networkd's WireGuard keys are copies in `/run/systemd/network`
   (masters stay root-only under `/var/lib/sparewall`); conntrackd's

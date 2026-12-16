@@ -301,7 +301,9 @@ fn ready() -> Status {
     // Only once the filesystem has shown it takes fs-verity: ostree
     // fails every write on one that doesn't, once this is set. Written
     // here, under the locks, not with `ostree config set`, which might
-    // wait for the repository's lock itself.
+    // wait for the repository's lock itself. Set even when some objects
+    // failed: new ones then arrive with fs-verity (at the cost of their
+    // Merkle trees' space), and the result below stays Incomplete.
     if !asks
         && (had || run.enabled > 0)
         && let Err(e) = ask_for_verity(Path::new(REPO))
