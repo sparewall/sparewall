@@ -236,7 +236,7 @@ done
 # XFS, health says to rebuild and the repository is left as it was; on
 # ext4, it is ready.
 vb_check() { status "$1" | jq -r '.health.checks[] | select(.name == "verified-boot") | .level + ": " + .message'; }
-vb_checked() { local v; v=$(vb_check "$1"); [ -n "$v" ] && [[ $v != *"not checked yet"* ]]; }
+vb_checked() { local v; v=$(vb_check "$1"); [ -n "$v" ] && [[ $v != *"not checked yet"* && $v != *"checking:"* ]]; }
 verified_boot() { # node
     local fs vb asks
     fs=$(at "$1" 'findmnt -no FSTYPE /sysroot')

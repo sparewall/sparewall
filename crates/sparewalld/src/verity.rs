@@ -19,13 +19,24 @@ const ROUND: Duration = Duration::from_secs(15);
 const DOCS: &str =
     "https://github.com/sparewall/sparewall/blob/main/docs/operations.md#moving-to-ext4";
 
-pub fn assess(s: Option<&Status>) -> Check {
+/// `running`: no result yet, but the step is still at work (a first
+/// boot's pass takes minutes) or the node is still starting. That's not
+/// a fault, so it's ok until the step finishes.
+pub fn assess(s: Option<&Status>, running: bool) -> Check {
     let Some(s) = s else {
-        return Check::new(
-            CHECK,
-            Level::Degraded,
-            "not checked yet: sparewall-verity-ready.service has not run",
-        );
+        return if running {
+            Check::new(
+                CHECK,
+                Level::Ok,
+                "checking: sparewall-verity-ready.service is still running",
+            )
+        } else {
+            Check::new(
+                CHECK,
+                Level::Degraded,
+                "not checked yet: sparewall-verity-ready.service has not run",
+            )
+        };
     };
     match s.state {
         State::Ready => Check::new(
@@ -57,18 +68,37 @@ pub fn assess(s: Option<&Status>) -> Check {
     }
 }
 
-fn current(path: &Path) -> Check {
+fn current(path: &Path, running: impl FnOnce() -> bool) -> Check {
     let s = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Status>(&b).ok());
-    assess(s.as_ref())
+    // Asked only without a result: one from an earlier boot stands while
+    // the step runs again.
+    let running = s.is_none() && running();
+    assess(s.as_ref(), running)
+}
+
+/// Whether the step is at work, or yet to start on a booting node.
+fn running() -> bool {
+    let out = |args: &[&str]| {
+        std::process::Command::new("systemctl")
+            .args(args)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default()
+    };
+    out(&["is-active", "sparewall-verity-ready.service"]) == "activating"
+        || matches!(
+            out(&["is-system-running"]).as_str(),
+            "initializing" | "starting"
+        )
 }
 
 pub async fn verity_loop(core: Core, events: broadcast::Sender<Value>) {
     loop {
-        let check = tokio::task::spawn_blocking(|| current(Path::new(PATH)))
+        let check = tokio::task::spawn_blocking(|| current(Path::new(PATH), running))
             .await
-            .unwrap_or_else(|_| assess(None));
+            .unwrap_or_else(|_| assess(None, false));
         let _ = with_core_raw(&core, &events, move |c| {
             c.set_named_checks(CHECK, vec![check]);
             Ok(())
@@ -101,17 +131,20 @@ mod tests {
 
     #[test]
     fn ready_is_ok() {
-        let c = assess(Some(&status(State::Ready, "")));
+        let c = assess(Some(&status(State::Ready, "")), false);
         assert_eq!(c.level, Level::Ok);
         assert_eq!(c.message, "ready: ext4, with fs-verity on all 100 objects");
     }
 
     #[test]
     fn xfs_is_told_to_rebuild() {
-        let c = assess(Some(&status(
-            State::Unsupported,
-            "the root filesystem is xfs, which has no fs-verity",
-        )));
+        let c = assess(
+            Some(&status(
+                State::Unsupported,
+                "the root filesystem is xfs, which has no fs-verity",
+            )),
+            false,
+        );
         assert_eq!(c.level, Level::Degraded);
         for what in ["xfs", "rebuild it from 0.13.0", "#moving-to-ext4"] {
             assert!(c.message.contains(what), "{what}: {}", c.message);
@@ -120,7 +153,10 @@ mod tests {
 
     #[test]
     fn incomplete_says_why_and_counts() {
-        let c = assess(Some(&status(State::Incomplete, "an upgrade held the lock")));
+        let c = assess(
+            Some(&status(State::Incomplete, "an upgrade held the lock")),
+            false,
+        );
         assert_eq!(c.level, Level::Degraded);
         assert!(c.message.contains("40 of 100"), "{}", c.message);
         assert!(
@@ -134,15 +170,22 @@ mod tests {
     fn reads_the_file_or_says_it_has_not_run() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("verity.json");
-        assert!(current(&p).message.contains("has not run"));
+        assert!(current(&p, || false).message.contains("has not run"));
+        // Still at work (a first boot): no fault yet.
+        let c = current(&p, || true);
+        assert_eq!(c.level, Level::Ok);
+        assert!(c.message.starts_with("checking"), "{}", c.message);
         std::fs::write(
             &p,
             serde_json::to_string(&status(State::Ready, "")).unwrap(),
         )
         .unwrap();
-        assert_eq!(current(&p).level, Level::Ok);
+        assert_eq!(
+            current(&p, || panic!("asked with a result")).level,
+            Level::Ok
+        );
         std::fs::write(&p, "not json").unwrap();
-        assert_eq!(current(&p).level, Level::Degraded);
+        assert_eq!(current(&p, || false).level, Level::Degraded);
     }
 
     /// It says nothing about carrying traffic or being upgraded (#452).
