@@ -157,10 +157,14 @@ Where the implementation departs from, or settles open questions in,
   `sparewall-label-sysroot` does, and it runs unconfined. It turns
   fs-verity on for each content object (`objects/*/*.file`) that statx
   says lacks it, with `fsverity enable` (fsverity-utils): the workspace
-  denies unsafe code, and the ioctl would need it. It holds the
-  sysroot's lock, then the repository's, as bootc takes them, so it
-  never changes an object an upgrade is writing. fcntl record locks
-  conflict with ostree's open file description locks. Only once an
+  denies unsafe code, and the ioctl would need it. The first pass
+  takes no lock: an object under `objects/` is already complete (ostree
+  writes it elsewhere and links it in), and bootc takes the sysroot's
+  lock even for `bootc status`, so holding it through minutes of work
+  stalled the coordinator's bootc jobs (and a restart of sparewalld).
+  Then it takes the sysroot's lock and the repository's, as bootc does,
+  rescans, and does what arrived or failed meanwhile. fcntl record
+  locks conflict with ostree's open file description locks. Only once an
   object has taken fs-verity does it set `ex-integrity.fsverity` in the
   repository's config: with that set, ostree fails every write on a
   filesystem that can't hold it. It writes the config itself, still

@@ -12,9 +12,13 @@
 //! 2. `ex-integrity.fsverity` is set in the repository's config, so
 //!    ostree turns it on for every object it writes from then on.
 //!
-//! The objects are changed only while this holds the sysroot's and the
-//! repository's locks, as bootc and ostree take them, so never while an
-//! upgrade writes. `/sysroot` is read-only; the unit gives this a mount
+//! Most objects are done without locks: one under objects/ is already
+//! complete, and bootc takes the sysroot's lock even for `bootc status`,
+//! so holding it through minutes of work would stall the coordinator.
+//! The last pass (what arrived or failed meanwhile) and the config are
+//! done holding the sysroot's and the repository's locks, as bootc and
+//! ostree take them, so no upgrade writes an object without fs-verity
+//! in between. `/sysroot` is read-only; the unit gives this a mount
 //! namespace of its own, where it is remounted read-write.
 //!
 //! XFS has no fs-verity, and ext4 made without the `verity` feature
@@ -215,6 +219,39 @@ impl Run {
     }
 }
 
+/// Turns fs-verity on for each object in `objects` that lacks it,
+/// counting them in `run` and noting failures in `failed`. `Err` once
+/// the first object shows the filesystem can't hold it at all (`had`:
+/// some object already has it, so it can).
+fn enable_all(
+    run: &mut Run,
+    objects: &[(PathBuf, bool)],
+    had: bool,
+    failed: &mut Vec<String>,
+) -> Result<(), Status> {
+    for (p, _) in objects.iter().filter(|(_, v)| !v) {
+        match enable(p) {
+            Ok(()) => run.enabled += 1,
+            // The filesystem was made without the feature; the first
+            // object says so for all of them.
+            Err(Refused::Unsupported) if run.enabled == 0 && !had => {
+                return Err(run.status(
+                    State::Unsupported,
+                    "the root filesystem is ext4 made without the verity feature",
+                ));
+            }
+            Err(e) => {
+                let e = match e {
+                    Refused::Unsupported => "fs-verity not supported".into(),
+                    Refused::Other(e) => e,
+                };
+                failed.push(format!("{}: {e}", p.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ready() -> Status {
     let mut run = Run {
         filesystem: String::new(),
@@ -236,11 +273,11 @@ fn ready() -> Status {
     }
     let config = std::fs::read_to_string(Path::new(REPO).join("config")).unwrap_or_default();
     let asks = config_asks(&config);
-    let missing = match scan(Path::new(REPO)) {
-        Ok(o) => o.iter().filter(|(_, v)| !v).count(),
+    let objects = match scan(Path::new(REPO)) {
+        Ok(o) => o,
         Err(e) => return run.status(State::Incomplete, format!("cannot read {REPO}: {e}")),
     };
-    if asks && missing == 0 {
+    if asks && objects.iter().all(|(_, v)| *v) {
         return run.status(State::Ready, "");
     }
 
@@ -248,11 +285,22 @@ fn ready() -> Status {
         return run.status(State::Incomplete, e);
     }
     let started = Instant::now();
-    let mut failed: Vec<String> = Vec::new();
-    let mut failures = 0;
+    let mut had = objects.iter().any(|(_, v)| *v);
+    // Most of the work, without the locks: bootc takes the sysroot's for
+    // `bootc status` too, and a first pass over a whole repository takes
+    // minutes. An object is complete once it's under objects/ (ostree
+    // writes it elsewhere and links it in), so turning fs-verity on needs
+    // no lock; one pruned meanwhile just fails here. What fails is tried
+    // again below.
+    let mut ignored = Vec::new();
+    if let Err(s) = enable_all(&mut run, &objects, had, &mut ignored) {
+        return s;
+    }
+    had |= run.enabled > 0;
     // bootc's order: the sysroot, then the repository. Held until the
     // config asks for fs-verity, so no upgrade writes an object between
-    // the last one turned on here and ostree's own from then on.
+    // the last one turned on here and ostree's own from then on. Only
+    // what arrived or failed since is left, so they're held briefly.
     let until = Instant::now() + LOCK_WAIT;
     let _sysroot = match lock(SYSROOT_LOCK, until) {
         Ok(l) => l,
@@ -267,30 +315,11 @@ fn ready() -> Status {
         Ok(o) => o,
         Err(e) => return run.status(State::Incomplete, format!("cannot read {REPO}: {e}")),
     };
-    let had = objects.iter().any(|(_, v)| *v);
-    for (p, _) in objects.iter().filter(|(_, v)| !v) {
-        match enable(p) {
-            Ok(()) => run.enabled += 1,
-            // The filesystem was made without the feature; the first
-            // object says so for all of them.
-            Err(Refused::Unsupported) if run.enabled == 0 && !had => {
-                return run.status(
-                    State::Unsupported,
-                    "the root filesystem is ext4 made without the verity feature",
-                );
-            }
-            Err(e) => {
-                failures += 1;
-                if failed.len() < 3 {
-                    let e = match e {
-                        Refused::Unsupported => "fs-verity not supported".into(),
-                        Refused::Other(e) => e,
-                    };
-                    failed.push(format!("{}: {e}", p.display()));
-                }
-            }
-        }
+    let mut failed = Vec::new();
+    if let Err(s) = enable_all(&mut run, &objects, had, &mut failed) {
+        return s;
     }
+    let failures = failed.len();
     if run.enabled > 0 {
         println!(
             "turned on fs-verity for {} objects in {:.1} s",
@@ -313,13 +342,13 @@ fn ready() -> Status {
             format!("cannot set ex-integrity.fsverity in {REPO}/config: {e}"),
         );
     }
-    if !failed.is_empty() {
+    if failures > 0 {
         return run.status(
             State::Incomplete,
             format!(
                 "cannot turn on fs-verity for {failures} objects: {}{}",
-                failed.join("; "),
-                if failures > failed.len() { "; …" } else { "" }
+                failed[..failures.min(3)].join("; "),
+                if failures > 3 { "; …" } else { "" }
             ),
         );
     }
