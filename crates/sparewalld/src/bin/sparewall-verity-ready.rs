@@ -63,17 +63,25 @@ fn scan(repo: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
         if !d.file_type()?.is_dir() {
             continue;
         }
-        for f in std::fs::read_dir(d.path())? {
+        // A prune may remove what was just listed: gone isn't an error.
+        let files = match std::fs::read_dir(d.path()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            r => r?,
+        };
+        for f in files {
             let p = f?.path();
             if p.extension().is_none_or(|e| e != "file") {
                 continue;
             }
-            let st = rustix::fs::statx(
+            let st = match rustix::fs::statx(
                 rustix::fs::CWD,
                 &p,
                 AtFlags::SYMLINK_NOFOLLOW,
                 StatxFlags::TYPE,
-            )?;
+            ) {
+                Err(Errno::NOENT) => continue,
+                r => r?,
+            };
             // A symbolic link's object is the link itself.
             if FileType::from_raw_mode(st.stx_mode.into()) != FileType::RegularFile {
                 continue;
