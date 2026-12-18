@@ -390,10 +390,14 @@ impl PeerInterface {
         let me = image.clone();
         let refusal = tokio::task::spawn_blocking(move || {
             let own = crate::verity::local().map(|s| crate::verity::name(s.state));
-            // Ready: nothing to refuse.
-            crate::upgrade::unready("this node", own)?;
-            let remote = crate::upgrade::inspect(&me);
-            crate::upgrade::verity_refusal(&me, &remote, &[("this node", own)])
+            if crate::upgrade::unready("this node", own).is_none() {
+                // Ready: any image will do.
+                None
+            } else {
+                // Not ready: refused only if the image requires fs-verity.
+                let remote = crate::upgrade::inspect(&me);
+                crate::upgrade::verity_refusal(&me, &remote, &[("this node", own)])
+            }
         })
         .await
         .map_err(|e| PeerError::Rejected {
