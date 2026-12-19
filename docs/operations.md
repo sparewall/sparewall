@@ -80,7 +80,7 @@ back to one of them keeps its configuration.
 | 9 | `devices` | 0.10.0 |
 | 10 | `timezone`, `schedules`; `cake`'s `upload`, `download`, `overhead`, `fairness` and `diffserv`; a rule's `schedule` and `priority`; a device's `cap` and a network's `device_cap` | 0.11.0 |
 | 11 | `cluster.sync_post_quantum` | 0.12.0 |
-| 12 | `objects.<name>.resolved` | the next release |
+| 12 | `objects.<name>.resolved`; `management.listen` | the next release |
 
 In a pair, a change, rollback included, that needs a newer revision than
 the peer reads is refused until the peer is upgraded: each node reports
@@ -166,6 +166,46 @@ management:
 
 The firewall still limits SSH to what the policy allows (the
 anti-lockout rule opens it on the management network only).
+
+### Restricting management listeners
+
+By default SSH and HTTPS listen on all addresses. The firewall controls
+which clients can connect. To additionally restrict the local addresses
+that answer, name the networks for each service separately:
+
+```yaml
+management:
+  network: mgmt
+  listen:
+    ssh: [mgmt]
+    https: [mgmt, monitoring]
+```
+
+Each supplied list must be nonempty, include the management network and
+name only networks with static IPv4 addresses for every node and either
+static IPv6 or no IPv6. The sockets use this node's own addresses, never
+floating VIPs, extra VIPs or link-local addresses. Both loopbacks remain
+available for local clients (`::1` only where IPv6 is turned on). On a pair, use each node's own IPv4 address,
+not the gateway or an IPv6 link-local address. Omit a service to keep its
+normal binding. Bootstrap is unchanged.
+
+This does not add firewall permissions: `monitoring` still needs a policy
+to `self`. Binding a destination address is not filtering the incoming
+interface. Keep the anti-lockout rule and use `management.sources` to
+restrict clients. HTTPS covers health, metrics and, when `management.web`
+is enabled, the UI and API. Use the default wildcard `--https` endpoint
+with a listener list, not a fixed address. `--https off` still disables it.
+
+Apply with a confirm window. Open a **new** SSH session to the node's
+management address and check HTTPS before confirming. An existing session
+can survive removal of the address on which it was accepted.
+
+An apply whose HTTPS addresses can't be bound fails and is undone. When
+sparewalld starts and can't bind them (another program has the port, say),
+it logs `health endpoints unavailable` and tries again, first after 5
+seconds and then up to once a minute, binding whatever is live by then. It
+never falls back to listening on every address. Until it succeeds, nothing
+answers on HTTPS, loopback included.
 
 ### Your SSH client
 
