@@ -189,6 +189,22 @@ COPY image/files/ /
 # only in dnf5's /usr/share/dnf5/repos.d.
 RUN mkdir -p /etc/yum.repos.d && cp /usr/share/dnf5/repos.d/*.repo /etc/yum.repos.d/
 
+# Verified boot (#327): composefs requires fs-verity on every object of
+# the image, so a changed or corrupt file is refused as it's read instead
+# of served. ostree-prepare-root reads this in the initramfs, which is
+# rebuilt to carry it. The base image names a dracut module for clevis
+# (50-bootc-clevis.conf) whose package isn't installed, so it's left out
+# (#328). A node whose disk can't hold fs-verity would stop in the
+# initramfs with no rollback, so `sparewall upgrade` from 0.13.0 on reads
+# the label and refuses the image on such a node (#530).
+LABEL org.sparewall.verified-boot=required
+RUN sed -i "s/^enabled = yes$/enabled = verity/" /usr/lib/ostree/prepare-root.conf \
+    && grep -qx "enabled = verity" /usr/lib/ostree/prepare-root.conf \
+    && test "$(ls /usr/lib/modules | wc -l)" = 1 \
+    && kver=$(ls /usr/lib/modules) \
+    && dracut --force --no-hostonly --omit "clevis clevis-pin-tpm2" \
+        "/usr/lib/modules/$kver/initramfs.img" "$kver"
+
 RUN test -L /usr/sbin \
     && sed -i -e "s|@KEA_IMAGE@|${KEA_IMAGE}|" /usr/share/containers/systemd/sparewall-kea.container \
     && sed -i -e "s|@UNBOUND_IMAGE@|${UNBOUND_IMAGE}|" /usr/share/containers/systemd/sparewall-unbound.container \

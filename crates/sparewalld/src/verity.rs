@@ -1,6 +1,8 @@
 //! The `verified-boot` health check (#526): whether this node's disk is
 //! ready for an image that requires fs-verity (#327), from what
-//! `sparewall-verity-ready` found at boot.
+//! `sparewall-verity-ready` found at boot; whether the running root
+//! requires it; and any file of the image that failed verification since
+//! boot, which the kernel refused to read.
 
 use std::path::Path;
 use std::time::Duration;
@@ -18,11 +20,98 @@ pub const CHECK: &str = "verified-boot";
 const ROUND: Duration = Duration::from_secs(15);
 pub const DOCS: &str =
     "https://github.com/sparewall/sparewall/blob/main/docs/operations.md#moving-to-ext4";
+const REFUSED_DOCS: &str = "https://github.com/sparewall/sparewall/blob/main/docs/operations.md#a-file-that-fails-verification";
+
+/// What the running system says about verification.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Seen {
+    /// `/` is composefs's overlay with fs-verity required: each file of
+    /// the image is checked as it's read.
+    pub required: bool,
+    /// Files the kernel refused since boot, for a missing or wrong
+    /// fs-verity digest, and the first of them.
+    pub refused: usize,
+    pub first: Option<String>,
+}
+
+/// Whether the root mount in `mountinfo` (`/proc/self/mountinfo`)
+/// requires fs-verity. The last mount on `/` is the one in use.
+fn requires_verity(mountinfo: &str) -> bool {
+    mountinfo
+        .lines()
+        .filter_map(|l| {
+            let (left, right) = l.split_once(" - ")?;
+            (left.split(' ').nth(4)? == "/").then_some(right)
+        })
+        .next_back()
+        .is_some_and(|right| {
+            let mut f = right.split(' ');
+            f.next() == Some("overlay")
+                && f.nth(1)
+                    .is_some_and(|opts| opts.split(',').any(|o| o == "verity=require"))
+        })
+}
+
+/// overlayfs's refusals of a lower file, in the kernel's messages:
+/// `overlayfs: lower file 'ab/cdef….file' has the wrong fs-verity digest`
+/// (or no digest at all).
+const REFUSAL: &str = "overlayfs: .*(fs-verity digest|has no digest specified)";
+
+/// Count the refusals in `kernel` (one message a line) and name the first
+/// file.
+fn refusals(kernel: &str) -> (usize, Option<String>) {
+    let lines = kernel.lines().filter(|l| {
+        l.contains("overlayfs: ")
+            && (l.contains("fs-verity digest") || l.contains("has no digest specified"))
+    });
+    let first = lines.clone().next().and_then(|l| {
+        let (_, rest) = l.split_once('\'')?;
+        Some(rest.split_once('\'')?.0.to_owned())
+    });
+    (lines.count(), first)
+}
+
+/// Read `/` and, when it requires fs-verity, this boot's kernel messages.
+fn seen() -> Seen {
+    let required = std::fs::read_to_string("/proc/self/mountinfo")
+        .map(|m| requires_verity(&m))
+        .unwrap_or(false);
+    if !required {
+        return Seen::default();
+    }
+    let kernel = std::process::Command::new("journalctl")
+        .args(["-k", "-b", "-o", "cat", "-q", "--no-pager"])
+        .arg(format!("--grep={REFUSAL}"))
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let (refused, first) = refusals(&kernel);
+    Seen {
+        required,
+        refused,
+        first,
+    }
+}
 
 /// `running`: no result yet, but the step is still at work (a first
 /// boot's pass takes minutes) or the node is still starting. That's not
 /// a fault, so it's ok until the step finishes.
-pub fn assess(s: Option<&Status>, running: bool) -> Check {
+pub fn assess(s: Option<&Status>, running: bool, seen: &Seen) -> Check {
+    if seen.refused > 0 {
+        return Check::new(
+            CHECK,
+            Level::Degraded,
+            format!(
+                "{} of the image's files failed fs-verity verification since boot{}: \
+                 a file on disk was changed or is corrupt, and reading it fails: {REFUSED_DOCS}",
+                seen.refused,
+                seen.first
+                    .as_deref()
+                    .map(|f| format!(" (first: {f})"))
+                    .unwrap_or_default(),
+            ),
+        );
+    }
     let Some(s) = s else {
         return if running {
             Check::new(
@@ -39,6 +128,14 @@ pub fn assess(s: Option<&Status>, running: bool) -> Check {
         };
     };
     match s.state {
+        State::Ready if seen.required => Check::new(
+            CHECK,
+            Level::Ok,
+            format!(
+                "verified: each file of the image is checked as it's read ({}, fs-verity on all {} objects)",
+                s.filesystem, s.objects
+            ),
+        ),
         State::Ready => Check::new(
             CHECK,
             Level::Ok,
@@ -90,12 +187,12 @@ pub fn name(s: State) -> &'static str {
     }
 }
 
-fn current(path: &Path, running: impl FnOnce() -> bool) -> Check {
+fn current(path: &Path, running: impl FnOnce() -> bool, seen: &Seen) -> Check {
     let s = read(path);
     // Asked only without a result: one from an earlier boot stands while
     // the step runs again.
     let running = s.is_none() && running();
-    assess(s.as_ref(), running)
+    assess(s.as_ref(), running, seen)
 }
 
 /// Whether the step is at work, or yet to start on a booting node.
@@ -116,9 +213,9 @@ fn running() -> bool {
 
 pub async fn verity_loop(core: Core, events: broadcast::Sender<Value>) {
     loop {
-        let check = tokio::task::spawn_blocking(|| current(Path::new(PATH), running))
+        let check = tokio::task::spawn_blocking(|| current(Path::new(PATH), running, &seen()))
             .await
-            .unwrap_or_else(|_| assess(None, false));
+            .unwrap_or_else(|_| assess(None, false, &Seen::default()));
         let _ = with_core_raw(&core, &events, move |c| {
             c.set_named_checks(CHECK, vec![check]);
             Ok(())
@@ -151,7 +248,7 @@ mod tests {
 
     #[test]
     fn ready_is_ok() {
-        let c = assess(Some(&status(State::Ready, "")), false);
+        let c = assess(Some(&status(State::Ready, "")), false, &Seen::default());
         assert_eq!(c.level, Level::Ok);
         assert_eq!(c.message, "ready: ext4, with fs-verity on all 100 objects");
     }
@@ -164,6 +261,7 @@ mod tests {
                 "the root filesystem is xfs, which has no fs-verity",
             )),
             false,
+            &Seen::default(),
         );
         assert_eq!(c.level, Level::Degraded);
         for what in ["xfs", "rebuild it from 0.13.0", "#moving-to-ext4"] {
@@ -176,6 +274,7 @@ mod tests {
         let c = assess(
             Some(&status(State::Incomplete, "an upgrade held the lock")),
             false,
+            &Seen::default(),
         );
         assert_eq!(c.level, Level::Degraded);
         assert!(c.message.contains("40 of 100"), "{}", c.message);
@@ -190,9 +289,13 @@ mod tests {
     fn reads_the_file_or_says_it_has_not_run() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("verity.json");
-        assert!(current(&p, || false).message.contains("has not run"));
+        assert!(
+            current(&p, || false, &Seen::default())
+                .message
+                .contains("has not run")
+        );
         // Still at work (a first boot): no fault yet.
-        let c = current(&p, || true);
+        let c = current(&p, || true, &Seen::default());
         assert_eq!(c.level, Level::Ok);
         assert!(c.message.starts_with("checking"), "{}", c.message);
         std::fs::write(
@@ -201,11 +304,76 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            current(&p, || panic!("asked with a result")).level,
+            current(&p, || panic!("asked with a result"), &Seen::default()).level,
             Level::Ok
         );
         std::fs::write(&p, "not json").unwrap();
-        assert_eq!(current(&p, || false).level, Level::Degraded);
+        assert_eq!(
+            current(&p, || false, &Seen::default()).level,
+            Level::Degraded
+        );
+    }
+
+    /// A booted verity image: composefs's overlay on `/` with fs-verity
+    /// required, under the initramfs's mounts.
+    const MOUNTINFO: &str = "\
+1 1 0:1 / / rw - rootfs rootfs rw
+23 1 252:3 / /sysroot ro,relatime - ext4 /dev/vda3 rw
+24 23 0:28 / / ro,relatime shared:1 - overlay composefs ro,lowerdir+=/run/ostree/.private/cfsroot-lower,datadir+=/sysroot/ostree/repo/objects,redirect_dir=on,metacopy=on,verity=require
+25 24 0:5 / /dev rw,nosuid shared:2 - devtmpfs devtmpfs rw
+";
+
+    #[test]
+    fn reads_whether_the_root_requires_verity() {
+        assert!(requires_verity(MOUNTINFO));
+        // 0.13's image: composefs without verity.
+        assert!(!requires_verity(&MOUNTINFO.replace(",verity=require", "")));
+        // An XFS root, no composefs.
+        assert!(!requires_verity(
+            "1 1 253:0 / / rw,relatime - xfs /dev/vda3 rw,attr2\n"
+        ));
+        assert!(!requires_verity(""));
+    }
+
+    #[test]
+    fn counts_the_kernels_refusals() {
+        let kernel = "\
+overlayfs: lower file 'ab/0123.file' has the wrong fs-verity digest
+overlayfs: lower file 'cd/4567.file' has no fs-verity digest
+overlayfs: metacopy file 'usr/bin/x' has no digest specified
+";
+        assert_eq!(refusals(kernel), (3, Some("ab/0123.file".into())));
+        assert_eq!(refusals(""), (0, None));
+        assert_eq!(refusals("EXT4-fs (vda3): mounted filesystem\n"), (0, None));
+    }
+
+    #[test]
+    fn a_verified_root_says_so() {
+        let seen = Seen {
+            required: true,
+            ..Seen::default()
+        };
+        let c = assess(Some(&status(State::Ready, "")), false, &seen);
+        assert_eq!(c.level, Level::Ok);
+        assert!(c.message.starts_with("verified: "), "{}", c.message);
+    }
+
+    #[test]
+    fn a_refused_file_is_degraded_and_named() {
+        let seen = Seen {
+            required: true,
+            refused: 2,
+            first: Some("ab/0123.file".into()),
+        };
+        let c = assess(Some(&status(State::Ready, "")), false, &seen);
+        assert_eq!(c.level, Level::Degraded);
+        for what in [
+            "2 of the image's files",
+            "ab/0123.file",
+            "#a-file-that-fails-verification",
+        ] {
+            assert!(c.message.contains(what), "{what}: {}", c.message);
+        }
     }
 
     /// It says nothing about carrying traffic or being upgraded (#452).

@@ -1876,28 +1876,35 @@ standalone node accepts its one reboot of downtime inside the window.
 
 ## Verified boot
 
-Verified boot (#327) will have a node refuse any file of its image that
-isn't what was built: fs-verity checks each file of the image as it is
-read. A later release's image will require it. 0.13.0 gets nodes ready
-for that, and its own image boots with or without it.
+A node refuses any file of its image that isn't what was built
+(#327): composefs mounts the image with fs-verity required, so the
+kernel checks each file as it's read, and refuses one whose contents
+don't match. A file changed on the disk while the node was off, or
+corrupted on it, fails to read instead of being served. The image
+requires it from 0.14.0 on (it carries the label
+`org.sparewall.verified-boot=required`). 0.13.0 got nodes ready.
 
-A node is ready when its root filesystem can hold fs-verity and every
-object ostree keeps for the image has it. At every boot,
-`sparewall-verity-ready.service` checks:
+A node can boot such an image only when its root filesystem can hold
+fs-verity and every object ostree keeps for the image has it. A node
+without that stops in the initramfs, with no rollback, so `sparewall
+upgrade` refuses the image on it ([Never onto a disk that can't boot
+it](#upgrades)). At every boot, `sparewall-verity-ready.service`
+checks:
 
 - **On ext4 with the `verity` feature** (every node installed from
   0.13.0 or later media), it turns fs-verity on for each object that
   lacks it, and tells ostree to turn it on for every object it writes
-  from then on. The first boot after the install, or after the upgrade
-  to 0.13.0, does the work: about half a minute in a VM. Later boots
-  only check. It waits while an upgrade writes to the repository, and
-  never holds up the boot.
+  from then on. The first boot on 0.13.0 does the work: about half a
+  minute in a VM. A node installed from 0.14.0 media has it from the
+  install. Later boots only check. It waits while an upgrade writes to
+  the repository, and never holds up the boot.
 - **On XFS** (nodes installed from earlier media), or ext4 made without
   the feature, nothing can hold fs-verity, and nothing is changed. The
   node keeps working, but it can't run an image that requires it.
 
 The `verified-boot` health check says which. It's ok once the node is
-ready. It's degraded on a disk that can't be made ready, with a pointer
+ready, and says "verified" once the running image requires it. It's
+degraded on a disk that can't be made ready, with a pointer
 to [Moving to ext4](#moving-to-ext4), and degraded with the reason
 if the step couldn't finish. While the step still runs, it's ok and
 says it's checking. The step tries again at the next boot, or now with
@@ -1906,6 +1913,32 @@ it doesn't move the gateway addresses. Nor does it hold back an
 upgrade, except to an image that requires verified boot ([Never onto a
 disk that can't boot it](#upgrades)). `/var/lib/sparewall/verity.json`
 has the counts.
+
+### A file that fails verification
+
+When the kernel refuses a file of the image, reading it fails with an
+input/output error, and the kernel logs which object it was:
+
+```shell
+sudo journalctl -k -b --grep='overlayfs: .*fs-verity'
+```
+
+`verified-boot` is degraded from the first refusal until the next boot,
+with the count and the first object's name. Whatever needed the file
+fails, so expect other checks to fail too. The object on the disk was
+changed or is corrupt, and the node can't repair it:
+
+- **A pair:** fail over to the peer (`sparewall failover`), then
+  rebuild this node beside it
+  ([pairing.md](pairing.md#rebuilding-one-node)).
+- **A standalone node:** reinstall it and restore a backup ([Backup and
+  restore](#backup-and-restore)). Don't roll back to a deployment from
+  before 0.14.0 to get around it: that one doesn't check fs-verity, so
+  it would serve the changed file.
+
+Treat a changed object as a sign that someone had the disk: replace the
+secrets the node held (`sparewall secret list` names them) once it's
+rebuilt.
 
 ### Moving to ext4
 
@@ -1926,11 +1959,12 @@ with the `verity` feature.
   name, then run `sparewall restore` before applying anything. The node
   is down for the reinstall.
 
-There's no hurry until the release that requires verified boot. An XFS
-node upgrades to and runs 0.13.x as before. From 0.13.0 on, `sparewall
-upgrade` refuses an image that requires verified boot on a node that
-isn't ready, so that release waits until the node is rebuilt. Don't
-move such a node to it with `bootc` by hand.
+An XFS node runs 0.13.x until it's rebuilt. From 0.13.0 on, `sparewall
+upgrade` refuses an image that requires verified boot (0.14.0 and
+later) on a node that isn't ready, so the upgrade waits until the node
+is rebuilt. Don't move such a node to it with `bootc` by hand, and
+upgrade a node on 0.12 or older to 0.13.x first: an older `sparewall
+upgrade` doesn't know the label.
 
 ## SELinux
 

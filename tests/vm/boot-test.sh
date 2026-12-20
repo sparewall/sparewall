@@ -120,13 +120,17 @@ vm 'systemctl is-system-running --wait' || {
     vm 'sudo journalctl -b -p warning --no-pager | tail -100'
 }
 vm 'sudo journalctl -b -u sparewall-early -u sparewalld --no-pager | tail -40'
-# The disk came from an image that doesn't require fs-verity, so none of
-# its objects have it: the first boot turns it on (#526).
+# The image requires fs-verity (#327), so the install gave every object
+# it: a node without it would have stopped in the initramfs. composefs's
+# overlay on / checks each file as it's read.
+root=$(vm 'findmnt -no FSTYPE,OPTIONS /')
+[[ $root == overlay*verity=require* ]] \
+    || fail "the root is not verified: $root; $(vm 'sudo journalctl -b -u ostree-prepare-root --no-pager' || true)"
 vm 'sudo journalctl -b -u sparewall-verity-ready -o cat --no-pager'
 vm 'sudo cat /var/lib/sparewall/verity.json' > verity-first.json \
     || fail "the readiness step left no status: $(vm 'systemctl status --no-pager sparewall-verity-ready' || true)"
-jq -e '.state == "ready" and .enabled > 0 and .verity == .objects' verity-first.json >/dev/null \
-    || fail "the first boot did not make the node ready for verified boot: $(cat verity-first.json)"
+jq -e '.state == "ready" and .verity == .objects' verity-first.json >/dev/null \
+    || fail "the first boot is not ready for verified boot: $(cat verity-first.json)"
 
 log "bootstrap mode"
 vm 'sudo sparewall status'
@@ -879,19 +883,46 @@ vm 'sudo cat /var/lib/sparewall/verity.json' | jq -e '.state == "ready" and .ena
     || fail "a second run rewrote the repository's config"
 echo "second run: ${took}s"
 
-log "verified boot: an image that requires fs-verity boots verified (#327)"
-# As #327's image will: composefs with verity required, in prepare-root's
-# config and in the initramfs that reads it, and the label sparewall
-# upgrade checks (#530). The image names a dracut module for clevis,
-# which it doesn't install (#328).
-printf '%s\n' "FROM $IMAGE" \
-    'LABEL org.sparewall.verified-boot=required' \
-    'RUN sed -i "s/^enabled = yes$/enabled = verity/" /usr/lib/ostree/prepare-root.conf \' \
-    '    && grep -qx "enabled = verity" /usr/lib/ostree/prepare-root.conf \' \
-    '    && kver=$(ls /usr/lib/modules) \' \
-    '    && dracut --force --no-hostonly --omit "clevis clevis-pin-tpm2" /usr/lib/modules/$kver/initramfs.img $kver' \
-    > verity.Containerfile
-sudo podman build -q -t localhost/sparewall:verity -f verity.Containerfile "$(mktemp -d)" >/dev/null
+log "verified boot: a changed file of the image is refused, and health says so (#327)"
+[ "$(check_level verified-boot)" = ok ] \
+    || fail "verified-boot is not ok: $(vm 'sudo sparewall health --verbose' || true)"
+health=$(vm 'sudo sparewall health --verbose' || true)
+grep -q 'verified-boot.*verified: ' <<<"$health" \
+    || fail "verified-boot doesn't say the root is verified: $health"
+# A file nobody has read since boot, so nothing caches it, and big enough
+# that composefs keeps it as an object rather than inline. Its object is
+# swapped for a changed copy, as an offline edit of the disk would.
+commit=$(vm 'sudo bootc status --format=json' | jq -r .status.booted.ostree.checksum)
+read -r sum path < <(vm "sudo ostree ls --repo=/sysroot/ostree/repo -R -C $commit /usr/share/licenses" \
+    | awk '$1 ~ /^-/ && $4 > 8192 { print $5, $6; exit }')
+[ -n "$path" ] || fail "no file to change under /usr/share/licenses"
+obj=/sysroot/ostree/repo/objects/${sum:0:2}/${sum:2}.file
+echo "changing $path ($obj)"
+vm "sudo mv $obj $obj.orig && sudo cp $obj.orig $obj.new \
+    && printf X | sudo dd of=$obj.new bs=1 seek=100 conv=notrunc status=none \
+    && sudo mv $obj.new $obj && sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'"
+if out=$(vm "cat '$path'" 2>&1 >/dev/null); then
+    fail "the changed file was read"
+fi
+grep -q 'Input/output error' <<<"$out" || fail "the changed file failed for another reason: $out"
+deadline=$((SECONDS + 60))
+until grep -q "verified-boot.*failed fs-verity verification.*${sum:2}.file" \
+    <<<"$(vm 'sudo sparewall health --verbose' || true)"; do
+    [ $SECONDS -lt $deadline ] || fail "health doesn't report the refused file: $(vm 'sudo sparewall health --verbose' || true); $(vm 'sudo journalctl -k -b --no-pager | grep -i overlay' || true)"
+    sleep 5
+done
+# Put the object back, so the upgrade below (which may share it) and its
+# boot read the real file. The report lasts until the next boot.
+vm "sudo rm $obj && sudo mv $obj.orig $obj && sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'"
+vm "cat '$path' >/dev/null" || fail "the restored file can't be read"
+
+log "verified boot: an upgrade to another image that requires it"
+# The next image: this one with a file added. It carries the label that
+# sparewall upgrade checks (#530) from this one.
+printf '%s\n' "FROM $IMAGE" 'RUN echo next > /usr/share/sparewall-next' > next.Containerfile
+sudo podman build -q -t localhost/sparewall:next -f next.Containerfile "$(mktemp -d)" >/dev/null
+[ "$(sudo podman image inspect localhost/sparewall:next --format '{{index .Labels "org.sparewall.verified-boot"}}')" = required ] \
+    || fail "the image doesn't carry org.sparewall.verified-boot=required"
 # From a registry, so the node pulls only the layers it lacks.
 sudo podman run -d --name sw-registry -p 5000:5000 quay.io/libpod/registry:2.8.2 >/dev/null
 deadline=$((SECONDS + 30))
@@ -899,11 +930,11 @@ until curl -sf http://127.0.0.1:5000/v2/ >/dev/null; do
     [ $SECONDS -lt $deadline ] || fail "the registry did not start"
     sleep 1
 done
-sudo podman push -q --tls-verify=false localhost/sparewall:verity docker://127.0.0.1:5000/sparewall:verity
+sudo podman push -q --tls-verify=false localhost/sparewall:next docker://127.0.0.1:5000/sparewall:next
 printf '[[registry]]\nlocation = "10.0.2.2:5000"\ninsecure = true\n' \
     | vm 'sudo tee /etc/containers/registries.conf.d/50-test.conf >/dev/null'
 vm 'sudo jq ".transports.docker[\"10.0.2.2:5000\"] = [{\"type\": \"insecureAcceptAnything\"}]" /etc/containers/policy.json > /tmp/policy.json && sudo install -m 0644 /tmp/policy.json /etc/containers/policy.json'
-VERITY_IMAGE=10.0.2.2:5000/sparewall:verity
+VERITY_IMAGE=10.0.2.2:5000/sparewall:next
 
 log "sparewall upgrade refuses it on a node that isn't ready (#530)"
 # As an XFS node's readiness step reports, until the next run rewrites it.
@@ -927,12 +958,12 @@ timeout 1800 "${SSH[0]}" -o ServerAliveInterval=10 -o ServerAliveCountMax=6 "${S
 rebooted() { local b; b=$(vm 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [ -n "$b" ] && [ "$b" != "$boot_id" ]; }
 deadline=$((SECONDS + 900))
 until rebooted; do
-    [ $SECONDS -lt $deadline ] || fail "the node did not reboot into the verity image"
+    [ $SECONDS -lt $deadline ] || fail "the node did not reboot into the next image"
     sleep 10
 done
 wait_ssh 600
 vm 'systemctl is-system-running --wait' || vm 'systemctl --failed --no-legend'
-vm 'grep -qx "enabled = verity" /usr/lib/ostree/prepare-root.conf' || fail "the node did not boot the verity image"
+vm 'test -f /usr/share/sparewall-next' || fail "the node did not boot the next image"
 # ostree turned fs-verity on for what the upgrade wrote. A node that
 # wasn't ready would have stopped in the initramfs, with no rollback
 # (#328).
@@ -942,9 +973,9 @@ n=$(lacking)
 root=$(vm 'findmnt -no FSTYPE,OPTIONS /')
 [[ $root == overlay*verity=require* ]] \
     || fail "the root is not verified: $root; $(vm 'sudo journalctl -b -u ostree-prepare-root --no-pager' || true)"
-vm 'systemctl is-active sparewalld.service' >/dev/null || fail "sparewalld is not active on the verity image"
+vm 'systemctl is-active sparewalld.service' >/dev/null || fail "sparewalld is not active on the next image"
 [ "$(check_level verified-boot)" = ok ] \
-    || fail "verified-boot is not ok on the verity image: $(vm 'sudo sparewall health --verbose' || true)"
+    || fail "verified-boot is not ok on the next image: $(vm 'sudo sparewall health --verbose' || true)"
 
 log "the coordinator's SELinux domain"
 selinux_report vm fw1
