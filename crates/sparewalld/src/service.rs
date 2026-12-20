@@ -26,6 +26,7 @@ use sparewall_core::{ApplyOptions, ApplyResult, Coordinator, Error, Generation, 
 use tokio::sync::{Notify, broadcast};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
+use zlink::connection::PeerInfo;
 use zlink::connection::socket::FetchPeerCredentials;
 use zlink::{Reply, interface};
 
@@ -183,14 +184,14 @@ impl Shared {
     /// Who is calling, for a generation's author and the journal.
     async fn author<Sock: zlink::connection::socket::Socket>(
         &self,
-        conn: &mut zlink::Connection<Sock>,
+        peer: &mut PeerInfo<'_, Sock>,
     ) -> String
     where
         Sock::ReadHalf: FetchPeerCredentials,
     {
         match self.principal() {
             Some(p) => p.describe(),
-            None => author::of(conn).await,
+            None => author::of(peer).await,
         }
     }
 
@@ -556,7 +557,7 @@ where
         confirm_seconds: Option<i64>,
         dry_run: Option<bool>,
         allow_diverge: Option<bool>,
-        #[zlink(connection)] conn: &mut Connection<Sock>,
+        #[zlink(peer_info)] mut caller: PeerInfo<'_, Sock>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<ApplyReply, FirewallError> {
         let _change = fw.changes.lock().await;
@@ -565,7 +566,7 @@ where
             base,
             confirm_seconds,
             dry_run,
-            fw.author(conn).await,
+            fw.author(&mut caller).await,
             reachable,
             fw.role(),
         );
@@ -582,7 +583,7 @@ where
         confirm_seconds: Option<i64>,
         dry_run: Option<bool>,
         allow_diverge: Option<bool>,
-        #[zlink(connection)] conn: &mut Connection<Sock>,
+        #[zlink(peer_info)] mut caller: PeerInfo<'_, Sock>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<ApplyReply, FirewallError> {
         let _change = fw.changes.lock().await;
@@ -591,7 +592,7 @@ where
             base,
             confirm_seconds,
             dry_run,
-            fw.author(conn).await,
+            fw.author(&mut caller).await,
             reachable,
             fw.role(),
         );
@@ -608,7 +609,7 @@ where
         confirm_seconds: Option<i64>,
         dry_run: Option<bool>,
         allow_diverge: Option<bool>,
-        #[zlink(connection)] conn: &mut Connection<Sock>,
+        #[zlink(peer_info)] mut caller: PeerInfo<'_, Sock>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<ApplyReply, FirewallError> {
         let _change = fw.changes.lock().await;
@@ -617,7 +618,7 @@ where
             base,
             confirm_seconds,
             dry_run,
-            fw.author(conn).await,
+            fw.author(&mut caller).await,
             reachable,
             fw.role(),
         );
@@ -644,14 +645,14 @@ where
         &mut self,
         id: Option<i64>,
         allow_diverge: Option<bool>,
-        #[zlink(connection)] conn: &mut Connection<Sock>,
+        #[zlink(peer_info)] mut caller: PeerInfo<'_, Sock>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<GenerationReply, FirewallError> {
         let _change = fw.changes.lock().await;
         let target = id.map(|i| i.max(0) as u64);
         // Evaluated now, applied below only if the rollback reaches the peer.
         let gate = fw.gate(allow_diverge, None);
-        let author = fw.author(conn).await;
+        let author = fw.author(&mut caller).await;
         let role = fw.role();
         let (g, staged) = with_core_raw(&fw.core, &fw.events, move |c| {
             gated_rollback(c, target, &author, gate, role)
@@ -847,10 +848,10 @@ where
     async fn ack_health(
         &mut self,
         name: String,
-        #[zlink(connection)] conn: &mut Connection<Sock>,
+        #[zlink(peer_info)] mut caller: PeerInfo<'_, Sock>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<Empty, FirewallError> {
-        let by = fw.author(conn).await;
+        let by = fw.author(&mut caller).await;
         crate::selinux::acknowledge(&fw.core, &fw.events, name, by).await?;
         Ok(Empty {})
     }
@@ -908,13 +909,13 @@ where
         instance: Option<String>,
         peer: String,
         port: Option<i64>,
-        #[zlink(connection)] conn: &mut Connection<Sock>,
+        #[zlink(peer_info)] mut caller: PeerInfo<'_, Sock>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<VpnConfigReply, FirewallError> {
         let port = port.map(|p| u16::try_from(p).unwrap_or(0));
         // It carries the peer's keys: who read it is kept, as for other
         // admin reads (#310).
-        let by = fw.author(conn).await;
+        let by = fw.author(&mut caller).await;
         let (inst, name) = (instance.clone(), peer.clone());
         let config = with_core(&fw.core, &fw.events, move |c| {
             c.vpn_client_config(instance.as_deref(), &peer, port)
@@ -1927,7 +1928,7 @@ where
         seconds: Option<i64>,
         max_size: Option<i64>,
         node: Option<String>,
-        #[zlink(connection)] conn: &mut Connection<Sock>,
+        #[zlink(peer_info)] mut caller: PeerInfo<'_, Sock>,
         #[zlink(state)] fw: &mut Shared,
     ) -> impl Stream<Item = Result<Reply<CaptureReply>, FirewallError>> + Unpin + 'static {
         let fail = |e| Box::pin(tokio_stream::once(Err(e))) as CaptureStream;
@@ -1942,7 +1943,7 @@ where
         let who = if fw.peer_api {
             "the peer, through the sync tunnel".to_string()
         } else {
-            fw.author(conn).await
+            fw.author(&mut caller).await
         };
         let at = match fw.diagnostics_on(node.as_deref()).await {
             Err(e) => return fail(e),
