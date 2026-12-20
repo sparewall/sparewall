@@ -80,7 +80,7 @@ back to one of them keeps its configuration.
 | 9 | `devices` | 0.10.0 |
 | 10 | `timezone`, `schedules`; `cake`'s `upload`, `download`, `overhead`, `fairness` and `diffserv`; a rule's `schedule` and `priority`; a device's `cap` and a network's `device_cap` | 0.11.0 |
 | 11 | `cluster.sync_post_quantum` | 0.12.0 |
-| 12 | `objects.<name>.resolved`; `management.listen` | the next release |
+| 12 | `objects.<name>.resolved`; `management.listen` | 0.13.0 |
 
 In a pair, a change, rollback included, that needs a newer revision than
 the peer reads is refused until the peer is upgraded: each node reports
