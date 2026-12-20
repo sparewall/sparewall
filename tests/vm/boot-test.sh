@@ -898,9 +898,13 @@ read -r sum path < <(vm "sudo ostree ls --repo=/sysroot/ostree/repo -R -C $commi
 [ -n "$path" ] || fail "no file to change under /usr/share/licenses"
 obj=/sysroot/ostree/repo/objects/${sum:0:2}/${sum:2}.file
 echo "changing $path ($obj)"
-vm "sudo mv $obj $obj.orig && sudo cp $obj.orig $obj.new \
-    && printf X | sudo dd of=$obj.new bs=1 seek=100 conv=notrunc status=none \
-    && sudo mv $obj.new $obj && sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'"
+# /sysroot is read-only on a booted node: ostree writes to it from a
+# mount namespace of its own, with it remounted read-write, and so does
+# this.
+in_rw_sysroot() { vm "sudo unshare -m sh -ec 'mount -o remount,rw /sysroot; $1'"; }
+in_rw_sysroot "mv $obj $obj.orig; cp $obj.orig $obj.new; \
+    printf X | dd of=$obj.new bs=1 seek=100 conv=notrunc status=none; mv $obj.new $obj"
+vm "sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'"
 if out=$(vm "cat '$path'" 2>&1 >/dev/null); then
     fail "the changed file was read"
 fi
@@ -913,7 +917,8 @@ until grep -q "verified-boot.*failed fs-verity verification.*${sum:2}.file" \
 done
 # Put the object back, so the upgrade below (which may share it) and its
 # boot read the real file. The report lasts until the next boot.
-vm "sudo rm $obj && sudo mv $obj.orig $obj && sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'"
+in_rw_sysroot "rm $obj; mv $obj.orig $obj"
+vm "sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'"
 vm "cat '$path' >/dev/null" || fail "the restored file can't be read"
 
 log "verified boot: an upgrade to another image that requires it"

@@ -83,4 +83,29 @@ while read -r file ref; do
     skopeo copy "docker-archive:$dir/$file" "$store$ref"
 done < "$dir/images.list"
 %end
+
+# The image requires fs-verity on every ostree object (#327), and the
+# installer's deploy doesn't turn it on, as bootc install does for the
+# disk images: the first boot would refuse /sbin/init. Do what
+# sparewall-verity-ready does on a running node, with the installed
+# system's own fsverity and ostree (the installer may lack them), in its
+# deployment with the disk at /sysroot.
+%post --nochroot --erroronfail --log=/tmp/sparewall-verity.log
+set -e
+for root in /mnt/sysimage /mnt/sysroot; do mountpoint -q "$root" && break; done
+set -- "$root"/ostree/deploy/*/deploy/*.0
+[ $# = 1 ] && [ -d "$1" ] || { echo "expected one deployment, found: $*" >&2; exit 1; }
+dep=$1
+mount --bind "$root" "$dep/sysroot"
+trap 'umount "$dep/sysroot"' EXIT
+chroot "$dep" sh -ec '
+    repo=/sysroot/ostree/repo
+    find "$repo/objects" -name "*.file" -type f -exec fsverity enable {} ";"
+    ostree config --repo="$repo" set ex-integrity.fsverity true
+    # lsattr marks a file with fs-verity V.
+    lacking=$(find "$repo/objects" -name "*.file" -type f -print0 | xargs -0 lsattr | grep -vc "^[^ ]*V" || true)
+    [ "$lacking" = 0 ] || { echo "$lacking objects lack fs-verity" >&2; exit 1; }
+    echo "fs-verity on every object"
+'
+%end
 """
