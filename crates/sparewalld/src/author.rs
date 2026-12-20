@@ -57,3 +57,15 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a PID there's no login UID to read: the caller is the user
+    /// it runs as.
+    #[test]
+    fn no_pid_is_the_user_it_runs_as() {
+        assert_eq!(describe(0, None), user_name(0));
+    }
+}

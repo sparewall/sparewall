@@ -544,6 +544,31 @@ mod tests {
     /// `$6$` crypt(3) of "not a password".
     const NOT_A_PASSWORD: &str = "$6$saltsaltsaltsalt$xBi0h9JAwekg0C/DjMgN2QuqkLmpxS6oSlGvlfbpVmNU6BoD2CIlyMob7DONgVGP/f3HoIdRtnZQ3hEVYIRer.";
 
+    /// A change over the root socket, with no user logged in, is credited
+    /// from the caller's socket credentials: here, this test process.
+    #[tokio::test(flavor = "current_thread")]
+    async fn root_socket_changes_are_credited_from_the_callers_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_core, f) = firewall(dir.path());
+        let server = serve(dir.path(), f);
+        let test = async {
+            let mut root = connect(dir.path(), "root.sock").await;
+            let a = root
+                .apply(&doc(), 0, None, None, None)
+                .await
+                .unwrap()
+                .unwrap();
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata("/proc/self").unwrap().uid();
+            let me = crate::author::describe(uid, Some(std::process::id()));
+            assert_eq!(a.generation.author, me);
+        };
+        tokio::select! {
+            () = server => unreachable!(),
+            () = test => {}
+        }
+    }
+
     /// A user logs in on the restricted socket, acts with its role and
     /// as itself, and logs out; the session token then binds nothing.
     #[tokio::test(flavor = "current_thread")]
