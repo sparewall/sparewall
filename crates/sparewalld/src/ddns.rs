@@ -138,7 +138,7 @@ impl Http for Hyper {
         body: Option<String>,
     ) -> Result<(u16, String), String> {
         let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(crate::crypto_provider())
             .map_err(|e| format!("no trusted certificates: {e}"))?
             .https_or_http()
             .enable_http1()

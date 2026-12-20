@@ -289,7 +289,7 @@ fn authority(url: &str) -> &str {
 /// only: a redirect elsewhere goes without it (#379).
 pub(crate) async fn fetch_with(url: &str, auth: Option<&str>) -> Result<String, FetchError> {
     let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_native_roots()
+        .with_provider_and_native_roots(crate::crypto_provider())
         .map_err(|e| FetchError::other(format!("no trusted certificates: {e}")))?
         .https_or_http()
         .enable_http1()
