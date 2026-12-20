@@ -204,6 +204,11 @@ vm 'sudo sparewall secret list' | grep -q '^admin-password ' \
 
 log "the root filesystem: ext4 with fs-verity support (#525)"
 verity_fs vm fw1
+
+log "verified from the first boot: the install gave every object fs-verity (#327)"
+vm 'sudo cat /var/log/sparewall-install-verity.log' || true
+root=$(vm 'findmnt -no FSTYPE,OPTIONS /')
+[[ $root == overlay*verity=require* ]] || fail "the installed root is not verified: $root"
 # Partition types, as reqpart chose them for the firmware.
 parts() { vm 'lsblk -no PARTTYPENAME' | sed 's/ *$//'; }
 parts | grep -x 'BIOS boot' >/dev/null || fail "a BIOS install has no BIOS boot partition: $(parts | paste -sd,)"
