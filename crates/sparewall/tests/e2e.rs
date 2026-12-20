@@ -548,6 +548,31 @@ fn unknown_host_key_hint() {
 }
 
 #[test]
+fn refused_key_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fake_ssh(
+        dir.path(),
+        "echo 'admin@fw1: Permission denied (publickey).' >&2; exit 255",
+    );
+    let o = Command::new(env!("CARGO_BIN_EXE_sparewall"))
+        .args(["--host", "admin@fw1", "status"])
+        .env("PATH", path)
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env_remove("SPAREWALL_SOCKET")
+        .env_remove("SSH_CONNECTION")
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    let (ssh, hint) = (
+        err.find("Permission denied (publickey).").expect(&err),
+        err.find("`ssh-add`").expect(&err),
+    );
+    assert!(ssh < hint, "{err}");
+    assert!(!err.contains("host key"), "{err}");
+}
+
+#[test]
 fn reconnects_after_the_change_cuts_the_session() {
     let Some(d) = start() else { return };
     // The second session carries the apply (the first reads the current

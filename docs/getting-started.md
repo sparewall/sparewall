@@ -169,6 +169,9 @@ address on that subnet by hand (`192.168.1.10/24`).
 This first `ssh` also asks you to accept the node's host key. Do it
 before using the `sparewall` CLI from your workstation: the CLI runs ssh
 non-interactively, so it cannot ask, and stops at an unknown host key.
+For the same reason, it can't ask for your key's passphrase: if the key
+has one, load it into your agent with `ssh-add` first (again after a
+reboot, unless your agent loads it at login).
 
 ## 3. Write the configuration document
 
