@@ -138,7 +138,7 @@ async fn ssh(ctx: &Context) -> Result<Connection<Stream>, Fail> {
     let stderr = child.stderr.take().expect("piped");
     let hint = host_key_hint(&ctx.ssh_options, host);
     // Drained alongside stdout: ssh blocks on a full stderr pipe.
-    let errors = tokio::spawn(async move { relay_stderr(stderr, &hint).await });
+    let errors = tokio::spawn(async move { relay_stderr(stderr, &hint, LOGIN_HINT).await });
     tokio::spawn(async move {
         let (mut rd, mut wr) = theirs.into_split();
         let up = async {
@@ -162,9 +162,10 @@ async fn ssh(ctx: &Context) -> Result<Connection<Stream>, Fail> {
     Ok(Connection::new(stream))
 }
 
-/// Pass ssh's stderr through, and explain BatchMode's refusal of an
-/// unknown host key, which every new node meets on first contact.
-async fn relay_stderr(stderr: tokio::process::ChildStderr, hint: &str) {
+/// Pass ssh's stderr through, and explain what BatchMode refuses: an
+/// unknown host key, which every new node meets on first contact, and a
+/// key that needs a passphrase (#533).
+async fn relay_stderr(stderr: tokio::process::ChildStderr, host_key: &str, login: &str) {
     use std::io::Write;
     use tokio::io::AsyncBufReadExt;
     let mut rd = tokio::io::BufReader::new(stderr);
@@ -177,12 +178,29 @@ async fn relay_stderr(stderr: tokio::process::ChildStderr, hint: &str) {
                 let mut err = std::io::stderr().lock();
                 let _ = err.write_all(&line);
                 if line.starts_with(b"Host key verification failed") {
-                    let _ = writeln!(err, "{hint}");
+                    let _ = writeln!(err, "{host_key}");
+                } else if key_refused(&line) {
+                    let _ = writeln!(err, "{login}");
                 }
             }
         }
     }
 }
+
+/// Whether ssh's line is its refusal of every method it tried, a key among
+/// them: `admin@fw1: Permission denied (publickey,password).`
+fn key_refused(line: &[u8]) -> bool {
+    let line = String::from_utf8_lossy(line);
+    line.split_once("Permission denied (")
+        .and_then(|(_, methods)| methods.split_once(')'))
+        .is_some_and(|(methods, _)| methods.split(',').any(|m| m == "publickey"))
+}
+
+/// BatchMode stops ssh asking for a key's passphrase, so a key that isn't
+/// loaded in an agent reads as a refusal, though a plain `ssh` would work.
+const LOGIN_HINT: &str = "hint: ssh couldn't log in with a key, and the CLI doesn't let ssh ask \
+     for a passphrase. If your key has one, load it with `ssh-add`, then retry. Otherwise \
+     check the context's ssh_options and the node's authorized keys.";
 
 fn host_key_hint(options: &[String], host: &str) -> String {
     let ssh = std::iter::once("ssh")
@@ -234,4 +252,23 @@ pub async fn bridge(socket: &Path) -> Result<(), Fail> {
     };
     tokio::join!(up, down);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_refused;
+
+    #[test]
+    fn a_refused_key_is_recognised() {
+        assert!(key_refused(b"admin@fw1: Permission denied (publickey).\n"));
+        assert!(key_refused(
+            b"admin@fw1: Permission denied (publickey,password).\n"
+        ));
+        assert!(key_refused(
+            b"Permission denied (gssapi-with-mic,publickey)."
+        ));
+        assert!(!key_refused(b"admin@fw1: Permission denied (password).\n"));
+        assert!(!key_refused(b"sudo: a password is required\n"));
+        assert!(!key_refused(b"Host key verification failed.\n"));
+    }
 }
