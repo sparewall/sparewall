@@ -20,9 +20,9 @@ use serde::de::{DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sparewall_api::FirewallError;
 use sparewall_core::tokens::{self, Role};
-use zlink::connection::Socket;
+use zlink::connection::{PeerInfo, Socket};
 use zlink::service::{HandleResult, MethodReply};
-use zlink::{Call, Connection, Service};
+use zlink::{Call, Service};
 
 /// Who a restricted connection acts as, once bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,9 +247,10 @@ where
     async fn handle<'ser>(
         &'ser mut self,
         call: &'ser Call<Self::MethodCall<'_>>,
-        conn: &mut Connection<Sock>,
+        peer_info: PeerInfo<'_, Sock>,
         fds: Vec<std::os::fd::OwnedFd>,
     ) -> HandleResult<
+        'ser,
         Self::ReplyParams<'ser>,
         Self::ReplyStream,
         Self::ReplyError<'ser>,
@@ -260,7 +261,7 @@ where
         if let Err(e) = self.check(&g.name) {
             return (MethodReply::Error(GuardError::Denied(e)), vec![]);
         }
-        let (reply, fds) = self.inner.handle(inner, conn, fds).await;
+        let (reply, fds) = self.inner.handle(inner, peer_info, fds).await;
         let reply = match reply {
             MethodReply::Single(p) => MethodReply::Single(p),
             MethodReply::Multi(s) => MethodReply::Multi(s),

@@ -1,7 +1,7 @@
 //! Who made a change: the caller's login user (from the audit login UID,
 //! which survives `sudo`) and the user it ran as.
 
-use zlink::connection::Connection;
+use zlink::connection::PeerInfo;
 use zlink::connection::socket::{FetchPeerCredentials, Socket};
 
 /// User name for a UID from /etc/passwd, or the number.
@@ -28,10 +28,11 @@ pub fn user_name(uid: u32) -> String {
         .unwrap_or_else(|| format!("uid {uid}"))
 }
 
-/// Describe a caller from its UID and PID.
-pub fn describe(uid: u32, pid: i32) -> String {
-    let login = std::fs::read_to_string(format!("/proc/{pid}/loginuid"))
-        .ok()
+/// Describe a caller from its UID and PID. Without a PID there's no login
+/// UID to read, so only the user it runs as is known.
+pub fn describe(uid: u32, pid: Option<u32>) -> String {
+    let login = pid
+        .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/loginuid")).ok())
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|l| *l != u32::MAX);
     let as_user = user_name(uid);
@@ -41,14 +42,14 @@ pub fn describe(uid: u32, pid: i32) -> String {
     }
 }
 
-pub async fn of<S: Socket>(conn: &mut Connection<S>) -> String
+pub async fn of<S: Socket>(peer: &mut PeerInfo<'_, S>) -> String
 where
     S::ReadHalf: FetchPeerCredentials,
 {
-    match conn.peer_credentials().await {
+    match peer.credentials().await {
         Ok(c) => describe(
             c.unix_user_id().as_raw(),
-            c.process_id().as_raw_nonzero().get(),
+            c.process_id().map(|p| p.as_raw()),
         ),
         Err(e) => {
             tracing::warn!(error = %e, "cannot read peer credentials");
