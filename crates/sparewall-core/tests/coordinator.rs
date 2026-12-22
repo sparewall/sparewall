@@ -863,6 +863,17 @@ fn web_runs_while_enabled_and_never_fails_health() {
         t.c.health().unwrap().check("services").unwrap().level,
         Level::Failed
     );
+    // Unless it only waits for the clock at boot (#542).
+    t.c.system().clock_wait = vec!["sparewall-kea.service".into()];
+    let h = t.c.health().unwrap();
+    let services = h.check("services").unwrap();
+    assert_eq!(services.level, Level::Degraded, "{services:?}");
+    assert!(
+        services
+            .message
+            .contains("sparewall-kea.service is waiting for the clock"),
+        "{services:?}"
+    );
     t.c.merge(&json!({"management": {"web": false}}), &opts(2, None))
         .unwrap();
     assert!(!t.c.system().running.contains(&web));

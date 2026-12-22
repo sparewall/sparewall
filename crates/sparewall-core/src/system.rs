@@ -10,6 +10,12 @@ use crate::Error;
 /// Files of one subsystem, by file name.
 pub type Files = BTreeMap<String, String>;
 
+/// The state [`System::unit_states`] gives a unit that has yet to start
+/// since boot because it waits for the clock (Kea with HA, #542). It isn't
+/// a fault: a node that failed its health for it couldn't hold the gateway
+/// addresses until chrony had a time source.
+pub const CLOCK_WAIT: &str = "waiting for the clock";
+
 pub trait System: Send {
     /// Check an nft table body (`nft -c`) as it would load over the live
     /// table, keeping `preserved` sets.
@@ -62,7 +68,7 @@ pub trait System: Send {
     /// files changed, and stop the provider services it does not need.
     fn services_apply(&mut self, meta: &Meta, changed: &[Subsystem]) -> Result<(), Error>;
 
-    /// `systemctl is-active` state of each unit.
+    /// `systemctl is-active` state of each unit, or [`CLOCK_WAIT`].
     fn unit_states(&mut self, units: &[String]) -> BTreeMap<String, String>;
 
     /// The live `inet sparewall` table as `nft -j` JSON, for counters.
@@ -208,6 +214,8 @@ pub struct Fake {
     pub fail_service_check: Option<String>,
     /// Units started by `services_apply`.
     pub running: Vec<String>,
+    /// Units that wait for the clock ([`CLOCK_WAIT`]) while not running.
+    pub clock_wait: Vec<String>,
     /// What `nft_json` returns (default: the loaded script, wrapped).
     pub nft_json: Option<serde_json::Value>,
     /// Make `nft_json` fail with this message.
@@ -357,6 +365,8 @@ impl System for Fake {
             .map(|u| {
                 let s = if self.running.contains(u) {
                     "active"
+                } else if self.clock_wait.contains(u) {
+                    CLOCK_WAIT
                 } else {
                     "inactive"
                 };

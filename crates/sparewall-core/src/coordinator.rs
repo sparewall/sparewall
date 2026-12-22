@@ -13,7 +13,7 @@ use sparewall_render::{Rendered, Subsystem, nft};
 use crate::health::{Check, Health, Level};
 use crate::store::{Generation, Pending, State, Store};
 use crate::store::{LinkDecision, WriteFailure};
-use crate::system::{Files, System};
+use crate::system::{CLOCK_WAIT, Files, System};
 use crate::tokens::Role;
 use crate::{Error, Problem};
 
@@ -1786,7 +1786,7 @@ impl<S: System> Coordinator<S> {
                     let units: Vec<String> =
                         r.meta.services.values().map(|s| s.unit.clone()).collect();
                     for (u, st) in self.sys.unit_states(&units) {
-                        if st != "active" {
+                        if st != "active" && st != CLOCK_WAIT {
                             out.push(format!("service {u}"));
                         }
                     }
@@ -2479,7 +2479,7 @@ impl<S: System> Coordinator<S> {
             let bad: Vec<(bool, String)> = states
                 .iter()
                 .filter(|(_, st)| st.as_str() != "active")
-                .map(|(u, st)| (management(u), format!("{u} is {st}")))
+                .map(|(u, st)| (management(u) || st == CLOCK_WAIT, format!("{u} is {st}")))
                 .collect();
             let words = |b: &[(bool, String)]| {
                 b.iter()
@@ -2488,7 +2488,9 @@ impl<S: System> Coordinator<S> {
                     .join(", ")
             };
             // A management service down (the web UI) leaves traffic
-            // flowing, so it never moves the gateway address.
+            // flowing, so it never moves the gateway address. Nor does a
+            // Kea that waits for the clock at boot (#542): a node without
+            // a time source would route nothing meanwhile.
             checks.push(if bad.is_empty() {
                 Check::new(
                     "services",

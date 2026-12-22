@@ -11,6 +11,7 @@
 #      failure): the roles over time are recorded.
 #      Then the backup reboots with a clock 90 s slow: its Kea waits for
 #      chrony, and DHCP HA survives on both nodes (#542).
+#      Again with no time source: it is the backup while its Kea waits.
 #   4. One node at a time is destroyed, reinstalled and paired again
 #      with its new sync key beside the running peer, which hands it the
 #      configuration, the cluster secrets and the leases; it then takes
@@ -432,6 +433,21 @@ done
 wait_for 120 "the pair in sync after fw2's reboot" settle
 wait_for 60 "fw2 back as the backup after its reboot" is_backup fw2
 wait_for 120 "fw2 healthy after its reboot" healthy fw2
+check_lease fw1 fw2
+
+log "a node with no time source can hold the gateway while its Kea waits (#542)"
+sudo pkill -f "$HERE/echo.py ntp" || fail "sw-isp's time server was not running"
+boot_id=$(at fw2 'cat /proc/sys/kernel/random/boot_id')
+at fw2 'sudo systemctl reboot' || true
+wait_for 300 "fw2 to reboot" rebooted
+# Both in one look: the wait lasts 45 s, and the role has to come first.
+standby_waiting() { is_backup fw2 && [ "$(at fw2 'systemctl is-active sparewall-clock-wait')" = activating ]; }
+wait_for 60 "fw2 as the backup while its Kea waits for the clock" standby_waiting
+ns isp python3 "$HERE/echo.py" ntp &
+for n in fw1 fw2; do wait_for 180 "$n's Kea in hot-standby again" dhcp_says "$n" hot-standby; done
+wait_for 120 "the pair in sync after fw2's second reboot" settle
+wait_for 120 "fw2 healthy after its second reboot" healthy fw2
+is_backup fw2 || fail "fw2 is $(role fw2) once its Kea started, not BACKUP"
 check_lease fw1 fw2
 
 # --- 4. one node at a time rebuilt beside its running peer (#513)
