@@ -84,17 +84,14 @@ fn kea_waits_for_clock() -> bool {
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default()
     };
-    let uptime = fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split(' ').next()?.parse().ok())
-        .map(std::time::Duration::from_secs_f64);
-    uptime.is_some_and(|now| {
-        clock_wait(
-            &show(sparewall_render::kea::UNIT),
-            &show(CLOCK_WAIT_UNIT),
-            now,
-        )
-    })
+    // systemd's own clock for the timestamp. Not /proc/uptime, which the
+    // SELinux policy doesn't let the coordinator read.
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    clock_wait(
+        &show(sparewall_render::kea::UNIT),
+        &show(CLOCK_WAIT_UNIT),
+        std::time::Duration::from_secs(now.tv_sec.unsigned_abs()),
+    )
 }
 
 /// Whether Kea, not active, has yet to start since boot because of the
