@@ -4,6 +4,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
@@ -17,6 +18,9 @@ struct State {
     waiter: Option<Waker>,
 }
 
+/// How long a bind waits for a port that is in use.
+const PORT_WAIT: Duration = Duration::from_millis(500);
+
 fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
     let s = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
     s.set_reuse_address(true)?;
@@ -29,7 +33,16 @@ fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
             s.set_freebind_v6(true)?;
         }
     }
-    s.bind(&addr.into())?;
+    // A child process has a copy of every socket from its fork until it
+    // execs, so one closed here can hold its port for a moment longer.
+    // Another process that has the port keeps it for good.
+    let deadline = Instant::now() + PORT_WAIT;
+    while let Err(e) = s.bind(&addr.into()) {
+        if e.kind() != io::ErrorKind::AddrInUse || Instant::now() >= deadline {
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     s.listen(1024)?;
     s.set_nonblocking(true)?;
     TcpListener::from_std(s.into())
@@ -139,7 +152,7 @@ mod tests {
         let _new = TcpStream::connect(SocketAddr::new(allowed, port))
             .await
             .unwrap();
-        let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(2), task)
             .await
             .unwrap()
             .unwrap()
@@ -184,6 +197,32 @@ mod tests {
             assert!(no_ipv6(&e), "{e}");
         }
         assert!(!no_ipv6(&io::Error::from(io::ErrorKind::AddrInUse)));
+    }
+
+    /// A child process forked while the old socket was open holds it until
+    /// it execs, after it is closed here: a second descriptor for it, as
+    /// this one is.
+    #[tokio::test]
+    async fn rebinds_once_a_child_lets_go_of_the_old_socket() {
+        let listeners = Listeners::default();
+        listeners.configure("[::]:0", None).unwrap();
+        let (port, copy) = {
+            let state = listeners.0.lock().unwrap();
+            let s = &state.sockets[0];
+            (
+                s.local_addr().unwrap().port(),
+                socket2::SockRef::from(s).try_clone().unwrap(),
+            )
+        };
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(copy);
+        });
+        let ips = ["127.0.0.2".parse().unwrap()];
+        listeners
+            .configure(&format!("[::]:{port}"), Some(&ips))
+            .unwrap();
+        child.join().unwrap();
     }
 
     #[tokio::test]
