@@ -9,6 +9,8 @@
 #      connection move to fw2; fw1 returns as the backup.
 #   3. One service VLAN is cut on the master's side only (an asymmetric
 #      failure): the roles over time are recorded.
+#      Then the backup reboots with a clock 90 s slow: its Kea waits for
+#      chrony, and DHCP HA survives on both nodes (#542).
 #   4. One node at a time is destroyed, reinstalled and paired again
 #      with its new sync key beside the running peer, which hands it the
 #      configuration, the cluster secrets and the leases; it then takes
@@ -400,6 +402,37 @@ is_master fw1 || fail "fw1 gave up the gateway when fw2's VLAN returned (nopreem
 check_lease fw1 fw2
 settle() { in_sync fw1 && in_sync fw2; }
 wait_for 120 "the pair in sync again" settle
+
+log "the backup boots with its clock 90 s slow (#542)"
+ns isp python3 "$HERE/echo.py" ntp &
+at fw1 'sudo sparewall set "ntp.servers=[203.0.113.254]" --confirm 0'
+wait_for 120 "the pair in sync with its time server" settle
+dhcp_says() { [ "$(status "$1" | jq -r '.health.checks[] | select(.name == "dhcp") | .message')" = "$2" ]; }
+for n in fw1 fw2; do
+    wait_for 60 "$n to take time from sw-isp" at "$n" 'sudo chronyc -n tracking | grep -q "203\.0\.113\.254"'
+    wait_for 120 "$n's Kea in hot-standby" dhcp_says "$n" hot-standby
+done
+boot_id=$(at fw2 'cat /proc/sys/kernel/random/boot_id')
+since=$(at fw1 'date +%s')
+# chrony stops first, as it has the kernel keep the RTC right.
+at fw2 'sudo systemctl stop chronyd && sudo hwclock --utc --set --date "$(date -d "-90 seconds" "+%F %T")"' \
+    || fail "cannot set fw2's hardware clock"
+at fw2 'sudo systemctl reboot' || true
+rebooted() { local b; b=$(at fw2 'cat /proc/sys/kernel/random/boot_id') && [ -n "$b" ] && [ "$b" != "$boot_id" ]; }
+wait_for 300 "fw2 to reboot" rebooted
+kea_logged() { at fw2 'sudo journalctl -b -u sparewall-kea --no-pager | grep -q HA_'; }
+wait_for 180 "fw2's Kea to start" kea_logged
+at fw2 'sudo journalctl -b -u chronyd --no-pager | grep "System clock wrong by"' \
+    || fail "fw2 did not boot with a wrong clock: $(at fw2 'sudo journalctl -b -u chronyd --no-pager | tail -20')"
+for n in fw1 fw2; do wait_for 180 "$n's Kea back in hot-standby" dhcp_says "$n" hot-standby; done
+terminated() { at "$1" "sudo journalctl --since @$2 -u sparewall-kea --no-pager | grep -E 'CLOCK_SKEW_CAUSED_TERMINATION|to TERMINATED'"; }
+for n in fw1 fw2; do
+    ! terminated "$n" "$((since - 120))" || fail "$n's Kea ended its HA over fw2's clock"
+done
+wait_for 120 "the pair in sync after fw2's reboot" settle
+wait_for 60 "fw2 back as the backup after its reboot" is_backup fw2
+wait_for 120 "fw2 healthy after its reboot" healthy fw2
+check_lease fw1 fw2
 
 # --- 4. one node at a time rebuilt beside its running peer (#513)
 # The route each node takes to a new root filesystem (#328): reinstall

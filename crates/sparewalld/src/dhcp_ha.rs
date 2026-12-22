@@ -106,6 +106,22 @@ pub fn assess(status: &Value, took_over: bool, waiting_for: Option<Duration>) ->
     let local = &status["arguments"]["high-availability"][0]["ha-servers"]["local"];
     let state = local["state"].as_str().unwrap_or("unknown");
     let (level, msg) = match state {
+        // Before a takeover, which Kea forgets when it gets here (#541):
+        // a terminated standby serves no scope, whatever the peer does.
+        "terminated" => {
+            let serves = took_over || local["scopes"].as_array().is_some_and(|s| !s.is_empty());
+            let what = if serves {
+                "this node still serves DHCP, without its peer"
+            } else {
+                "this node serves no DHCP clients"
+            };
+            (
+                Level::Degraded,
+                format!(
+                    "Kea's HA terminated (the nodes' clocks differ by more than a minute?): {what}. Once fixed, restart sparewall-kea on both nodes, one right after the other: until both have restarted, DHCP may be down"
+                ),
+            )
+        }
         _ if took_over => (
             Level::Degraded,
             "serving the whole pool: the peer looks down on every network".to_string(),
@@ -119,13 +135,12 @@ pub fn assess(status: &Value, took_over: bool, waiting_for: Option<Duration>) ->
             Level::Degraded,
             "Kea's partner is down: serving the whole pool".to_string(),
         ),
-        "terminated" => (
-            Level::Degraded,
-            "Kea's HA terminated (the nodes' clocks differ by more than a minute?): restart sparewall-kea on both nodes once fixed".to_string(),
-        ),
         "waiting" | "syncing" | "ready" if waiting_for.is_some_and(|d| d >= STUCK) => (
             Level::Degraded,
-            format!("Kea has been {state} for {} min", waiting_for.unwrap_or_default().as_secs() / 60),
+            format!(
+                "Kea has been {state} for {} min",
+                waiting_for.unwrap_or_default().as_secs() / 60
+            ),
         ),
         "waiting" | "syncing" | "ready" => (Level::Ok, state.to_string()),
         // Unknown, or unreadable: not healthy (review of #463).
@@ -160,6 +175,14 @@ pub fn overridden(status: &Value, node: &str, primary: &str) -> bool {
         && local["scopes"]
             .as_array()
             .is_some_and(|s| s.iter().any(|x| x == primary))
+}
+
+/// Whether a takeover still holds: ours from before a restart of
+/// sparewalld, too, as Kea keeps it (review of #463), but not once Kea
+/// has dropped the scope, on a restart of its own or when its HA
+/// terminated (#541).
+fn still_took_over(status: &Value, node: &str, primary: &str, took_over: bool) -> bool {
+    overridden(status, node, primary) || (took_over && serving(status, primary))
 }
 
 /// How long Kea may wait or sync before the check says so.
@@ -233,8 +256,7 @@ pub async fn takeover_loop(core: Core, events: broadcast::Sender<Value>, pair: P
                 continue;
             }
         };
-        // Ours from before a restart, too: Kea keeps it (review of #463).
-        took_over = took_over || overridden(&status, &node, &primary);
+        took_over = still_took_over(&status, &node, &primary, took_over);
         let state = status["arguments"]["high-availability"][0]["ha-servers"]["local"]["state"]
             .as_str()
             .unwrap_or_default()
@@ -380,6 +402,56 @@ mod tests {
             assess(&st("waiting"), false, Some(STUCK)).level,
             Level::Degraded
         );
+    }
+
+    /// #541: a standby that took over once, and whose HA then terminated,
+    /// said it served the whole pool while it served nothing.
+    #[test]
+    fn a_terminated_standby_serves_nothing() {
+        let st = |state: &str, scopes: Value| {
+            json!({"result": 0, "arguments": {"high-availability": [
+                {"ha-servers": {"local": {"state": state, "scopes": scopes}}}
+            ]}})
+        };
+        let gone = st("terminated", json!([]));
+        assert!(!still_took_over(&gone, "fw2", "fw1", true));
+        let c = assess(&gone, false, None);
+        assert_eq!(c.level, Level::Degraded);
+        assert!(c.message.contains("HA terminated"), "{}", c.message);
+        assert!(
+            c.message.contains("serves no DHCP clients"),
+            "{}",
+            c.message
+        );
+        // The primary keeps its own scope.
+        let own = st("terminated", json!(["fw1"]));
+        let c = assess(&own, false, None);
+        assert!(c.message.contains("still serves DHCP"), "{}", c.message);
+        // So does a standby that takes over once terminated.
+        assert!(still_took_over(&own, "fw2", "fw1", false));
+        let c = assess(&own, true, None);
+        assert!(c.message.contains("HA terminated"), "{}", c.message);
+        assert!(c.message.contains("still serves DHCP"), "{}", c.message);
+        // A takeover holds while Kea has the scope, or the partner is
+        // down; a restarted Kea has forgotten it.
+        assert!(still_took_over(
+            &st("hot-standby", json!(["fw1"])),
+            "fw2",
+            "fw1",
+            true
+        ));
+        assert!(still_took_over(
+            &st("partner-down", json!([])),
+            "fw2",
+            "fw1",
+            true
+        ));
+        assert!(!still_took_over(
+            &st("waiting", json!([])),
+            "fw2",
+            "fw1",
+            true
+        ));
     }
 
     #[test]

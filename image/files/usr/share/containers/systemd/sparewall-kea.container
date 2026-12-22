@@ -3,7 +3,9 @@
 [Unit]
 Description=Sparewall DHCPv4 server (Kea)
 Documentation=https://github.com/sparewall/sparewall
-After=network-online.target sparewall-early.service
+# At boot, once the clock is right: Kea's HA ends on both nodes when their
+# clocks differ by more than a minute (#542).
+After=network-online.target sparewall-early.service sparewall-clock-wait.service
 Wants=network-online.target
 
 [Container]
