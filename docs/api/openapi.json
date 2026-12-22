@@ -1266,6 +1266,23 @@
         ],
         "type": "object"
       },
+      "Document.Gateway": {
+        "anyOf": [
+          {
+            "format": "ipv4",
+            "type": "string"
+          },
+          {
+            "additionalProperties": {
+              "format": "ipv4",
+              "type": "string",
+              "x-since": 13
+            },
+            "type": "object"
+          }
+        ],
+        "description": "A network's upstream gateway: one for every node, or each node's own\n(#532), which needs schema revision 13."
+      },
       "Document.Ipv6Mode": {
         "enum": [
           "dhcpv6",
@@ -1545,12 +1562,15 @@
             "type": "array"
           },
           "gateway": {
-            "description": "Upstream gateway (default route) for a static WAN or a management\nnetwork with its own upstream.",
-            "format": "ipv4",
-            "type": [
-              "string",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Document.Gateway"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Upstream gateway (default route) for a static WAN or a management\nnetwork with its own upstream: one address, or each node's own by\nnode name, e.g. `{ fw1: 10.0.99.1, fw2: 10.0.99.254 }` (not on a\npair's WAN, whose public address moves between the nodes)."
           },
           "ipv6": {
             "anyOf": [

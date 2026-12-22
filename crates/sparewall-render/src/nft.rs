@@ -1942,7 +1942,7 @@ fn blocklist_exempt(doc: &Document) -> (Vec<String>, Vec<String>) {
         }
     }
     for (_, net) in doc.networks_with_role(NetworkRole::Wan) {
-        if let Some(g) = net.gateway {
+        for g in net.gateway.iter().flat_map(|g| g.addrs()) {
             add(ipnet::IpNet::from(std::net::IpAddr::V4(g)));
         }
         if let Some(g) = net.ipv6.as_ref().and_then(|v| v.gateway) {

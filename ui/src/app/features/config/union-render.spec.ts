@@ -63,6 +63,19 @@ async function render(schema: JsonSchema7, data: unknown) {
 }
 
 describe('the form with unions', () => {
+  it("edits a network's gateway, as one address or one per node", async () => {
+    const { field, edit, now } = await render(entry('networks'), {
+      port: 'eth0',
+      role: 'management',
+      gateway: '10.0.99.1',
+    });
+    expect(field('Gateway').value).toBe('10.0.99.1');
+    await edit('Gateway', '{"fw1": "10.0.99.1", "fw2": "10.0.99.254"}');
+    expect(now()).toMatchObject({ gateway: { fw1: '10.0.99.1', fw2: '10.0.99.254' } });
+    await edit('Gateway', '10.0.99.254');
+    expect(now()).toMatchObject({ gateway: '10.0.99.254' });
+  });
+
   const rule = {
     order: 100,
     proto: 'tcp',

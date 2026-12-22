@@ -311,7 +311,7 @@ fn network_body(ini: &mut Ini, doc: &Document, node: &str, name: &str, net: &Net
                 .set("Gateway", peer.0.addr())
                 .set("Metric", PEER_EGRESS_METRIC);
         }
-    } else if let Some(gw) = net.gateway {
+    } else if let Some(gw) = net.gateway.as_ref().and_then(|g| g.of(node)) {
         ini.section("Route").set("Gateway", gw).set(
             "Metric",
             if net.role == NetworkRole::Wan {
