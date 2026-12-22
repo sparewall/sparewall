@@ -218,7 +218,7 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) {
         // WireGuard's own packets route from the gateway address (#148).
         let mut routes = Vec::new();
         if doc.split_wan(name).is_some()
-            && let Some(gw) = net.gateway
+            && let Some(gw) = net.gateway.as_ref().and_then(|g| g.of(node))
         {
             routes.push(format!(
                 "0.0.0.0/0 via {gw} dev {public} metric {} onlink",
@@ -232,7 +232,7 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) {
             ));
         }
         if doc.site_source_wans().contains(&name.as_str())
-            && let (Some(vip), Some(gw)) = (net.vip, net.gateway)
+            && let (Some(vip), Some(gw)) = (net.vip, net.gateway.as_ref().and_then(|g| g.of(node)))
         {
             let t = sparewall_config::topology::VPN_TABLE;
             let a = vip.0.addr();

@@ -37,6 +37,13 @@ describe('union text', () => {
     expect(formatUnion({ snat: '203.0.113.5' })).toBe('{"snat":"203.0.113.5"}');
   });
 
+  it("reads a network's gateway: one address, or one per node", () => {
+    expect(parseUnion(' 10.0.99.1 ')).toEqual({ value: '10.0.99.1' });
+    const each = { fw1: '10.0.99.1', fw2: '10.0.99.254' };
+    expect(parseUnion(formatUnion(each))).toEqual({ value: each });
+    expect(parseUnion('22')).toEqual({ value: 22 });
+  });
+
   it('reads JSON and plain names, and refuses broken JSON', () => {
     expect(parseUnion('masquerade')).toEqual({ value: 'masquerade' });
     expect(parseUnion('{"snat": "203.0.113.5"}')).toEqual({ value: { snat: '203.0.113.5' } });

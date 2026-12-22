@@ -1658,6 +1658,90 @@ fn pair_wan_public_block_beside_private_node_addresses() {
     assert!(has_error(&standalone, "not in the network's subnet"));
 }
 
+/// A gateway per node, as addresses are (#532).
+#[test]
+fn a_gateway_per_node() {
+    let mgmt = |g: serde_json::Value| edit(PAIR, json!({"networks": {"mgmt": {"gateway": g}}}));
+    let rev = |d: &Document| crate::schema::revision(&serde_json::to_value(d).unwrap());
+    // One address stays what it was, and what older releases read.
+    let one = mgmt(json!("10.0.99.1"));
+    assert_valid(&one);
+    assert!(rev(&one) < 13);
+    assert_eq!(
+        serde_json::to_value(&one).unwrap()["networks"]["mgmt"]["gateway"],
+        "10.0.99.1"
+    );
+    let two = mgmt(json!({"fw1": "10.0.99.1", "fw2": "10.0.99.254"}));
+    assert_valid(&two);
+    assert_eq!(rev(&two), 13);
+    let g = two.networks["mgmt"].gateway.as_ref().unwrap();
+    assert_eq!(g.of("fw2"), Some("10.0.99.254".parse().unwrap()));
+    assert_eq!(g.of("fw3"), None);
+    // Both may name the same one.
+    assert_valid(&mgmt(json!({"fw1": "10.0.99.1", "fw2": "10.0.99.1"})));
+
+    for (g, e) in [
+        (
+            json!({}),
+            "networks.mgmt.gateway: no gateway for node \"fw1\"",
+        ),
+        (
+            json!({"fw1": "10.0.99.1"}),
+            "networks.mgmt.gateway: no gateway for node \"fw2\"",
+        ),
+        (
+            json!({"fw1": "10.0.99.1", "fw2": "10.0.99.1", "fw3": "10.0.99.1"}),
+            "networks.mgmt.gateway.fw3: not a cluster node",
+        ),
+        (
+            json!({"fw1": "10.0.99.1", "fw2": "10.0.98.1"}),
+            "networks.mgmt.gateway.fw2: not inside 10.0.99.0/24",
+        ),
+        // The peer is no way out: it would send the traffic back.
+        (
+            json!({"fw1": "10.0.99.3", "fw2": "10.0.99.1"}),
+            "networks.mgmt.gateway.fw1: is one of the firewall's own addresses",
+        ),
+    ] {
+        let d = mgmt(g);
+        assert!(has_error(&d, e), "{e}: {:?}", error_paths(&d));
+    }
+
+    // Not on a pair's WAN, with private node addresses or public ones.
+    let map = json!({"fw1": "203.0.113.6", "fw2": "203.0.113.6"});
+    for wan in [
+        json!({"gateway": map}),
+        json!({"gateway": map,
+               "addresses": {"fw1": "203.0.113.2/29", "fw2": "203.0.113.3/29"}}),
+    ] {
+        let d = edit(PAIR, json!({"networks": {"wan": wan}}));
+        assert!(
+            has_error(&d, "networks.wan.gateway: a pair's WAN has one gateway"),
+            "{:?}",
+            error_paths(&d)
+        );
+    }
+    // A standalone node's may be written either way.
+    assert_valid(&edit(
+        STANDALONE,
+        json!({"networks": {"wan": {"dhcp_client": false,
+            "addresses": {"fw1": "203.0.113.2/29"}, "gateway": {"fw1": "203.0.113.6"}}}}),
+    ));
+    let d = edit(
+        STANDALONE,
+        json!({"networks": {"wan": {"dhcp_client": true, "gateway": {"fw1": "203.0.113.6"}}}}),
+    );
+    assert!(has_error(&d, "a DHCP client learns its gateway"));
+
+    // A value that is neither says what is expected.
+    let mut v = serde_json::to_value(load(PAIR)).unwrap();
+    v["networks"]["mgmt"]["gateway"] = "10.0.99".into();
+    let e = serde_json::from_value::<Document>(v)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("expected an IPv4 address, or a map"), "{e}");
+}
+
 #[test]
 fn vmac_only_on_a_static_block_with_private_node_addresses() {
     // The pair example's WAN is one (#194).

@@ -742,9 +742,16 @@ impl Validator<'_> {
                     );
                 }
             }
-            match (net.gateway, public) {
-                (Some(_), _) if net.dhcp_client => {
+            let shared = match &net.gateway {
+                Some(Gateway::Shared(a)) => Some(*a),
+                _ => None,
+            };
+            match (shared, public) {
+                _ if net.gateway.is_some() && net.dhcp_client => {
                     self.err(format!("{p}.gateway"), "a DHCP client learns its gateway");
+                }
+                _ if let Some(Gateway::PerNode(m)) = &net.gateway => {
+                    self.node_gateways(&p, net, m, subnet);
                 }
                 // The master's default route; the backup's leaves
                 // through the master.
@@ -1146,6 +1153,46 @@ impl Validator<'_> {
                     format!("{p}.addresses"),
                     format!("no address for node {n:?}"),
                 );
+            }
+        }
+    }
+
+    /// `networks.<name>.gateway` as a map: each node's own (#532).
+    fn node_gateways(
+        &mut self,
+        p: &str,
+        net: &Network,
+        gateways: &BTreeMap<String, Ipv4Addr>,
+        subnet: Option<Ipv4Net>,
+    ) {
+        // The master's routes from the public address, which moves with
+        // it, take one next hop.
+        if self.doc.is_pair() && net.role == NetworkRole::Wan {
+            self.err(
+                format!("{p}.gateway"),
+                "a pair's WAN has one gateway for both nodes",
+            );
+            return;
+        }
+        for n in self.nodes().to_vec() {
+            if !gateways.contains_key(&n) {
+                self.err(format!("{p}.gateway"), format!("no gateway for node {n:?}"));
+            }
+        }
+        for (n, gw) in gateways {
+            let p = format!("{p}.gateway.{}", seg(n));
+            if !self.is_node(n) {
+                self.err(p, "not a cluster node");
+            } else if let Some(s) = subnet.filter(|s| !s.contains(gw)) {
+                self.err(p, format!("not inside {s}"));
+            } else if net
+                .addresses
+                .values()
+                .chain(&net.vip)
+                .chain(&net.extra_vips)
+                .any(|a| a.0.addr() == *gw)
+            {
+                self.err(p, "is one of the firewall's own addresses");
             }
         }
     }
