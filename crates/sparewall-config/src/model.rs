@@ -21,7 +21,7 @@ use serde_json::Value;
 /// (#168). A value that earlier releases reject as not built yet says so
 /// too, with `x-since-values` (`{"syslog": 4}`) on its field, and a
 /// combination of fields does in [`crate::schema::revision`] itself.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// A whole deployment: one node or an HA pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -347,6 +347,42 @@ pub struct Offload {
     pub tx_checksum: Option<bool>,
 }
 
+/// A network's upstream gateway: one for every node, or each node's own
+/// (#532), which needs schema revision 13.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    untagged,
+    expecting = "expected an IPv4 address, or a map of node name to IPv4 address"
+)]
+pub enum Gateway {
+    Shared(Ipv4Addr),
+    // The revision goes on the map's entries, the part that is new.
+    #[schemars(extend("additionalProperties" = {
+        "type": "string",
+        "format": "ipv4",
+        "x-since": 13,
+    }))]
+    PerNode(BTreeMap<String, Ipv4Addr>),
+}
+
+impl Gateway {
+    /// The gateway a node uses.
+    pub fn of(&self, node: &str) -> Option<Ipv4Addr> {
+        match self {
+            Gateway::Shared(a) => Some(*a),
+            Gateway::PerNode(m) => m.get(node).copied(),
+        }
+    }
+
+    /// Every address it names.
+    pub fn addrs(&self) -> Vec<Ipv4Addr> {
+        match self {
+            Gateway::Shared(a) => vec![*a],
+            Gateway::PerNode(m) => m.values().copied().collect(),
+        }
+    }
+}
+
 /// One layer-2 segment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -388,9 +424,11 @@ pub struct Network {
     #[schemars(extend("x-since" = 3))]
     pub vmac: bool,
     /// Upstream gateway (default route) for a static WAN or a management
-    /// network with its own upstream.
+    /// network with its own upstream: one address, or each node's own by
+    /// node name, e.g. `{ fw1: 10.0.99.1, fw2: 10.0.99.254 }` (not on a
+    /// pair's WAN, whose public address moves between the nodes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gateway: Option<Ipv4Addr>,
+    pub gateway: Option<Gateway>,
     /// Upstream DNS servers learned statically on this network.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns: Vec<Ipv4Addr>,

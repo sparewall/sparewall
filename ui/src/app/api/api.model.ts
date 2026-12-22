@@ -417,6 +417,9 @@ export interface Schemas {
     /** Internal port; default unchanged. */
     "to_port"?: number | null;
   };
+  /** A network's upstream gateway: one for every node, or each node's own
+   * (#532), which needs schema revision 13. */
+  "Document.Gateway": string | Record<string, string>;
   "Document.Ipv6Mode": "dhcpv6" | "ra" | "static" | "delegated";
   "Document.LacpRate": "slow" | "fast";
   "Document.Logging": {
@@ -507,8 +510,10 @@ export interface Schemas {
      * a mail server's public address. In the gateway address's subnet. */
     "extra_vips"?: Array<Schemas["Document.Cidr"]>;
     /** Upstream gateway (default route) for a static WAN or a management
-     * network with its own upstream. */
-    "gateway"?: string | null;
+     * network with its own upstream: one address, or each node's own by
+     * node name, e.g. `{ fw1: 10.0.99.1, fw2: 10.0.99.254 }` (not on a
+     * pair's WAN, whose public address moves between the nodes). */
+    "gateway"?: Schemas["Document.Gateway"] | null;
     /** IPv6 on this network (#211). Unset, the network has link-local
      * IPv6 addresses only, and routes none. Not on the sync network
      * (`x-except-roles`, for editors). */

@@ -126,7 +126,7 @@ One versioned document describes a whole deployment, one node or a pair, and the
 
 ### Conventions
 
-- **One document per deployment.** Shared values appear once; per-node values are keyed by node name (`addresses: { fw1: …, fw2: … }`).
+- **One document per deployment.** Shared values appear once; per-node values are keyed by node name (`addresses: { fw1: …, fw2: … }`). A network's `gateway` takes either form, except on a pair's WAN, whose public address moves between the nodes (#532).
 - **Collections of named things are maps keyed by name**, never arrays: zones, networks, policies, rules, raw entries, VPN peers, DHCP reservations. Adding one item is then a one-entry merge.
 - **Explicit order where order matters.** Rules within a zone pair and raw entries at one hook carry an `order` number with gaps (100, 200, …), so a new entry can be inserted without renumbering.
 - **Arrays only for value lists** where replacing the whole list is expected: bond members, a network's addresses, DNS servers.

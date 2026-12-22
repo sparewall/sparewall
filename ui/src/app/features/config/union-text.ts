@@ -35,12 +35,13 @@ export function formatUnion(v: unknown): string {
 
 /**
  * Text as such a value: JSON for an object, a list, a number or a quoted
- * string, and plain text as a string (`masquerade`). Empty text leaves
- * it out.
+ * string, and plain text as a string (`masquerade`, or an address, as a
+ * network's `gateway`). Empty text leaves it out.
  */
 export function parseUnion(text: string): { value: unknown } | { error: string } {
   const t = text.trim();
   if (t === '') return { value: undefined };
+  if (/^\d+(\.\d+){3}$/.test(t)) return { value: t };
   if (/^[[{"\d-]/.test(t) || t === 'true' || t === 'false') {
     try {
       return { value: JSON.parse(t) };

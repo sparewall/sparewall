@@ -103,6 +103,26 @@ VPN server keys and peers' preshared keys, DNS and ACME credentials, the
 backup password, API tokens, and the admin password. `sparewall secret
 list` shows what the pair holds.
 
+## A gateway on the management network
+
+A management network with its own way out takes a `gateway`: one address
+for both nodes, or each node's own. For example, two VMs on different
+hypervisors, each routing through its own host:
+
+```yaml
+networks:
+  mgmt:
+    port: uplink
+    vlan: 99
+    role: management
+    addresses: { fw1: 10.0.99.2/24, fw2: 10.0.99.3/24 }
+    gateway: { fw1: 10.0.99.1, fw2: 10.0.99.254 }
+```
+
+A map names every node, and each address is in the network's subnet. The
+WAN's default route is preferred when there is one. A pair's WAN takes a
+single `gateway`, since its public address moves between the nodes.
+
 ## The WAN
 
 The nodes need no public address of their own. Give them private

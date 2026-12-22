@@ -82,6 +82,29 @@ fn pair_both_nodes() {
     }
 }
 
+/// Each node's default route goes to its own gateway (#532), and one
+/// address is every node's.
+#[test]
+fn a_gateway_per_node() {
+    let route = |gateway: &str, node: &str| {
+        let mut doc = example("pair.yaml");
+        doc.networks.get_mut("mgmt").unwrap().gateway =
+            Some(serde_json::from_str(gateway).unwrap());
+        let errs = validate::errors(&validate(&doc));
+        assert!(errs.is_empty(), "{errs:#?}");
+        let r = render(&doc, node).unwrap();
+        let f = &r.files["network/30-sparewall-mgmt.network"];
+        let (_, route) = f.split_once("[Route]\n").expect("a route");
+        route.lines().next().unwrap().to_string()
+    };
+    let each = r#"{"fw1": "10.0.99.1", "fw2": "10.0.99.254"}"#;
+    assert_eq!(route(each, "fw1"), "Gateway=10.0.99.1");
+    assert_eq!(route(each, "fw2"), "Gateway=10.0.99.254");
+    for node in ["fw1", "fw2"] {
+        assert_eq!(route(r#""10.0.99.1""#, node), "Gateway=10.0.99.1");
+    }
+}
+
 /// VRRP adverts are never tracked, so the WAN egress SNAT cannot rewrite
 /// a node's own adverts (#174): one rule in each direction, at raw
 /// priority, on a pair only.
