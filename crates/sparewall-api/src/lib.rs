@@ -422,7 +422,9 @@ pub struct HelloReply {
     /// A change is waiting for confirmation on that node.
     pub pending: bool,
     pub image: Option<String>,
-    /// The callee's health level (`ok`, `degraded`, `failed`).
+    /// The callee's health level (`ok`, `degraded`, `failed`), or none
+    /// while its Kea waits for the clock at boot: no upgrade hands over to
+    /// it yet (#542).
     pub health: Option<String>,
     /// Its level as the gates read it (#452): `health` without the
     /// degraded checks that don't bear on holding the gateway addresses.

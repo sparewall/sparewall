@@ -61,6 +61,10 @@ pub const ADVISORY: &[&str] = &[
     "verified-boot",
 ];
 
+/// The check a node has only while its Kea waits for the clock at boot
+/// (#542). It gates.
+pub const CLOCK_CHECK: &str = "clock";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
@@ -98,6 +102,14 @@ impl Health {
             })
             .max()
             .unwrap_or(Level::Ok)
+    }
+
+    /// The level a node states to its peer: none while its Kea waits for
+    /// the clock. The peer's rolling upgrade hands over to a degraded
+    /// node, but not to one that states nothing, in 0.13.0 too: with
+    /// "degraded", its Kea would stop before this one's starts.
+    pub fn stated_level(&self) -> Option<Level> {
+        self.check(CLOCK_CHECK).is_none().then_some(self.level)
     }
 
     pub fn from_checks(checks: Vec<Check>) -> Self {

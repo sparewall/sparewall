@@ -477,10 +477,6 @@ pub struct Timing {
     pub peer_settle: Duration,
     /// For the peer to come back healthy and in sync on the new image.
     pub peer_timeout: Duration,
-    /// For a peer that is back to be more than degraded, before the
-    /// handover goes ahead regardless: its Kea may still wait for the
-    /// clock (up to 45 s, #542), and this node's stops.
-    pub peer_degraded: Duration,
     pub peer_poll: Duration,
     pub stop_timeout: Duration,
     pub stop_poll: Duration,
@@ -495,7 +491,6 @@ pub struct Timing {
 pub const TIMING: Timing = Timing {
     peer_settle: Duration::from_secs(30),
     peer_timeout: Duration::from_secs(20 * 60),
-    peer_degraded: Duration::from_secs(60),
     peer_poll: Duration::from_secs(10),
     stop_timeout: Duration::from_secs(30),
     stop_poll: Duration::from_millis(500),
@@ -1008,8 +1003,7 @@ async fn upgrade_peer<P: UpgradePeer>(
 /// Gate: the peer back (on another image than `old`, if given), the
 /// backup, with a stated health that isn't failed, not applying, and on
 /// this node's configuration as it is now (#440). A timeout says which
-/// of these it wasn't. One that is all this but degraded, in a check that
-/// bears on holding the addresses, gets a while to recover.
+/// of these it wasn't.
 async fn peer_gate<P: UpgradePeer>(
     peer: &P,
     old: Option<&str>,
@@ -1019,7 +1013,6 @@ async fn peer_gate<P: UpgradePeer>(
     let t0 = Instant::now();
     let mut why = "it did not answer".to_string();
     let mut name = "the peer".to_string();
-    let mut degraded: Option<Instant> = None;
     loop {
         if t0.elapsed() > t.peer_timeout {
             return Err(format!(
@@ -1050,10 +1043,6 @@ async fn peer_gate<P: UpgradePeer>(
             } else if h.applying || h.desired != ours || h.applied.as_deref() != Some(ours.as_str())
             {
                 Some("it is not running this node's configuration yet".into())
-            } else if h.gate_health.as_deref() == Some("degraded")
-                && degraded.get_or_insert_with(Instant::now).elapsed() < t.peer_degraded
-            {
-                Some("its health is degraded".into())
             } else {
                 None
             };
@@ -1495,7 +1484,6 @@ mod tests {
     const FAST: Timing = Timing {
         peer_settle: Duration::from_millis(1),
         peer_timeout: Duration::from_millis(50),
-        peer_degraded: Duration::from_millis(10),
         peer_poll: Duration::from_millis(1),
         stop_timeout: Duration::from_millis(20),
         stop_poll: Duration::from_millis(1),
@@ -1658,36 +1646,28 @@ mod tests {
         assert!(e.contains("its health is unknown"), "{e}");
     }
 
-    /// #542: a peer back but degraded (its Kea waits for the clock) gets a
-    /// while to recover; one that stays degraded doesn't stop the upgrade.
+    /// #542: a rebooted peer whose Kea waits for the clock is the backup and
+    /// has the configuration, but states no health: the handover waits for
+    /// it. 0.13.0 has this gate too, which a fix on the peer relies on.
     #[tokio::test]
-    async fn a_degraded_peer_gets_a_while() {
-        let gate = |level: &str| {
-            let mut h = hello("new", level, "cfg", "BACKUP");
-            h.gate_health = Some(level.into());
-            h
-        };
+    async fn the_handover_waits_for_a_peer_that_waits_for_the_clock() {
+        let mut waiting = hello("new", "degraded", "cfg", "BACKUP");
+        waiting.health = None;
+        waiting.gate_health = Some("degraded".into());
         let ours = || Local {
             desired: "cfg".into(),
             role: Some("MASTER".into()),
         };
-        let p = peer(vec![gate("degraded"), gate("degraded"), gate("ok")], Ok(()));
+        let started = hello("new", "ok", "cfg", "BACKUP");
+        let p = peer(vec![waiting.clone(), waiting.clone(), started], Ok(()));
         let t = Timing {
             peer_timeout: Duration::from_secs(60),
-            peer_degraded: Duration::from_secs(60),
             ..FAST
         };
         assert_eq!(peer_gate(&p, Some("old"), &ours, &t).await, Ok(()));
         assert_eq!(*p.calls.lock().unwrap(), 3);
-
-        let p = peer(vec![gate("degraded")], Ok(()));
-        let t = Timing {
-            peer_timeout: Duration::from_secs(60),
-            ..FAST
-        };
-        let t0 = Instant::now();
-        assert_eq!(peer_gate(&p, Some("old"), &ours, &t).await, Ok(()));
-        assert!(t0.elapsed() >= t.peer_degraded);
+        let p = peer(vec![waiting], Ok(()));
+        assert!(peer_gate(&p, Some("old"), &ours, &FAST).await.is_err());
     }
 
     /// #12, #175: in a pair, the master downloads its own image first, hands

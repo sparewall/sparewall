@@ -867,13 +867,22 @@ fn web_runs_while_enabled_and_never_fails_health() {
     t.c.system().clock_wait = vec!["sparewall-kea.service".into()];
     let h = t.c.health().unwrap();
     let services = h.check("services").unwrap();
-    assert_eq!(services.level, Level::Degraded, "{services:?}");
-    assert!(
-        services
-            .message
-            .contains("sparewall-kea.service is waiting for the clock"),
-        "{services:?}"
+    assert!(!services.message.contains("kea"), "{services:?}");
+    let clock = h.check("clock").unwrap();
+    assert_eq!(clock.level, Level::Degraded);
+    assert_eq!(
+        clock.message,
+        "sparewall-kea.service is waiting for the clock"
     );
+    // No handover to it meanwhile, with or without a `dhcp` check yet.
+    assert!(h.check("dhcp").is_none());
+    let alone = sparewall_core::health::Health::from_checks(vec![clock.clone()]);
+    assert_eq!(alone.gate_level(), Level::Degraded);
+    assert_eq!(h.stated_level(), None);
+    t.c.system().running.push("sparewall-kea.service".into());
+    let h = t.c.health().unwrap();
+    assert!(h.check("clock").is_none(), "{h:?}");
+    assert_eq!(h.stated_level(), Some(h.level));
     t.c.merge(&json!({"management": {"web": false}}), &opts(2, None))
         .unwrap();
     assert!(!t.c.system().running.contains(&web));
