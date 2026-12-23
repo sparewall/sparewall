@@ -14,10 +14,11 @@
 //!   at once, one by each node, can leave each with the other's key
 //!   (rosenpass#452), and every handshake fails from then on. Rosenpass
 //!   can't tell, but WireGuard can: with no handshake since a new key
-//!   went on and one overdue, a node restarts its Rosenpass, once per
-//!   key, for a fresh exchange ([`disagree`]). One node goes first, so
-//!   that the two don't start together again. That usually fits in what
-//!   is left of the session in progress, so the tunnel never stops.
+//!   went on and one overdue, a node restarts its Rosenpass for a fresh
+//!   exchange ([`Proof`]). One node goes first, so that the two don't
+//!   start together again. That usually fits in what is left of the
+//!   session in progress, so the tunnel never stops. If handshakes fail
+//!   for another reason, the restarts back off until one succeeds.
 //! - **Kept.** The key last installed and the peer's public key are kept
 //!   under [`STATE_DIR`], each with the peer's sync key they belong to. A
 //!   node that reboots comes back with the key its peer still holds, and
@@ -74,7 +75,7 @@ const STALE: Duration = Duration::from_secs(600);
 /// node that just booted keeps its kept key.
 const FALLBACK: Duration = Duration::from_secs(600);
 
-/// How often to look whether the tunnel took a new key ([`disagree`]).
+/// How often to look whether the tunnel took a new key ([`Proof`]).
 const LOOK: Duration = Duration::from_secs(5);
 /// When a handshake is overdue. WireGuard makes a new one every two
 /// minutes, trying every 5 s, and drops the session at three.
@@ -84,6 +85,10 @@ const SETTLE: Duration = Duration::from_secs(15);
 /// How much longer the second node waits than the first: enough for the
 /// first's Rosenpass to restart and exchange a key.
 const TURN: Duration = Duration::from_secs(20);
+/// How long after restarting Rosenpass before doing it again with still no
+/// handshake: doubled each time, up to [`BACKOFF_MAX`].
+const BACKOFF: Duration = Duration::from_secs(60);
+const BACKOFF_MAX: Duration = Duration::from_secs(1800);
 
 /// The schema revision of the first release with Rosenpass (0.12.0). A
 /// peer that reads less runs none: it is sent to as before (#512).
@@ -156,15 +161,68 @@ struct State {
     ask_error: Option<String>,
     /// Back on WireGuard's "none" after a tunnel down for [`FALLBACK`].
     fell_back: bool,
-    /// The key Rosenpass exchanged last, until a handshake has used it.
-    unproven: Option<Unproven>,
+    /// Whether the tunnel works with the key Rosenpass exchanged last.
+    proof: Proof,
 }
 
-/// An exchanged key no handshake has used yet, so the peer may hold
-/// another one.
-struct Unproven {
-    since: Instant,
-    looked: Instant,
+/// Whether a handshake has used the last key, and what was done about it
+/// if not (#549).
+#[derive(Default)]
+struct Proof {
+    /// When the last key went on, until a handshake uses it or Rosenpass
+    /// is restarted for another.
+    key: Option<Instant>,
+    looked: Option<Instant>,
+    /// Restarts since the last handshake, and when the last was. Kept
+    /// across the keys they bring, which would otherwise allow another
+    /// restart each.
+    tried: Option<(u32, Instant)>,
+}
+
+impl Proof {
+    fn new_key(&mut self, now: Instant) {
+        self.key = Some(now);
+        self.looked = Some(now);
+    }
+
+    /// Whether it's time to look at the last handshake.
+    fn due(&self, now: Instant) -> bool {
+        self.key.is_some() && self.looked.is_none_or(|t| now - t >= LOOK)
+    }
+
+    /// The last handshake was `handshake` ago: whether to restart
+    /// Rosenpass now.
+    fn look(&mut self, now: Instant, handshake: Duration, first: bool) -> bool {
+        self.looked = Some(now);
+        if self.tried.is_some_and(|(_, at)| handshake < now - at) {
+            self.tried = None;
+        }
+        let Some(key_age) = self.key.map(|t| now - t) else {
+            return false;
+        };
+        if handshake < key_age {
+            self.key = None;
+            return false;
+        }
+        let tries = match self.tried {
+            Some((n, at)) if now - at < backoff(n) => return false,
+            Some((n, _)) => n,
+            None => 0,
+        };
+        if !disagree(key_age, handshake, first) {
+            return false;
+        }
+        self.tried = Some((tries + 1, now));
+        self.key = None;
+        true
+    }
+}
+
+/// How long to wait after the `n`th restart in a row.
+fn backoff(n: u32) -> Duration {
+    BACKOFF
+        .saturating_mul(1 << n.saturating_sub(1).min(16))
+        .min(BACKOFF_MAX)
 }
 
 /// Whether the two nodes look to hold different keys: this one has had
@@ -271,7 +329,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             tracing::warn!(error = %e, "cannot put the kept post-quantum key on the sync tunnel");
         }
         st.installed = Some((psk, when));
-        st.unproven = None;
+        st.proof = Proof::default();
         st.for_peer = Some(peer_sync_key.clone());
         st.asked = None;
     }
@@ -341,11 +399,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
                         st.fell_back = false;
                         // From now, not the round's start: a handshake in
                         // between used the key before.
-                        let since = Instant::now();
-                        st.unproven = Some(Unproven {
-                            since,
-                            looked: since,
-                        });
+                        st.proof.new_key(Instant::now());
                         let _ = std::fs::remove_file(state_dir.join(STATE_IGNORED));
                     }
                     Err(e) => {
@@ -360,25 +414,16 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
     }
 
     // A new key the peer may not hold (#549): settled by the first
-    // handshake that uses it, or by a fresh exchange. Once per key, so a
-    // cut sync network doesn't restart Rosenpass over and over.
-    if let Some(u) = &mut st.unproven
-        && u.looked.elapsed() >= LOOK
+    // handshake that uses it, or by a fresh exchange.
+    if st.proof.due(Instant::now())
+        && let Some(handshake) = handshake_age(&peer_sync_key).await
+        && st.proof.look(Instant::now(), handshake, node < peer)
     {
-        u.looked = Instant::now();
-        let key_age = u.since.elapsed();
-        if let Some(handshake) = handshake_age(&peer_sync_key).await {
-            if handshake < key_age {
-                st.unproven = None;
-            } else if disagree(key_age, handshake, node < peer) {
-                tracing::warn!(
-                    peer,
-                    "no handshake on the sync tunnel since its last post-quantum key: the peer may hold another; restarting Rosenpass to exchange a new one"
-                );
-                st.unproven = None;
-                restart_rosenpass("a fresh exchange").await;
-            }
-        }
+        tracing::warn!(
+            peer,
+            "no handshake on the sync tunnel since its last post-quantum key: the peer may hold another; restarting Rosenpass to exchange a new one"
+        );
+        restart_rosenpass("a fresh exchange").await;
     }
 
     // The tunnel down, holding a key the peer may not: one rolled back to
@@ -409,7 +454,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             Ok(()) => {
                 st.installed = Some((ZERO_KEY.into(), SystemTime::now()));
                 st.fell_back = true;
-                st.unproven = None;
+                st.proof = Proof::default();
             }
             Err(e) => {
                 tracing::warn!(error = %e, "cannot take the post-quantum key off the sync tunnel")
@@ -744,6 +789,76 @@ mod tests {
         assert!(disagree(s(15), s(900), true));
         assert!(!disagree(s(15), s(900), false));
         assert!(disagree(s(35), Duration::MAX, false));
+    }
+
+    /// Both nodes' restarts over `secs`, with a fresh key on both 5 s
+    /// after each and no handshake since `overdue` before the start.
+    fn restarts(
+        proofs: &mut [Proof; 2],
+        t0: Instant,
+        overdue: u64,
+        secs: u64,
+    ) -> Vec<(u64, usize)> {
+        let s = Duration::from_secs;
+        let (mut out, mut key_at) = (Vec::new(), None);
+        for t in 0..secs {
+            let now = t0 + s(t);
+            if key_at == Some(t) {
+                proofs.iter_mut().for_each(|p| p.new_key(now));
+            }
+            for (i, p) in proofs.iter_mut().enumerate() {
+                if p.due(now) && p.look(now, s(overdue + t), i == 0) {
+                    out.push((t, i));
+                    key_at = Some(t + 5);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn restarts_back_off_until_a_handshake() {
+        let s = Duration::from_secs;
+        let t0 = Instant::now();
+        let mut p = [Proof::default(), Proof::default()];
+        p.iter_mut().for_each(|p| p.new_key(t0));
+        // Handshakes fail whatever the key: both get turns, never at
+        // once, and fewer and fewer.
+        let r = restarts(&mut p, t0, 100, 4 * 3600);
+        assert_eq!(r[0], (40, 0), "{r:?}");
+        assert_eq!(r[1].1, 1, "{r:?}");
+        assert!(r.windows(2).all(|w| w[1].0 - w[0].0 >= 20), "{r:?}");
+        for node in 0..2 {
+            let of: Vec<_> = r.iter().filter(|x| x.1 == node).map(|x| x.0).collect();
+            assert!((5..=14).contains(&of.len()), "{r:?}");
+            assert!(of.windows(2).all(|w| w[1] - w[0] >= 60), "{r:?}");
+            assert!(of[of.len() - 1] - of[of.len() - 2] >= 1800, "{r:?}");
+        }
+        // A handshake with the next key ends it: the next mismatch is
+        // acted on at once again.
+        let t1 = t0 + s(5 * 3600);
+        let first = &mut p[0];
+        first.new_key(t1);
+        assert!(!first.look(t1 + s(10), s(2), true));
+        assert!(first.tried.is_none() && first.key.is_none());
+        first.new_key(t1 + s(70));
+        assert!(!first.look(t1 + s(140), s(132), true));
+        assert!(first.look(t1 + s(150), s(142), true));
+    }
+
+    #[test]
+    fn a_clock_step_restarts_once() {
+        // Set forward an hour: the last handshake looks that much older,
+        // until the next.
+        let s = Duration::from_secs;
+        let t0 = Instant::now();
+        let mut p = Proof::default();
+        p.new_key(t0);
+        assert!(p.look(t0 + s(20), s(3630), true));
+        p.new_key(t0 + s(25));
+        assert!(!p.look(t0 + s(45), s(3655), true));
+        assert!(!p.look(t0 + s(60), s(3), true));
+        assert!(p.tried.is_none() && p.key.is_none());
     }
 
     fn paired(extra: serde_json::Value) -> Document {

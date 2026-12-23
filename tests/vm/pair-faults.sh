@@ -176,24 +176,29 @@ check() { status "$1" | jq -r --arg c "$2" '.health.checks[] | select(.name == $
 # session outlives it by up to three minutes; within that, fw1 sees that
 # no handshake follows its last key and gets a fresh exchange, so the
 # tunnel never stops. Rosenpass's own next exchange, two minutes after the
-# last, would hide that: the last one is made when a handshake is due
-# sooner than that.
+# last, would hide that: the last one is made shortly before a handshake
+# is due, and the nodes must agree again before those two minutes.
 log "the nodes hold different post-quantum keys: a fresh exchange before the tunnel stops (#549)"
 wait_for 180 "both nodes to hold the same post-quantum key" pq_keyed
 hs_age() { at "$1" 'echo $(($(date +%s) - $(sudo wg show swsync latest-handshakes | cut -f2)))'; }
-hs_mid() { local a; a=$(hs_age fw1) && [ "$a" -ge 40 ] && [ "$a" -le 75 ]; }
-wait_for 180 "the sync tunnel's handshake to be about a minute old" hs_mid
+hs_mid() { local a; a=$(hs_age fw1) && [ "$a" -ge 72 ] && [ "$a" -le 90 ]; }
+wait_for 300 "the sync tunnel's handshake to be 72 to 90 s old" hs_mid
 old=$(psk fw1)
 at fw1 'sudo systemctl restart sparewall-rosenpass'
 rekeyed() { pq_keyed && [ "$(psk fw1)" != "$old" ]; }
 wait_for 30 "a key exchanged just now" rekeyed
+keyed=$SECONDS
 t=$(at fw1 'date +%s')
 good=$(psk fw1)
+invocation() { at fw1 'systemctl show -P InvocationID sparewall-rosenpass'; }
+run=$(invocation)
 at fw2 'sudo sh -c "cd /run/rosenpass && cp -a psk .psk.test && wg genkey > .psk.test && mv -f .psk.test psk"'
 differ() { local k; k=$(psk fw2) && [ -n "$k" ] && [ "$k" != "$good" ] && [ "$(psk fw1)" = "$good" ]; }
 wait_for 15 "the nodes to hold different keys" differ
-agree() { pq_keyed && [ "$(psk fw1)" != "$good" ] && [ "$(hs_age fw1)" -lt 60 ]; }
-wait_for 150 "a fresh key on both nodes, and a handshake with it" agree
+agree() { pq_keyed && [ "$(psk fw1)" != "$good" ] && [ "$(hs_age fw1)" -lt 40 ]; }
+wait_for $((100 - (SECONDS - keyed))) "a fresh key on both nodes, and a handshake with it" agree
+[ $((SECONDS - keyed)) -lt 110 ] || fail "the nodes agreed only by Rosenpass's own next exchange"
+[ "$(invocation)" != "$run" ] || fail "fw1's Rosenpass wasn't restarted"
 at fw1 "sudo journalctl -u sparewalld --since @$t --no-pager" | grep 'the peer may hold another' >/dev/null \
     || fail "fw1 didn't notice that the nodes held different keys"
 for n in fw1 fw2; do
