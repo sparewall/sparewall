@@ -213,7 +213,7 @@ impl PeerInterface {
                 kept: d.kept,
             });
             let h = c.health()?;
-            let health = h.level.as_str().to_string();
+            let health = h.stated_level().map(|l| l.as_str().to_string());
             let gate_health = Some(h.gate_level().as_str().to_string());
             Ok(Ok(HelloReply {
                 node: v.node,
@@ -232,7 +232,7 @@ impl PeerInterface {
                     .collect(),
                 pending,
                 image: crate::service::booted_image_digest(),
-                health: Some(health),
+                health,
                 gate_health,
                 role,
                 link_decision,

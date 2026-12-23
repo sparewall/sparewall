@@ -1,0 +1,26 @@
+[Unit]
+Description=Sparewall: wait for the clock before DHCP HA
+Documentation=https://github.com/sparewall/sparewall/blob/main/docs/design.md#dhcp-ha
+# Kea ends its HA, on both nodes and until it is restarted on both, when
+# their clocks differ by more than a minute. A node that boots with a bad
+# clock would do that before chrony has corrected it (#542), so
+# sparewall-kea is ordered after this. It runs once, at boot: Kea does not
+# pull it in, or a node with no time source would wait again at each
+# restart of Kea, and hold up the change that asked for it.
+After=chronyd.service sparewall-early.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Only a node with DHCP HA has a partner to compare clocks with.
+ExecCondition=/usr/bin/grep -q libdhcp_ha.so /run/sparewall/dhcp/kea-dhcp4.conf
+# Until chrony has a source and the clock is within a second of it. With
+# none in 45 s, DHCP starts anyway ("-"). Less than sparewalld's watchdog
+# (60 s), as a change made meanwhile waits too.
+ExecStart=-/usr/bin/timeout 45 /usr/bin/chronyc -h 127.0.0.1,::1 waitsync 0 1 0 1
+StandardOutput=null
+ProtectSystem=strict
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

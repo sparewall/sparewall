@@ -10,10 +10,10 @@ use sparewall_config::identity::Identity;
 use sparewall_config::{Document, validate};
 use sparewall_render::{Rendered, Subsystem, nft};
 
-use crate::health::{Check, Health, Level};
+use crate::health::{CLOCK_CHECK, Check, Health, Level};
 use crate::store::{Generation, Pending, State, Store};
 use crate::store::{LinkDecision, WriteFailure};
-use crate::system::{Files, System};
+use crate::system::{CLOCK_WAIT, Files, System};
 use crate::tokens::Role;
 use crate::{Error, Problem};
 
@@ -1786,7 +1786,7 @@ impl<S: System> Coordinator<S> {
                     let units: Vec<String> =
                         r.meta.services.values().map(|s| s.unit.clone()).collect();
                     for (u, st) in self.sys.unit_states(&units) {
-                        if st != "active" {
+                        if st != "active" && st != CLOCK_WAIT {
                             out.push(format!("service {u}"));
                         }
                     }
@@ -2476,9 +2476,21 @@ impl<S: System> Coordinator<S> {
                     .values()
                     .any(|s| s.unit == u && s.management)
             };
+            // Kea waiting for the clock at boot (#542) doesn't move the
+            // gateway address: a node without a time source would route
+            // nothing meanwhile. It has its own check, which gates: the
+            // node isn't one to hand over to yet.
+            let waiting: Vec<String> = states
+                .iter()
+                .filter(|(_, st)| st.as_str() == CLOCK_WAIT)
+                .map(|(u, st)| format!("{u} is {st}"))
+                .collect();
+            if !waiting.is_empty() {
+                checks.push(Check::new(CLOCK_CHECK, Level::Degraded, waiting.join(", ")));
+            }
             let bad: Vec<(bool, String)> = states
                 .iter()
-                .filter(|(_, st)| st.as_str() != "active")
+                .filter(|(_, st)| !matches!(st.as_str(), "active" | CLOCK_WAIT))
                 .map(|(u, st)| (management(u), format!("{u} is {st}")))
                 .collect();
             let words = |b: &[(bool, String)]| {
@@ -2493,7 +2505,7 @@ impl<S: System> Coordinator<S> {
                 Check::new(
                     "services",
                     Level::Ok,
-                    format!("{} services running", units.len()),
+                    format!("{} services running", units.len() - waiting.len()),
                 )
             } else if bad.iter().all(|(m, _)| *m) {
                 Check::new("services", Level::Degraded, words(&bad))

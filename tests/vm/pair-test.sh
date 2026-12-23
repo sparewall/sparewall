@@ -840,6 +840,18 @@ wait_for 600 "fw2 on the new image" upgraded fw2
 wait_for 300 "fw2 in sync" in_sync fw2
 wait_for 120 "fw1 in sync" in_sync fw1
 is_master fw1 || fail "fw1 is $(role fw1) after the upgrade, not MASTER"
+# These nodes have no time source, so fw1's Kea waited for the clock: the
+# handover came after it started, or nobody would have served DHCP (#542).
+first_at() { # node unit message: when this boot first logged it, in us
+    # jq stops reading at the first match, which pipefail takes for a failure.
+    at "$1" "sudo journalctl -b -u $2 -o json" \
+        | jq -rn --arg m "$3" 'first(inputs | select((.MESSAGE | strings) | contains($m))) | .__MONOTONIC_TIMESTAMP'
+}
+kea_at=$(first_at fw1 sparewall-kea "Started sparewall-kea.service") || true
+master_at=$(first_at fw1 keepalived "Entering MASTER STATE") || true
+echo "  fw1's Kea started at ${kea_at:-?} us, and it became master at ${master_at:-?} us"
+[ -n "$kea_at" ] && [ -n "$master_at" ] && [ "$kea_at" -lt "$master_at" ] \
+    || fail "fw1 was handed the gateway addresses before its Kea started"
 at fw2 'sudo bootc status --format=json' | jq -e --arg i "$NEXT" '.status.booted.image.image.image == $i' >/dev/null \
     || fail "fw2 does not track $NEXT"
 ns users ping -c 3 -W 2 192.0.2.1 >/dev/null || fail "gateway address unreachable after the upgrade"

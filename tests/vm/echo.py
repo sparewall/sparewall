@@ -23,7 +23,9 @@
 #                             answers with that (an upload, #330)
 #   echo.py upload HOST S     sends to HOST's sink until it answers, and
 #                             prints the bytes it counted
-import select, socket, sys, threading, time
+#   echo.py ntp               an NTP server on UDP 123, with this host's
+#                             clock
+import select, socket, struct, sys, threading, time
 def serve(c):
     f = c.makefile("rwb", buffering=0)
     for line in f:
@@ -40,6 +42,21 @@ elif sys.argv[1] == "whoami":
         c, a = s.accept()
         c.sendall(a[0].encode() + b"\n")
         c.close()
+elif sys.argv[1] == "ntp":
+    # NTP's epoch is 1900; its timestamps are 32.32 fixed point.
+    now = lambda: int((time.time() + 2208988800) * 2**32)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("0.0.0.0", 123))
+    while True:
+        d, a = s.recvfrom(512)
+        rx = now()
+        if len(d) < 48:
+            continue
+        # No leap warning, the client's version, mode 4 (server); stratum
+        # 1, its poll, precision 2^-20 s; the client's transmit time is
+        # the origin.
+        s.sendto(struct.pack("!BBbbII4sQ8sQQ", (d[0] & 0x38) | 4, 1, d[2], -20, 0, 0,
+                             b"TEST", rx, d[40:48], rx, now()), a)
 elif sys.argv[1] == "udpburst":
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(1)

@@ -16,7 +16,7 @@ use sparewall_render::{CheckSpec, Meta, Subsystem};
 use crate::Error;
 use crate::hostop::HostOp;
 use crate::store::write_atomic;
-use crate::system::{Files, System};
+use crate::system::{CLOCK_WAIT, Files, System};
 
 pub struct Linux {
     /// Where networkd reads runtime configuration.
@@ -61,6 +61,65 @@ pub fn install_label(sub: Subsystem) -> Option<&'static str> {
     match sub {
         Subsystem::Conntrackd => Some("conntrackd_conf_t"),
         _ => None,
+    }
+}
+
+/// What Kea with HA is ordered after at boot (#542).
+const CLOCK_WAIT_UNIT: &str = "sparewall-clock-wait.service";
+
+/// How long Kea may take to start once the wait is over. Without this, a
+/// node that became master meanwhile would let go of the addresses again
+/// while Kea's container starts.
+const KEA_START: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn kea_waits_for_clock() -> bool {
+    let show = |unit: &str| {
+        Command::new("systemctl")
+            .args([
+                "show",
+                "--property=ActiveState,ActiveEnterTimestampMonotonic",
+            ])
+            .arg(unit)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    // systemd's own clock for the timestamp. Not /proc/uptime, which the
+    // SELinux policy doesn't let the coordinator read.
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    clock_wait(
+        &show(sparewall_render::kea::UNIT),
+        &show(CLOCK_WAIT_UNIT),
+        std::time::Duration::from_secs(now.tv_sec.unsigned_abs()),
+    )
+}
+
+/// Whether Kea, not active, has yet to start since boot because of the
+/// wait for the clock, from `systemctl show` of both units: the wait runs,
+/// or ended a moment ago. A Kea that has run and stopped is a fault, as is
+/// one that doesn't start. The wait is skipped, so never active, on a node
+/// without DHCP HA.
+fn clock_wait(kea: &str, wait: &str, now: std::time::Duration) -> bool {
+    let get = |out: &str, key: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let entered = |out: &str| {
+        get(out, "ActiveEnterTimestampMonotonic")
+            .parse::<u64>()
+            .ok()
+    };
+    if entered(kea) != Some(0) {
+        return false;
+    }
+    match get(wait, "ActiveState").as_str() {
+        "activating" => true,
+        "active" => {
+            entered(wait).is_some_and(|t| now < std::time::Duration::from_micros(t) + KEA_START)
+        }
+        _ => false,
     }
 }
 
@@ -1310,6 +1369,12 @@ impl System for Linux {
                     .output()
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .unwrap_or_else(|_| "unknown".into());
+                if u == sparewall_render::kea::UNIT
+                    && matches!(state.as_str(), "inactive" | "activating")
+                    && kea_waits_for_clock()
+                {
+                    return (u.clone(), CLOCK_WAIT.to_string());
+                }
                 (u.clone(), state)
             })
             .collect()
@@ -1379,6 +1444,30 @@ impl Linux {
 
 #[cfg(test)]
 mod tests {
+    /// #542: Kea waiting for the clock at boot isn't a fault; a Kea that
+    /// stopped, or doesn't start once the wait is over, is.
+    #[test]
+    fn kea_waits_for_the_clock_only_at_boot() {
+        let unit = |state: &str, entered: u64| {
+            format!("ActiveState={state}\nActiveEnterTimestampMonotonic={entered}\n")
+        };
+        let at = std::time::Duration::from_secs;
+        let new = unit("inactive", 0);
+        assert!(clock_wait(&new, &unit("activating", 0), at(20)));
+        // The wait ended at 50 s: Kea has 30 s to start.
+        let over = unit("active", 50_000_000);
+        assert!(clock_wait(&new, &over, at(51)));
+        assert!(clock_wait(&unit("activating", 0), &over, at(79)));
+        assert!(!clock_wait(&unit("activating", 0), &over, at(81)));
+        // It ran before.
+        let ran = unit("inactive", 60_000_000);
+        assert!(!clock_wait(&ran, &over, at(65)));
+        assert!(!clock_wait(&ran, &unit("activating", 0), at(65)));
+        // No DHCP HA (the wait is skipped), or nothing to read.
+        assert!(!clock_wait(&new, &unit("inactive", 0), at(20)));
+        assert!(!clock_wait("", "", at(20)));
+    }
+
     #[test]
     fn ssh_waits_for_all_static_addresses() {
         let ips = ["192.0.2.2".parse().unwrap(), "2001:db8::2".parse().unwrap()];

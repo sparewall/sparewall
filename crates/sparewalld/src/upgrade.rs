@@ -1646,6 +1646,30 @@ mod tests {
         assert!(e.contains("its health is unknown"), "{e}");
     }
 
+    /// #542: a rebooted peer whose Kea waits for the clock is the backup and
+    /// has the configuration, but states no health: the handover waits for
+    /// it. 0.13.0 has this gate too, which a fix on the peer relies on.
+    #[tokio::test]
+    async fn the_handover_waits_for_a_peer_that_waits_for_the_clock() {
+        let mut waiting = hello("new", "degraded", "cfg", "BACKUP");
+        waiting.health = None;
+        waiting.gate_health = Some("degraded".into());
+        let ours = || Local {
+            desired: "cfg".into(),
+            role: Some("MASTER".into()),
+        };
+        let started = hello("new", "ok", "cfg", "BACKUP");
+        let p = peer(vec![waiting.clone(), waiting.clone(), started], Ok(()));
+        let t = Timing {
+            peer_timeout: Duration::from_secs(60),
+            ..FAST
+        };
+        assert_eq!(peer_gate(&p, Some("old"), &ours, &t).await, Ok(()));
+        assert_eq!(*p.calls.lock().unwrap(), 3);
+        let p = peer(vec![waiting], Ok(()));
+        assert!(peer_gate(&p, Some("old"), &ours, &FAST).await.is_err());
+    }
+
     /// #12, #175: in a pair, the master downloads its own image first, hands
     /// over only once the peer is back healthy and in sync on the new
     /// image, applies the download only once the peer is master, and takes
