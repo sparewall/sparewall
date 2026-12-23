@@ -120,6 +120,15 @@ roles_are() { # fw1-role fw2-role description
         || fail "$3: fw1 is $(role fw1), fw2 is $(role fw2)"
 }
 
+# The preshared key each node's tunnel holds for its peer: "(none)" while
+# it's WireGuard's all-zero default.
+psk() { at "$1" 'sudo wg show swsync preshared-keys' | awk '{print $2}'; }
+pq_keyed() {
+    local a b
+    a=$(psk fw1) b=$(psk fw2)
+    [ -n "$a" ] && [ "$a" != "(none)" ] && [ "$a" = "$b" ]
+}
+
 # The admin account's password field in shadow, and whether it takes a
 # password (checked with crypt(3) here, as PAM checks it there).
 shadow_hash() { at "$1" 'sudo getent shadow admin' </dev/null | cut -d: -f2; }
@@ -159,6 +168,8 @@ dump_nodes() {
         at "$n" 'sudo journalctl -b -u sparewalld --no-pager | tail -40
             timeout 20 sudo sparewall status
             sudo wg show swsync 2>&1; ip -br addr
+            echo "-- the sync tunnel key (its digest) and Rosenpass"; sudo wg show swsync preshared-keys | cut -f2 | sha256sum | cut -c1-12
+            sudo journalctl -b -u sparewall-rosenpass --no-pager | grep -E " (exchanged|stale)$" | tail -8
             sudo conntrackd -C /run/sparewall/conntrackd/conntrackd.conf -s 2>&1 | head -30
             sudo journalctl -b -u sparewalld --no-pager | grep -iE "vrrp|conntrackd" | tail -15
             for u in keepalived conntrackd sparewall-kea sparewall-unbound; do echo "-- $u"; sudo journalctl -b -u $u --no-pager | grep -v "podman\[" | tail -15; done

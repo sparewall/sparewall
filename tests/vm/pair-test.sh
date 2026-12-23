@@ -95,14 +95,6 @@ hostnames() { for n in fw1 fw2; do [ "$(at $n hostname)" = $n ] || return 1; don
 hostnames || fail "the hostnames are $(at fw1 hostname) and $(at fw2 hostname), not fw1 and fw2"
 
 log "the sync tunnel's post-quantum key, from Rosenpass (#497)"
-# The preshared key each node's tunnel holds for its peer: "(none)" while
-# it's WireGuard's all-zero default.
-psk() { at "$1" 'sudo wg show swsync preshared-keys' | awk '{print $2}'; }
-pq_keyed() {
-    local a b
-    a=$(psk fw1) b=$(psk fw2)
-    [ -n "$a" ] && [ "$a" != "(none)" ] && [ "$a" = "$b" ]
-}
 pq_level() { status "$1" | jq -r '.health.checks[] | select(.name == "sync-pq") | .level'; }
 pq_ok() { [ "$(pq_level "$1")" = ok ]; }
 wait_for 180 "both nodes to hold the same post-quantum key" pq_keyed

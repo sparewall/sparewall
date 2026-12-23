@@ -10,6 +10,14 @@
 //!   reads the same. WireGuard uses a new preshared key from its next
 //!   handshake; the session in progress carries on, so the two nodes
 //!   installing it a moment apart costs one retried handshake at most.
+//! - **Replaced when the nodes disagree** (#549). Two exchanges started
+//!   at once, one by each node, can leave each with the other's key
+//!   (rosenpass#452), and every handshake fails from then on. Rosenpass
+//!   can't tell, but WireGuard can: with no handshake since a new key
+//!   went on and one overdue, a node restarts its Rosenpass, once per
+//!   key, for a fresh exchange ([`disagree`]). One node goes first, so
+//!   that the two don't start together again. That usually fits in what
+//!   is left of the session in progress, so the tunnel never stops.
 //! - **Kept.** The key last installed and the peer's public key are kept
 //!   under [`STATE_DIR`], each with the peer's sync key they belong to. A
 //!   node that reboots comes back with the key its peer still holds, and
@@ -65,6 +73,17 @@ const STALE: Duration = Duration::from_secs(600);
 /// [`round`]), counted from when this process first wanted one, so a
 /// node that just booted keeps its kept key.
 const FALLBACK: Duration = Duration::from_secs(600);
+
+/// How often to look whether the tunnel took a new key ([`disagree`]).
+const LOOK: Duration = Duration::from_secs(5);
+/// When a handshake is overdue. WireGuard makes a new one every two
+/// minutes, trying every 5 s, and drops the session at three.
+const OVERDUE: Duration = Duration::from_secs(140);
+/// How long a new key gets before it's called into question.
+const SETTLE: Duration = Duration::from_secs(15);
+/// How much longer the second node waits than the first: enough for the
+/// first's Rosenpass to restart and exchange a key.
+const TURN: Duration = Duration::from_secs(20);
 
 /// The schema revision of the first release with Rosenpass (0.12.0). A
 /// peer that reads less runs none: it is sent to as before (#512).
@@ -137,6 +156,23 @@ struct State {
     ask_error: Option<String>,
     /// Back on WireGuard's "none" after a tunnel down for [`FALLBACK`].
     fell_back: bool,
+    /// The key Rosenpass exchanged last, until a handshake has used it.
+    unproven: Option<Unproven>,
+}
+
+/// An exchanged key no handshake has used yet, so the peer may hold
+/// another one.
+struct Unproven {
+    since: Instant,
+    looked: Instant,
+}
+
+/// Whether the two nodes look to hold different keys: this one has had
+/// its key for `key_age`, and the last handshake, `handshake` ago, is
+/// older than that and overdue. `first` is the node that acts first.
+fn disagree(key_age: Duration, handshake: Duration, first: bool) -> bool {
+    let turn = if first { Duration::ZERO } else { TURN };
+    handshake > key_age && key_age >= SETTLE + turn && handshake >= OVERDUE + turn
 }
 
 pub async fn rosenpass_loop(core: Core, events: broadcast::Sender<Value>) {
@@ -216,7 +252,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
                 let _ = std::fs::remove_file(state_dir.join(f));
             }
             let _ = std::fs::remove_file(Path::new(PEER_DIR).join(PEER_KEY));
-            restart_rosenpass().await;
+            restart_rosenpass("the peer's new public key").await;
         }
         // What the tunnel holds now: the kept key, which the coordinator
         // installed when it wrote the netdev, or zeros. Set it live too,
@@ -235,6 +271,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             tracing::warn!(error = %e, "cannot put the kept post-quantum key on the sync tunnel");
         }
         st.installed = Some((psk, when));
+        st.unproven = None;
         st.for_peer = Some(peer_sync_key.clone());
         st.asked = None;
     }
@@ -270,7 +307,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
                         // A new key replaces the one Rosenpass started
                         // with; the first it picks up by itself.
                         if changed {
-                            restart_rosenpass().await;
+                            restart_rosenpass("the peer's new public key").await;
                         }
                         None
                     }
@@ -302,6 +339,13 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
                         }
                         st.installed = Some((psk.to_string(), SystemTime::now()));
                         st.fell_back = false;
+                        // From now, not the round's start: a handshake in
+                        // between used the key before.
+                        let since = Instant::now();
+                        st.unproven = Some(Unproven {
+                            since,
+                            looked: since,
+                        });
                         let _ = std::fs::remove_file(state_dir.join(STATE_IGNORED));
                     }
                     Err(e) => {
@@ -311,6 +355,28 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
                 Err(e) => {
                     tracing::warn!(error = %e, "cannot keep the sync tunnel's post-quantum key")
                 }
+            }
+        }
+    }
+
+    // A new key the peer may not hold (#549): settled by the first
+    // handshake that uses it, or by a fresh exchange. Once per key, so a
+    // cut sync network doesn't restart Rosenpass over and over.
+    if let Some(u) = &mut st.unproven
+        && u.looked.elapsed() >= LOOK
+    {
+        u.looked = Instant::now();
+        let key_age = u.since.elapsed();
+        if let Some(handshake) = handshake_age(&peer_sync_key).await {
+            if handshake < key_age {
+                st.unproven = None;
+            } else if disagree(key_age, handshake, node < peer) {
+                tracing::warn!(
+                    peer,
+                    "no handshake on the sync tunnel since its last post-quantum key: the peer may hold another; restarting Rosenpass to exchange a new one"
+                );
+                st.unproven = None;
+                restart_rosenpass("a fresh exchange").await;
             }
         }
     }
@@ -343,6 +409,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             Ok(()) => {
                 st.installed = Some((ZERO_KEY.into(), SystemTime::now()));
                 st.fell_back = true;
+                st.unproven = None;
             }
             Err(e) => {
                 tracing::warn!(error = %e, "cannot take the post-quantum key off the sync tunnel")
@@ -605,14 +672,14 @@ async fn handshake_age(peer_sync_key: &str) -> Option<Duration> {
     )
 }
 
-async fn restart_rosenpass() {
+async fn restart_rosenpass(why: &str) {
     let ok = tokio::process::Command::new("systemctl")
         .args(["try-restart", UNIT])
         .status()
         .await
         .is_ok_and(|s| s.success());
     if !ok {
-        tracing::warn!("cannot restart Rosenpass for the peer's new public key");
+        tracing::warn!("cannot restart Rosenpass for {why}");
     }
 }
 
@@ -656,6 +723,27 @@ mod tests {
         let h = health(&s, "fw2", min(1), true);
         assert_eq!(h.level, Level::Degraded, "{h:?}");
         assert!(h.message.contains("went back to WireGuard's own"), "{h:?}");
+    }
+
+    #[test]
+    fn nodes_that_hold_different_keys() {
+        let s = Duration::from_secs;
+        // A handshake has used the key, or isn't due yet.
+        assert!(!disagree(s(200), s(100), true));
+        assert!(!disagree(s(60), s(125), true));
+        // Overdue since the key went on: the first node acts, and the
+        // second only if that didn't help.
+        assert!(disagree(s(60), s(140), true));
+        assert!(!disagree(s(60), s(140), false));
+        assert!(disagree(s(80), s(160), false));
+        // Within the three minutes the session lasts.
+        assert!(OVERDUE + TURN < s(180));
+        // The tunnel already down when the key came (a long cut): the key
+        // gets a moment first, and the nodes still take turns.
+        assert!(!disagree(s(5), s(900), true));
+        assert!(disagree(s(15), s(900), true));
+        assert!(!disagree(s(15), s(900), false));
+        assert!(disagree(s(35), Duration::MAX, false));
     }
 
     fn paired(extra: serde_json::Value) -> Document {
