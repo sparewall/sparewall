@@ -123,8 +123,13 @@ jobs:
           fi
           if [ "$run" = true ]; then
             v=$(.github/version.sh)
+            # An image that requires fs-verity doesn't boot on a node that
+            # 0.13.x hasn't made ready, and a release before it doesn't
+            # refuse the image (docs/operations.md, "Upgrades").
+            oldest=
+            if grep -qx 'LABEL org.sparewall.verified-boot=required' image/Containerfile; then oldest=0.13.0; fi
             from=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
-              --limit 100 --json tagName --jq '.[].tagName' | .github/upgrade-from.sh "$v")
+              --limit 100 --json tagName --jq '.[].tagName' | .github/upgrade-from.sh "$v" "$oldest")
             # A rebuild also upgrades from its own release's media (#187).
             [ -z "$REBUILD" ] || from=$(printf '%s\n%s\n' "${v%%+*}" "$from" | sed '/^$/d')
             # Only from a release whose disk image is still published (one
