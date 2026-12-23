@@ -71,6 +71,16 @@ key reveals nothing, even to a quantum computer.
   node keeps the last key on disk (`/var/lib/sparewall/rosenpass/`, root
   only), so one that reboots comes back with the key its peer still
   holds.
+- **Nor do two different keys.** If both nodes start an exchange at the
+  same moment, as they may when the sync network comes back after a cut,
+  Rosenpass can give each a different key, and WireGuard's next handshake
+  fails ([rosenpass#452](https://github.com/rosenpass/rosenpass/issues/452)).
+  When a handshake is overdue since a new key went on, a node restarts
+  its Rosenpass for a fresh exchange (#549). WireGuard keeps its session
+  for three minutes, so the tunnel usually carries on through it. After
+  a longer cut, it can take about half a minute more to come back. If
+  handshakes keep failing for another reason, the restarts get further
+  apart, up to half an hour.
 - **Nor does a peer without it.** If the tunnel has had no handshake
   for 10 minutes and no new key has come in that time (the other node
   rolled back to a release without Rosenpass, say), a node goes back to
