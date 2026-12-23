@@ -99,6 +99,8 @@ jobs:
         run: tests/vm/vpn-check-test.sh
       - name: Release tag checks
         run: tests/ci/release-tags.sh
+      - name: Upgrade test expectations
+        run: tests/ci/verified-boot.sh
       - name: Homebrew formula
         run: tests/ci/homebrew-formula.sh
       - name: Image SBOM additions
