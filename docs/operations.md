@@ -1772,7 +1772,9 @@ node and a pair from the newest earlier release to it, and a pair from
 the newest release of the previous minor series too (for 0.3.2: from
 0.3.1, and from 0.2.0), each installed from that release's own disk
 image, then rolls one node back with `bootc rollback`. Upgrade from one of
-those; from anything older, upgrade through them in turn.
+those; from anything older, upgrade through them in turn. An image
+that requires verified boot is only tested from 0.13.0 and later: an
+older node has to run 0.13.x first, and be ready.
 
 **Checking in the background.** Each node, both nodes of a pair, asks
 the registry what its channel offers a few minutes after it starts and
