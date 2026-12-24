@@ -42,28 +42,31 @@ describe('updateNotice', () => {
 });
 
 describe('checkProblem', () => {
-  const target = 'ghcr.io/sparewall/sparewall:stable';
+  // As the node reports it (sparewall-core linux.rs, hostop.rs).
+  const command =
+    'apply failed: skopeo --command-timeout=120s inspect --no-tags docker://ghcr.io/sparewall/sparewall:stable: ';
+  const text = (error: string) => checkProblem({ ...base, error })?.text;
 
   it("says in short that the registry can't be reached, and keeps the whole error (#553)", () => {
-    const error =
-      'skopeo inspect --no-tags docker://ghcr.io/sparewall/sparewall:stable: exit status 1: ' +
-      'dial tcp: lookup ghcr.io: no such host';
-    expect(checkProblem({ ...base, target, error, succeeded: 't1' })).toEqual({
-      text: "Couldn't reach ghcr.io. The node tries again within about an hour.",
+    const error = command + 'level=fatal msg="dial tcp: lookup ghcr.io: no such host"';
+    expect(checkProblem({ ...base, error, succeeded: 't1' })).toEqual({
+      text: "Couldn't reach the registry. The node tries again within about an hour.",
       detail: error,
       succeeded: 't1',
     });
-    for (const e of ['i/o timeout', 'no answer from the registry in 180 seconds', 'timed out'])
-      expect(checkProblem({ ...base, target, error: e })?.text, e).toContain("Couldn't reach");
-    expect(checkProblem({ ...base, target: undefined, error: 'timed out' })?.text).toContain(
-      "Couldn't reach the registry.",
-    );
+    for (const e of [
+      command + 'dial tcp 192.0.2.1:443: i/o timeout',
+      command + 'context deadline exceeded',
+      'no answer from the registry in 180 seconds',
+    ])
+      expect(text(e), e).toContain("Couldn't reach the registry.");
   });
 
-  it("doesn't blame the network for another failure", () => {
-    expect(checkProblem({ ...base, target, error: 'manifest unknown' })?.text).toBe(
-      'The last update check failed. The node tries again within about an hour.',
-    );
+  it("doesn't blame the network for another failure, nor read the command as one", () => {
+    for (const e of ['manifest unknown', 'denied: access forbidden', 'unauthorized'])
+      expect(text(command + e), e).toBe(
+        'The last update check failed. The node tries again within about an hour.',
+      );
   });
 
   it('says nothing while checks work or are off', () => {

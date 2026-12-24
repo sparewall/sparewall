@@ -161,11 +161,10 @@ describe('Status, updates', () => {
         enabled: true,
         running: '0.4.0',
         available: 'none',
-        target: 'ghcr.io/sparewall/sparewall:stable',
         error: 'skopeo inspect: no route to host',
       }),
     );
-    expect(card?.textContent).toContain("Couldn't reach ghcr.io.");
+    expect(card?.textContent).toContain("Couldn't reach the registry.");
     const details = card!.querySelector<HTMLDetailsElement>('[data-testid=check-error]')!;
     expect(details.open).toBe(false);
     expect(details.textContent).toContain('skopeo inspect: no route to host');
