@@ -18,13 +18,14 @@ const reply = (level: string) => ({
 
 describe('NodeStatus (#552)', () => {
   let visible: DocumentVisibilityState;
-  const role = signal<string | undefined>('viewer');
+  // The sign-in: a new object each time.
+  const login = signal<object | undefined>({});
   const count = signal(0);
 
   beforeEach(() => {
     vi.useFakeTimers();
     visible = 'visible';
-    role.set('viewer');
+    login.set({});
     count.set(0);
     vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visible);
     TestBed.configureTestingModule({
@@ -32,7 +33,7 @@ describe('NodeStatus (#552)', () => {
         provideHttpClient(),
         provideHttpClientTesting(),
         { provide: NodeEvents, useValue: { count } },
-        { provide: Session, useValue: { can: () => role() !== undefined } },
+        { provide: Session, useValue: { can: () => login() !== undefined, login } },
       ],
     });
   });
@@ -112,8 +113,35 @@ describe('NodeStatus (#552)', () => {
 
   it('forgets the status when the session ends', async () => {
     const { s, settle } = await setup();
-    role.set(undefined);
+    login.set(undefined);
     await settle();
     expect(s.current()).toBeUndefined();
+  });
+
+  it("never shows one user's status to the next, read in between or not", async () => {
+    const { s, http, answer, settle } = await setup();
+    login.set({});
+    expect(s.current()).toBeUndefined();
+    await settle();
+    // The same role, and still a new read.
+    await answer('degraded');
+    login.set(undefined);
+    login.set({});
+    expect(s.current()).toBeUndefined();
+    await settle();
+    http.expectOne(URL).error(new ProgressEvent('error'));
+    await settle();
+    expect(s.current()).toBeUndefined();
+  });
+
+  it('reads again when asked, in place of a read on its way', async () => {
+    const { s, http, settle, answer } = await setup();
+    await settle(REFRESH_MS);
+    const before = http.expectOne(URL);
+    s.reload();
+    await settle();
+    expect(before.cancelled).toBe(true);
+    await answer('degraded');
+    expect(s.level()).toBe('degraded');
   });
 });

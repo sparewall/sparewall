@@ -46,6 +46,7 @@ async function render(r: object, role = 'admin') {
       {
         provide: Session,
         useValue: {
+          login: () => 'a login',
           can: (w: string) =>
             w === 'viewer' || (w === 'operator' && role !== 'viewer') || role === 'admin',
         },

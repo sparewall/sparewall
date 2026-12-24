@@ -55,6 +55,10 @@ const STOPPED_HALFWAY =
               again finishes it.
             </p>
           }
+          <button matButton="filled" (click)="confirm()" [disabled]="busy()">Try again…</button>
+          @if (problem(); as e) {
+            <p class="problem" role="alert">{{ e }}</p>
+          }
         }
       }
       @if (progress(); as p) {
@@ -105,10 +109,19 @@ export class UpgradePanel {
     // Each upgrade event, in order.
     this.events.events$.pipe(takeUntilDestroyed(inject(DestroyRef))).subscribe((event) => {
       // Another run's events (the other node's, or a CLI's) block a second start.
-      if (event['type'] === 'upgrade' && !this.progress()) {
+      if (event['type'] === 'upgrade' && this.idle()) {
         this.busy.set(!['done', 'failed', 'reboot'].includes(String(event['step'])));
       }
       this.step({ kind: 'event', event });
+    });
+    // Another offer is another upgrade: how the last run ended is over.
+    let offered = untracked(this.offer);
+    effect(() => {
+      const offer = this.offer();
+      if (offer && offer !== offered) {
+        if (offered && untracked(() => this.idle())) this.progress.set(undefined);
+        offered = offer;
+      }
     });
     // The stream drops when the node reboots, and comes back with it.
     effect(() => {
@@ -144,8 +157,15 @@ export class UpgradePanel {
       this.progress.set(started(r.plan));
     } catch (e) {
       this.problem.set(e instanceof CallFailed ? e.message : String(e));
+    } finally {
       this.busy.set(false);
     }
+  }
+
+  /** Whether no run is followed here: none yet, or the last one ended. */
+  private idle(): boolean {
+    const phase = this.progress()?.phase;
+    return phase === undefined || phase === 'done' || phase === 'failed';
   }
 
   private step(input: Parameters<typeof advance>[1]): void {

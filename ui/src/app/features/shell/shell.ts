@@ -24,7 +24,7 @@ import { map } from 'rxjs';
 import { CallFailed } from '../../api/api-client';
 import { NodeEvents } from '../../core/node-events';
 import { NodeStatus } from '../../core/node-status';
-import { PendingChange } from '../../core/pending-change';
+import { NotPending, PendingChange } from '../../core/pending-change';
 import { Role, Session } from '../../core/session';
 import { countdown } from '../../shared/countdown';
 
@@ -119,7 +119,8 @@ export class Shell implements OnInit, OnDestroy {
       await f();
       this.snack.open(done, undefined, { duration: 4000 });
     } catch (e) {
-      this.snack.open(e instanceof CallFailed ? e.message : 'That failed.', 'Close');
+      const said = e instanceof CallFailed || e instanceof NotPending;
+      this.snack.open(said ? e.message : 'That failed.', 'Close');
     }
   }
 

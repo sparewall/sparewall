@@ -52,6 +52,8 @@ export class Session {
   private readonly router = inject(Router);
   private readonly current = signal(load());
 
+  /** This sign-in: another value after each one, whoever signs in. */
+  readonly login = computed<unknown>(() => this.current());
   readonly user = computed(() => this.current()?.user);
   readonly role = computed(() => this.current()?.role);
 

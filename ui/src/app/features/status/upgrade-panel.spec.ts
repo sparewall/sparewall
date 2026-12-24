@@ -177,4 +177,43 @@ describe('UpgradePanel', () => {
     await new Promise((r) => setTimeout(r));
     expect(t.text()).toContain('older than this node');
   });
+
+  it('offers another try after a failure, through the confirmation again', async () => {
+    const t = setup();
+    t.fixture.componentRef.setInput('offer', '0.4.1 is available');
+    await t.click();
+    t.http.expectOne('/call/org.sparewall.Upgrade.Start').flush({ plan: ['stage', 'reboot'] });
+    await new Promise((r) => setTimeout(r));
+    t.upgrade('failed', 'no space left');
+    expect(t.text()).toContain('The upgrade stopped: no space left');
+    // The status is read again, with the same offer: the failure stays.
+    t.fixture.componentRef.setInput('offer', '0.4.1 is available');
+    expect(t.text()).toContain('no space left');
+    const button = t.el.querySelector('button')!;
+    expect(button.textContent).toContain('Try again');
+    expect(button.disabled).toBe(false);
+    // Another run's events block it, as they do a first start.
+    t.upgrade('stage', 'fw2: staging');
+    t.text();
+    expect(button.disabled).toBe(true);
+    t.upgrade('failed', 'fw2: failed');
+    t.text();
+    await t.click();
+    t.http.expectOne('/call/org.sparewall.Upgrade.Start').flush({ plan: ['stage', 'reboot'] });
+    await new Promise((r) => setTimeout(r));
+    expect(t.text()).toContain('Upgrading…');
+    expect(t.text()).not.toContain('no space left');
+  });
+
+  it('starts over when something else is offered', async () => {
+    const t = setup();
+    t.fixture.componentRef.setInput('offer', '0.4.1 is available');
+    await t.click();
+    t.http.expectOne('/call/org.sparewall.Upgrade.Start').flush({ plan: ['stage', 'reboot'] });
+    await new Promise((r) => setTimeout(r));
+    t.upgrade('done', 'done');
+    t.fixture.componentRef.setInput('offer', '0.4.2 is available');
+    t.text();
+    expect(t.text()).toContain('Upgrade…');
+  });
 });

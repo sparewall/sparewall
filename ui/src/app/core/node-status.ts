@@ -10,6 +10,12 @@ import { Session } from './session';
 
 type StatusReply = Reply<'org.sparewall.Firewall.Status'>;
 
+/** A reply, and when it came (ms since the epoch). */
+interface Received {
+  reply: StatusReply;
+  at: number;
+}
+
 /** How often the status is read again while the page is visible. */
 export const REFRESH_MS = 30_000;
 /** A reply older than this is old: a refresh was missed. */
@@ -26,28 +32,34 @@ export class NodeStatus {
   private readonly session = inject(Session);
   /** The time at the last refresh; a new one reads the status again. */
   private readonly now = signal(Date.now());
+  private readonly asked = signal(0);
 
   private readonly resource = httpResource(
     () => {
       if (!this.session.can('viewer')) return undefined;
+      this.session.login();
       this.events.count();
       this.now();
+      this.asked();
       return { url: callUrl('org.sparewall.Firewall.Status'), method: 'POST', body: {} };
     },
-    { parse: (raw) => ({ reply: raw as StatusReply, at: Date.now() }) },
+    { parse: (raw): Received => ({ reply: raw as StatusReply, at: Date.now() }) },
   );
 
-  /** The last reply, kept while the next is read and when that fails. */
-  private readonly last = linkedSignal<
-    { can: boolean; value?: { reply: StatusReply; at: number } },
-    { reply: StatusReply; at: number } | undefined
-  >({
+  /**
+   * The last reply and when it came, kept while the next is read and when
+   * that fails, but never into another sign-in.
+   */
+  readonly last = linkedSignal<{ login: unknown; value?: Received }, Received | undefined>({
     source: () => ({
-      can: this.session.can('viewer'),
+      login: this.session.can('viewer') ? this.session.login() : undefined,
       value: this.resource.hasValue() ? this.resource.value() : undefined,
     }),
-    computation: ({ can, value }, previous) => (can ? (value ?? previous?.value) : undefined),
-  });
+    computation: ({ login, value }, previous) =>
+      login
+        ? (value ?? (previous?.source.login === login ? previous.value : undefined))
+        : undefined,
+  }).asReadonly();
 
   readonly current = computed(() => this.last()?.reply);
   /** When the last reply came (ms since the epoch), once it's old. */
@@ -91,8 +103,8 @@ export class NodeStatus {
     });
   }
 
-  /** Read the status again now. */
+  /** Read the status again now, in place of a read already on its way. */
   reload(): void {
-    this.resource.reload();
+    this.asked.update((n) => n + 1);
   }
 }
