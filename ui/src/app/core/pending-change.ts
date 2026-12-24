@@ -27,6 +27,10 @@ export class PendingChange {
   /** The generation confirmed or reverted here: a reply from before that still has it. */
   private readonly settled = signal<number | undefined>(undefined);
 
+  private readonly acting = signal(false);
+  /** Whether a confirm or a revert is on its way. */
+  readonly busy = this.acting.asReadonly();
+
   /** The pending generation and when it reverts (ms since the epoch). */
   private readonly pending = computed(() => {
     const last = this.status.last();
@@ -47,30 +51,46 @@ export class PendingChange {
     inject(DestroyRef).onDestroy(() => clearInterval(timer));
   }
 
-  async confirm(): Promise<void> {
-    const id = this.id();
-    if (id === undefined) return;
-    await this.api.call('org.sparewall.Firewall.Confirm', { id });
-    this.settle(id);
+  /** Keep the pending generation. */
+  confirm(): Promise<boolean> {
+    return this.once(async (id) => {
+      await this.api.call('org.sparewall.Firewall.Confirm', { id });
+    });
   }
 
   /** Go back to the generation before the pending one now, without waiting. */
-  async revert(): Promise<void> {
-    const id = this.id();
-    if (id === undefined) return;
-    // With no change pending, Rollback goes back from the active
-    // generation: one too many. What's shown may be old, so ask first.
-    const s = await this.api.call('org.sparewall.Firewall.Status', {});
-    if (pendingOf(s)?.id !== id) {
-      this.status.reload();
-      throw new NotPending(id);
-    }
-    await this.api.call('org.sparewall.Firewall.Rollback', {});
-    this.settle(id);
+  revert(): Promise<boolean> {
+    return this.once(async (id) => {
+      // With no change pending, Rollback goes back from the active
+      // generation: one too many. What's shown may be old, so ask first,
+      // and look at the time again, as the answer may have taken a while.
+      const s = await this.api.call('org.sparewall.Firewall.Status', {});
+      const p = pendingOf(s);
+      this.now.set(Date.now());
+      if (p?.id !== id || p.reverts_in <= 0 || this.id() !== id) {
+        this.status.reload();
+        throw new NotPending(id);
+      }
+      await this.api.call('org.sparewall.Firewall.Rollback', {});
+    });
   }
 
-  private settle(id: number): void {
-    this.settled.set(id);
-    this.status.reload();
+  /**
+   * Do one thing to the pending generation, one at a time: a second
+   * Rollback would go back from the generation the first went to. False
+   * when there was nothing to do, or something else is being done.
+   */
+  private async once(action: (id: number) => Promise<void>): Promise<boolean> {
+    const id = this.id();
+    if (id === undefined || this.acting()) return false;
+    this.acting.set(true);
+    try {
+      await action(id);
+      this.settled.set(id);
+      this.status.reload();
+      return true;
+    } finally {
+      this.acting.set(false);
+    }
   }
 }

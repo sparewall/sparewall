@@ -114,10 +114,9 @@ export class Shell implements OnInit, OnDestroy {
     await this.act(() => this.pending.revert(), 'Reverted.');
   }
 
-  private async act(f: () => Promise<void>, done: string): Promise<void> {
+  private async act(f: () => Promise<boolean>, done: string): Promise<void> {
     try {
-      await f();
-      this.snack.open(done, undefined, { duration: 4000 });
+      if (await f()) this.snack.open(done, undefined, { duration: 4000 });
     } catch (e) {
       const said = e instanceof CallFailed || e instanceof NotPending;
       this.snack.open(said ? e.message : 'That failed.', 'Close');

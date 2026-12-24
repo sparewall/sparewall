@@ -93,8 +93,8 @@
             confirmed.
           </span>
           @if (session.can('operator')) {
-            <button matButton (click)="revert()">Revert now</button>
-            <button matButton="filled" (click)="keep()">Confirm</button>
+            <button matButton [disabled]="pending.busy()" (click)="revert()">Revert now</button>
+            <button matButton="filled" [disabled]="pending.busy()" (click)="keep()">Confirm</button>
           }
         </div>
       }

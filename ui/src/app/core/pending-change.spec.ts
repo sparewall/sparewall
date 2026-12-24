@@ -13,11 +13,14 @@ describe('PendingChange', () => {
   const last = signal<{ reply: object; at: number } | undefined>(undefined);
   let node: object;
   let calls: string[];
+  // What the node's answers wait for.
+  let held: Promise<void> | undefined;
   const reload = vi.fn();
 
   beforeEach(() => {
     vi.useFakeTimers();
     calls = [];
+    held = undefined;
     reload.mockClear();
     last.set({ reply: status({ id: 12, reverts_in: 60 }), at: Date.now() });
     node = status({ id: 12, reverts_in: 60 });
@@ -29,6 +32,7 @@ describe('PendingChange', () => {
           useValue: {
             call: async (m: string) => {
               calls.push(m.split('.').pop()!);
+              await held;
               return node;
             },
           },
@@ -67,6 +71,7 @@ describe('PendingChange', () => {
   it.each([
     ['none is pending', null],
     ['another is pending', { id: 14, reverts_in: 60 }],
+    ['its time is just up', { id: 12, reverts_in: 0 }],
   ])('rolls nothing back when %s on the node now', async (_, pending) => {
     const p = TestBed.inject(PendingChange);
     node = status(pending);
@@ -86,4 +91,30 @@ describe('PendingChange', () => {
       expect(p.id()).toBe(13);
     },
   );
+
+  it('does one thing at a time: no second revert, nor a confirm during one', async () => {
+    const p = TestBed.inject(PendingChange);
+    let answer!: () => void;
+    held = new Promise((r) => (answer = r));
+    const first = p.revert();
+    expect(p.busy()).toBe(true);
+    expect(await p.revert()).toBe(false);
+    expect(await p.confirm()).toBe(false);
+    answer();
+    expect(await first).toBe(true);
+    expect(p.busy()).toBe(false);
+    expect(calls).toEqual(['Status', 'Rollback']);
+  });
+
+  it('rolls nothing back when the time runs out while the node is asked', async () => {
+    const p = TestBed.inject(PendingChange);
+    let answer!: () => void;
+    held = new Promise((r) => (answer = r));
+    const revert = expect(p.revert()).rejects.toThrow(NotPending);
+    vi.advanceTimersByTime(61_000);
+    answer();
+    await revert;
+    expect(calls).toEqual(['Status']);
+    expect(p.busy()).toBe(false);
+  });
 });
