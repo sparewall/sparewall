@@ -157,9 +157,17 @@ describe('Status, updates', () => {
 
   it('reports a failing check without alarm', async () => {
     const { card, el } = await render(
-      reply({ enabled: true, running: '0.4.0', available: 'none', error: 'no route to host' }),
+      reply({
+        enabled: true,
+        running: '0.4.0',
+        available: 'none',
+        error: 'skopeo inspect: no route to host',
+      }),
     );
-    expect(card?.textContent).toContain('The last update check failed: no route to host.');
+    expect(card?.textContent).toContain("Couldn't reach the registry.");
+    const details = card!.querySelector<HTMLDetailsElement>('[data-testid=check-error]')!;
+    expect(details.open).toBe(false);
+    expect(details.textContent).toContain('skopeo inspect: no route to host');
     // Health stays as it is.
     expect(el.querySelector('.hero')?.className).toContain('ok');
   });
@@ -366,6 +374,45 @@ describe('Status, layout (#401)', () => {
     });
     const titles = [...el.querySelectorAll('mat-card-title')].map((t) => t.textContent?.trim());
     expect(titles.indexOf('Connections')).toBeLessThan(titles.indexOf('Links'));
+  });
+});
+
+describe('Status, checks (#553)', () => {
+  const check = (name: string, level: string) => ({ name, level, message: `${name} message` });
+  const names = (el: HTMLElement, id: string) =>
+    [...el.querySelectorAll(`[data-testid=${id}] li strong`)].map((s) => s.textContent);
+
+  it('puts failed checks first, then degraded, and folds the rest', async () => {
+    const { el } = await render({
+      ...reply(undefined),
+      health: {
+        level: 'failed',
+        checks: [
+          check('applied', 'ok'),
+          check('ntp-nts', 'degraded'),
+          check('links', 'failed'),
+          check('dns', 'ok'),
+          check('selinux', 'degraded'),
+          check('nft', 'failed'),
+        ],
+      },
+    });
+    expect(names(el, 'problems')).toEqual(['links', 'nft', 'ntp-nts', 'selinux']);
+    expect(names(el, 'passing')).toEqual(['applied', 'dns']);
+    const passing = el.querySelector<HTMLDetailsElement>('[data-testid=passing]')!;
+    expect(passing.open).toBe(false);
+    expect(passing.querySelector('summary')!.textContent).toBe('2 checks pass');
+    expect(el.querySelector('.hero')!.textContent).toContain('links, nft, ntp-nts, selinux.');
+  });
+
+  it("says the pair's sync state in the Pair card only", async () => {
+    const { el } = await render(
+      reply(undefined, { state: 'peer-behind', peer: 'fw2', peer_reachable: true, peer_active: 2 }),
+    );
+    const cards = [...el.querySelectorAll('mat-card')].filter((c) =>
+      c.textContent!.includes('peer-behind'),
+    );
+    expect(cards.map((c) => c.getAttribute('data-testid'))).toEqual(['pair']);
   });
 });
 

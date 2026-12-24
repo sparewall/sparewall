@@ -42,13 +42,34 @@ describe('updateNotice', () => {
 });
 
 describe('checkProblem', () => {
-  it('reports a failing check, and nothing otherwise', () => {
-    expect(checkProblem({ ...base, error: 'no route to host', succeeded: 't1' })).toBe(
-      'The last update check failed: no route to host. The last successful check was at t1.',
-    );
-    expect(checkProblem({ ...base, error: 'timed out', succeeded: undefined })).toBe(
-      'The last update check failed: timed out.',
-    );
+  // As the node reports it (sparewall-core linux.rs, hostop.rs).
+  const command =
+    'apply failed: skopeo --command-timeout=120s inspect --no-tags docker://ghcr.io/sparewall/sparewall:stable: ';
+  const text = (error: string) => checkProblem({ ...base, error })?.text;
+
+  it("says in short that the registry can't be reached, and keeps the whole error (#553)", () => {
+    const error = command + 'level=fatal msg="dial tcp: lookup ghcr.io: no such host"';
+    expect(checkProblem({ ...base, error, succeeded: 't1' })).toEqual({
+      text: "Couldn't reach the registry. The node tries again within about an hour.",
+      detail: error,
+      succeeded: 't1',
+    });
+    for (const e of [
+      command + 'dial tcp 192.0.2.1:443: i/o timeout',
+      command + 'context deadline exceeded',
+      'no answer from the registry in 180 seconds',
+    ])
+      expect(text(e), e).toContain("Couldn't reach the registry.");
+  });
+
+  it("doesn't blame the network for another failure, nor read the command as one", () => {
+    for (const e of ['manifest unknown', 'denied: access forbidden', 'unauthorized'])
+      expect(text(command + e), e).toBe(
+        'The last update check failed. The node tries again within about an hour.',
+      );
+  });
+
+  it('says nothing while checks work or are off', () => {
     expect(checkProblem(base)).toBeUndefined();
     expect(checkProblem({ enabled: false, running: '0.4.0', error: 'x' })).toBeUndefined();
   });
