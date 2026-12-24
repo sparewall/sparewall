@@ -1242,6 +1242,12 @@ The coordinator rewrites the banner (`/run/motd.d/50-sparewall`) within
 seconds of a change and removes it when it stops; each version shows
 when it was written.
 
+**In the web UI**, the status page and the node's dot in the toolbar
+are read again on each of the node's events, and every 30 seconds while
+the page is visible. If the node stops answering, the page says "Health
+not known" and when the last answer came, and keeps showing the rest as
+it was then.
+
 ### What health verifies
 
 Readiness (`/readyz`, the VRRP health check, the applied hash the pair

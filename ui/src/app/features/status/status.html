@@ -1,14 +1,22 @@
 <div class="page-header">
   <h1>Status</h1>
-  @if (status.hasValue()) {
-    <span class="subtitle">{{ status.value().node }} · {{ status.value().role }}</span>
+  @if (status.current(); as s) {
+    <span class="subtitle">{{ s.node }} · {{ s.role }}</span>
   }
 </div>
-@if (status.error(); as e) {
+@if (status.unreadable()) {
   <p class="problem" role="alert">The node's status could not be read.</p>
 }
-@if (status.hasValue()) {
-  @if (health(); as h) {
+@if (status.current(); as s) {
+  @if (status.oldSince(); as at) {
+    <section class="hero old" aria-live="polite" data-testid="old">
+      <mat-icon class="big" aria-hidden="true">cloud_off</mat-icon>
+      <div>
+        <h2>Health not known</h2>
+        <p>The node hasn't answered lately. This page is as of {{ at | date: 'MMM d, HH:mm' }}.</p>
+      </div>
+    </section>
+  } @else if (health(); as h) {
     <section [class]="'hero ' + h.level" aria-live="polite">
       <mat-icon class="big" aria-hidden="true">{{ levelIcon(h.level) }}</mat-icon>
       <div>
@@ -77,7 +85,7 @@
           }
           @if (notice() || mixed()) {
             <app-upgrade-panel
-              [node]="status.value().node"
+              [node]="s.node"
               [paired]="!!sync()?.peer"
               [offer]="notice()?.title ?? ''"
             />
@@ -104,14 +112,7 @@
     }
 
     <app-backup-card [check]="backupCheck()" />
-    @if (status.hasValue()) {
-      <app-pair-card
-        [sync]="sync()"
-        [node]="status.value().node"
-        [role]="status.value().role"
-        [version]="update()?.running"
-      />
-    }
+    <app-pair-card [sync]="sync()" [node]="s.node" [role]="s.role" [version]="update()?.running" />
 
     @if (sync(); as y) {
       <mat-card appearance="outlined">
@@ -168,8 +169,8 @@
         </mat-card-header>
         <mat-card-content>
           <mat-chip-set aria-label="Links">
-            @for (l of links(); track l[0]) {
-              <mat-chip [class]="l[1]">{{ l[0] }}: {{ l[1] }}</mat-chip>
+            @for (l of links(); track l.name) {
+              <mat-chip [class]="l.level">{{ l.name }}: {{ l.text }}</mat-chip>
             }
           </mat-chip-set>
         </mat-card-content>

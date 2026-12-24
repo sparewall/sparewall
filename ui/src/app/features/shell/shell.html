@@ -20,7 +20,7 @@
       <a routerLink="/status" [class]="'node level-' + (node.level() ?? 'unknown')">
         <span class="dot" aria-hidden="true"></span>
         {{ name }}
-        <span class="cdk-visually-hidden">: {{ node.level() }}</span>
+        <span class="cdk-visually-hidden">: {{ node.level() ?? 'health not known' }}</span>
         @if (node.version(); as v) {
           <span class="version" data-testid="version">{{ v }}</span>
         }
@@ -93,8 +93,8 @@
             confirmed.
           </span>
           @if (session.can('operator')) {
-            <button matButton (click)="revert()">Revert now</button>
-            <button matButton="filled" (click)="keep()">Confirm</button>
+            <button matButton [disabled]="pending.busy()" (click)="revert()">Revert now</button>
+            <button matButton="filled" [disabled]="pending.busy()" (click)="keep()">Confirm</button>
           }
         </div>
       }

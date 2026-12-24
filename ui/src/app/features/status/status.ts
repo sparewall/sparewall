@@ -1,5 +1,4 @@
 import { DatePipe, DecimalPipe, PercentPipe } from '@angular/common';
-import { httpResource } from '@angular/common/http';
 import { Component, computed, inject, signal } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
@@ -10,9 +9,8 @@ import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { MatSnackBar } from '@angular/material/snack-bar';
 import { firstValueFrom } from 'rxjs';
 
-import { ApiClient, CallFailed, callUrl } from '../../api/api-client';
-import { Reply } from '../../api/api.model';
-import { NodeEvents } from '../../core/node-events';
+import { ApiClient, CallFailed } from '../../api/api-client';
+import { NodeStatus } from '../../core/node-status';
 import { Session } from '../../core/session';
 import { ConfirmData, ConfirmDialog } from '../../shared/confirm-dialog';
 import {
@@ -57,7 +55,7 @@ export function withoutHint(message: string): string {
     .trim();
 }
 
-/** The node at a glance, kept current by its events. */
+/** The node at a glance, kept current by its events and a refresh every 30 s. */
 @Component({
   selector: 'app-status',
   imports: [
@@ -78,7 +76,6 @@ export function withoutHint(message: string): string {
   styleUrl: './status.scss',
 })
 export class Status {
-  private readonly events = inject(NodeEvents);
   private readonly api = inject(ApiClient);
   private readonly dialog = inject(MatDialog);
   private readonly snack = inject(MatSnackBar);
@@ -116,11 +113,8 @@ export class Status {
     }
   }
 
-  protected readonly status = httpResource<Reply<'org.sparewall.Firewall.Status'>>(() => {
-    // Read again on every event: an apply, a rollback, a health change.
-    this.events.count();
-    return { url: callUrl('org.sparewall.Firewall.Status'), method: 'POST', body: {} };
-  });
+  protected readonly status = inject(NodeStatus);
+  private readonly value = this.status.current;
 
   protected readonly sync = computed(() => this.value()?.sync as SyncState | undefined);
   protected readonly health = computed(() => this.value()?.health as HealthState | undefined);
@@ -166,7 +160,9 @@ export class Status {
   protected readonly upgradeDocs =
     'https://github.com/sparewall/sparewall/blob/main/docs/operations.md#upgrades';
   protected readonly links = computed(() =>
-    Object.entries((this.value()?.links ?? {}) as Record<string, string>),
+    Object.entries((this.value()?.links ?? {}) as Record<string, string>)
+      .filter(([name]) => name !== 'lo')
+      .map(([name, state]) => ({ name, ...linkState(state) })),
   );
 
   protected readonly ipv6 = computed(() =>
@@ -208,10 +204,17 @@ export class Status {
       ? `Needs attention: ${bad.join(', ')}.`
       : `All ${h.checks.length} checks pass.`;
   }
+}
 
-  private value() {
-    return this.status.hasValue() ? this.status.value() : undefined;
-  }
+/**
+ * A link's state as the page says it (#551). A tunnel has no carrier to
+ * report, so the kernel's `unknown` is no fault; anything else that isn't
+ * up is down, as in the `links` check.
+ */
+function linkState(state: string): { level: 'up' | 'down' | 'none'; text: string } {
+  if (state === 'up') return { level: 'up', text: state };
+  if (state === 'unknown') return { level: 'none', text: 'no carrier state' };
+  return { level: 'down', text: state };
 }
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
