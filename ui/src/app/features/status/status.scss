@@ -37,6 +37,12 @@
     color: var(--mat-sys-on-error-container);
   }
 
+  // The last reply is old, so its health says nothing now (#552).
+  &.old {
+    background: var(--mat-sys-surface-container-high);
+    color: var(--mat-sys-on-surface-variant);
+  }
+
   p,
   h2 {
     color: var(--mat-sys-on-surface);
@@ -92,15 +98,21 @@
   }
 }
 
-.up {
-  color: var(--sw-ok);
+// A chip colours its label from its own tokens, not from `color` (#551).
+mat-chip.up {
+  --mat-chip-label-text-color: var(--sw-ok);
+  --mat-chip-outline-color: var(--sw-ok);
+}
+
+mat-chip.down {
+  --mat-chip-label-text-color: var(--sw-failed);
+  --mat-chip-outline-color: var(--sw-failed);
 }
 
 .pending {
   color: var(--sw-degraded);
 }
 
-.down,
 .problem {
   color: var(--sw-failed);
 }

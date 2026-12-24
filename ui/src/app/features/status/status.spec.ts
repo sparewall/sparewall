@@ -367,3 +367,28 @@ describe('Status, layout (#401)', () => {
     expect(titles.indexOf('Connections')).toBeLessThan(titles.indexOf('Links'));
   });
 });
+
+describe('Status, links (#551)', () => {
+  it('tells up, down and no carrier state apart, and leaves out lo', async () => {
+    const { el } = await render({
+      ...reply(undefined),
+      links: {
+        admin0: 'up',
+        guests0: 'down',
+        lan0: 'lowerlayerdown',
+        lo: 'unknown',
+        swsync: 'unknown',
+      },
+    });
+    const chips = [...el.querySelectorAll('[data-testid=links] mat-chip')].map((c) => [
+      c.textContent!.trim(),
+      ['up', 'down', 'none'].filter((k) => c.classList.contains(k)).join(),
+    ]);
+    expect(chips).toEqual([
+      ['admin0: up', 'up'],
+      ['guests0: down', 'down'],
+      ['lan0: lowerlayerdown', 'down'],
+      ['swsync: no carrier state', 'none'],
+    ]);
+  });
+});

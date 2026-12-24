@@ -12,14 +12,12 @@ import { NodeStatus } from './node-status';
 @Service()
 export class PendingChange {
   private readonly api = inject(ApiClient);
-  private readonly status = inject(NodeStatus).status;
+  private readonly status = inject(NodeStatus);
   private readonly now = signal(Date.now());
 
   /** The pending generation and when it reverts (ms since the epoch). */
   private readonly pending = linkedSignal(() => {
-    const p = this.status.hasValue()
-      ? (this.status.value().sync as unknown as SyncState).pending
-      : null;
+    const p = (this.status.current()?.sync as unknown as SyncState | undefined)?.pending;
     return p ? { id: p.id, deadline: Date.now() + p.reverts_in * 1000 } : undefined;
   });
 
