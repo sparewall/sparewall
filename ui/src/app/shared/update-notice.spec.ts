@@ -42,13 +42,31 @@ describe('updateNotice', () => {
 });
 
 describe('checkProblem', () => {
-  it('reports a failing check, and nothing otherwise', () => {
-    expect(checkProblem({ ...base, error: 'no route to host', succeeded: 't1' })).toBe(
-      'The last update check failed: no route to host. The last successful check was at t1.',
+  const target = 'ghcr.io/sparewall/sparewall:stable';
+
+  it("says in short that the registry can't be reached, and keeps the whole error (#553)", () => {
+    const error =
+      'skopeo inspect --no-tags docker://ghcr.io/sparewall/sparewall:stable: exit status 1: ' +
+      'dial tcp: lookup ghcr.io: no such host';
+    expect(checkProblem({ ...base, target, error, succeeded: 't1' })).toEqual({
+      text: "Couldn't reach ghcr.io. The node tries again within about an hour.",
+      detail: error,
+      succeeded: 't1',
+    });
+    for (const e of ['i/o timeout', 'no answer from the registry in 180 seconds', 'timed out'])
+      expect(checkProblem({ ...base, target, error: e })?.text, e).toContain("Couldn't reach");
+    expect(checkProblem({ ...base, target: undefined, error: 'timed out' })?.text).toContain(
+      "Couldn't reach the registry.",
     );
-    expect(checkProblem({ ...base, error: 'timed out', succeeded: undefined })).toBe(
-      'The last update check failed: timed out.',
+  });
+
+  it("doesn't blame the network for another failure", () => {
+    expect(checkProblem({ ...base, target, error: 'manifest unknown' })?.text).toBe(
+      'The last update check failed. The node tries again within about an hour.',
     );
+  });
+
+  it('says nothing while checks work or are off', () => {
     expect(checkProblem(base)).toBeUndefined();
     expect(checkProblem({ enabled: false, running: '0.4.0', error: 'x' })).toBeUndefined();
   });

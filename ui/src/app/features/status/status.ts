@@ -1,4 +1,4 @@
-import { DatePipe, DecimalPipe, PercentPipe } from '@angular/common';
+import { DatePipe, DecimalPipe, NgTemplateOutlet, PercentPipe } from '@angular/common';
 import { Component, computed, inject, signal } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
@@ -47,6 +47,12 @@ const LEVEL_TEXT: Record<string, string> = {
  */
 export const ACKABLE = ['selinux', 'upgrade'];
 
+/** The checks that aren't ok, the failed ones first. */
+function problemsFirst<C extends { level: string }>(checks: C[]): C[] {
+  const failed = checks.filter((c) => c.level === 'failed');
+  return [...failed, ...checks.filter((c) => c.level !== 'failed' && c.level !== 'ok')];
+}
+
 /** A check's message without the CLI's "acknowledge(d) with: sparewall health ack …" hint. */
 export function withoutHint(message: string): string {
   return message
@@ -61,6 +67,7 @@ export function withoutHint(message: string): string {
   imports: [
     DatePipe,
     DecimalPipe,
+    NgTemplateOutlet,
     PercentPipe,
     MatButtonModule,
     MatCardModule,
@@ -118,6 +125,11 @@ export class Status {
 
   protected readonly sync = computed(() => this.value()?.sync as SyncState | undefined);
   protected readonly health = computed(() => this.value()?.health as HealthState | undefined);
+  /** The checks to act on: failed, then degraded, each in the node's order (#553). */
+  protected readonly problems = computed(() => problemsFirst(this.health()?.checks ?? []));
+  protected readonly passing = computed(
+    () => this.health()?.checks.filter((c) => c.level === 'ok') ?? [],
+  );
   /** The `backup` check: the last run, or why it failed (#311). */
   protected readonly backupCheck = computed(() =>
     this.health()?.checks.find((c) => c.name === 'backup'),
@@ -199,7 +211,7 @@ export class Status {
 
   /** What is wrong, by check, or that nothing is. */
   protected summary(h: HealthState): string {
-    const bad = h.checks.filter((c) => c.level !== 'ok').map((c) => c.name);
+    const bad = problemsFirst(h.checks).map((c) => c.name);
     return bad.length
       ? `Needs attention: ${bad.join(', ')}.`
       : `All ${h.checks.length} checks pass.`;

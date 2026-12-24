@@ -33,20 +33,41 @@
           <mat-card-title>Checks</mat-card-title>
         </mat-card-header>
         <mat-card-content>
-          <ul class="checks">
-            @for (c of h.checks; track c.name) {
-              <li>
-                <mat-icon [class]="'level-' + c.level" inline>{{ levelIcon(c.level) }}</mat-icon>
-                <strong>{{ c.name }}</strong>
-                <span>{{ c.message }}</span>
-                @if (ackable(c)) {
-                  <button matButton class="ack" [disabled]="acking()" (click)="ack(c)">
-                    Acknowledge
-                  </button>
+          @if (problems().length) {
+            <ul class="checks" data-testid="problems">
+              @for (c of problems(); track c.name) {
+                <ng-container
+                  [ngTemplateOutlet]="check"
+                  [ngTemplateOutletContext]="{ $implicit: c }"
+                />
+              }
+            </ul>
+          }
+          @if (passing().length; as n) {
+            <details data-testid="passing">
+              <summary>{{ n }} {{ n === 1 ? 'check passes' : 'checks pass' }}</summary>
+              <ul class="checks">
+                @for (c of passing(); track c.name) {
+                  <ng-container
+                    [ngTemplateOutlet]="check"
+                    [ngTemplateOutletContext]="{ $implicit: c }"
+                  />
                 }
-              </li>
-            }
-          </ul>
+              </ul>
+            </details>
+          }
+          <ng-template #check let-c>
+            <li>
+              <mat-icon [class]="'level-' + c.level" inline>{{ levelIcon(c.level) }}</mat-icon>
+              <strong>{{ c.name }}</strong>
+              <span>{{ c.message }}</span>
+              @if (ackable(c)) {
+                <button matButton class="ack" [disabled]="acking()" (click)="ack(c)">
+                  Acknowledge
+                </button>
+              }
+            </li>
+          </ng-template>
         </mat-card-content>
       </mat-card>
     }
@@ -91,7 +112,16 @@
             />
           }
           @if (checkProblem(); as p) {
-            <p>{{ p }}</p>
+            <p>
+              {{ p.text }}
+              @if (p.succeeded) {
+                The last successful check was at {{ p.succeeded | date: 'medium' }}.
+              }
+            </p>
+            <details data-testid="check-error">
+              <summary>Details</summary>
+              <p class="error">{{ p.detail }}</p>
+            </details>
           }
           @if (mixed(); as m) {
             <p>
@@ -130,14 +160,6 @@
             <p class="problem">The firewall has drifted from generation {{ y.active }}.</p>
           } @else {
             <p>Applied and confirmed.</p>
-          }
-          @if (y.peer) {
-            <p>
-              Pair: {{ y.state }} with {{ y.peer }}
-              @if (y.peer_reachable === false) {
-                <span class="problem">(unreachable)</span>
-              }
-            </p>
           }
         </mat-card-content>
       </mat-card>

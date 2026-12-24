@@ -84,6 +84,22 @@
   }
 }
 
+details summary {
+  cursor: pointer;
+  color: var(--mat-sys-on-surface-variant);
+}
+
+// The passing checks, below what needs attention (#553).
+.checks + details {
+  margin-top: 8px;
+}
+
+.error {
+  overflow-wrap: anywhere;
+  color: var(--mat-sys-on-surface-variant);
+  font: var(--mat-sys-body-small);
+}
+
 .checks {
   list-style: none;
   padding: 0;

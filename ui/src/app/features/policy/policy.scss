@@ -76,9 +76,10 @@
   color: var(--mat-sys-on-primary-container);
 }
 
+// Red is for faults (#553), and a dropped pair is as it should be.
 .drop {
-  background: var(--mat-sys-error-container);
-  color: var(--mat-sys-on-error-container);
+  background: var(--mat-sys-surface-container-highest);
+  color: var(--mat-sys-on-surface);
 }
 
 .reject {
