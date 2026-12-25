@@ -1,7 +1,8 @@
 //! Unbound, the default recursive resolver (design: "Defaults in detail").
 //!
 //! Bound to the gateway addresses of the networks it serves (`ip-freebind`
-//! lets a pair's standby bind addresses it does not hold yet); local
+//! lets a pair's standby bind addresses it does not hold yet), and to the
+//! node's own where DHCP hands them out as resolvers (#561); local
 //! records come from DHCP reservations and `dns.records`.
 
 use std::collections::BTreeSet;
@@ -13,7 +14,6 @@ use sparewall_config::model::{Document, Ipv6Mode};
 use sparewall_config::passthrough;
 use sparewall_config::providers::{self, Role};
 
-use crate::kea::gateway_addr;
 use crate::{CheckSpec, Error, Rendered, Service, Subsystem};
 
 pub const UNIT: &str = "sparewall-unbound.service";
@@ -97,7 +97,8 @@ pub fn serves_ipv6(doc: &Document) -> bool {
 }
 
 /// The addresses Unbound listens on: the gateway address of each network
-/// it serves (a pair's virtual one), each VPN address it answers on, and
+/// it serves (a pair's virtual one), the node's own there when DHCP hands
+/// it out as a resolver (#561), each VPN address it answers on, and
 /// loopback. With IPv6 on a served network (#214), every address (`::0`),
 /// since a delegated network's change with the prefix, and the
 /// advertisements name the node by its link-local address there; the
@@ -106,9 +107,11 @@ pub fn serves_ipv6(doc: &Document) -> bool {
 pub fn listen_addresses(doc: &Document, node: &str) -> BTreeSet<String> {
     let mut listen = BTreeSet::new();
     for n in served_networks(doc) {
-        if let Some(a) = gateway_addr(doc, &n, node) {
-            listen.insert(a.to_string());
-        }
+        listen.extend(
+            doc.resolver_addresses(&n, node)
+                .iter()
+                .map(ToString::to_string),
+        );
     }
     for vpn in doc.vpn.values() {
         for a in &vpn.addresses {

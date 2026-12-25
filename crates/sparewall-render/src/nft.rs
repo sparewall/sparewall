@@ -781,6 +781,10 @@ struct Intercept<'a> {
     /// Where queries go: `to`, or the gateway address (the firewall's own
     /// resolver, which listens there).
     target: std::net::Ipv4Addr,
+    /// The node's own address there, when clients are sent to it as a
+    /// resolver too (#561). Queries to it are left alone: a standby would
+    /// send them to the gateway address, which it doesn't hold.
+    node_resolver: Option<std::net::Ipv4Addr>,
     /// `to`, a resolver of the site's own.
     to: Option<std::net::Ipv4Addr>,
     /// `to` is on the intercepted network itself.
@@ -801,6 +805,9 @@ fn dns_intercepts<'a>(doc: &'a Document, node: &str) -> Vec<Intercept<'a>> {
                 iface,
                 gateway,
                 target: x.to.unwrap_or(gateway),
+                node_resolver: doc
+                    .resolver_node_address(n, node)
+                    .filter(|a| x.to.is_none() && *a != gateway),
                 to: x.to,
                 same_network: x
                     .to
@@ -1149,9 +1156,13 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
             Some(t) => format!(" ip saddr != {t}"),
             None => String::new(),
         };
+        let kept = match x.node_resolver {
+            Some(a) => format!("{{ {}, {a} }}", x.target),
+            None => x.target.to_string(),
+        };
         writeln!(
             dnat,
-            "iifname {i}{own} ip daddr != {t} meta l4proto {{ tcp, udp }} th dport 53 counter dnat ip to {t} comment {comment}",
+            "iifname {i}{own} ip daddr != {kept} meta l4proto {{ tcp, udp }} th dport 53 counter dnat ip to {t} comment {comment}",
             i = q(&x.iface),
             t = x.target
         )

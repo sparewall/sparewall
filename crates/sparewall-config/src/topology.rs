@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use ipnet::Ipv4Net;
 
 use crate::model::{Document, Ipv6Mode, Match, MatchItem, Network, NetworkRole, ObjectKind};
+use crate::providers::{self, Role};
 
 /// Name of the WireGuard interface for the pair's sync tunnel.
 pub const SYNC_TUNNEL_IFACE: &str = "swsync";
@@ -313,6 +314,63 @@ impl Document {
         role: NetworkRole,
     ) -> impl Iterator<Item = (&String, &Network)> {
         self.networks.iter().filter(move |(_, n)| n.role == role)
+    }
+
+    /// Whether the firewall's own resolver (Unbound) serves a network:
+    /// one of `dns.networks`, or, with none named, one with DHCP.
+    pub fn resolver_serves(&self, network: &str) -> bool {
+        let Some(d) = self.dns.as_ref().filter(|d| d.enabled) else {
+            return false;
+        };
+        providers::chosen(self, Role::Dns) == Some("unbound")
+            && if d.networks.is_empty() {
+                self.dhcp
+                    .as_ref()
+                    .is_some_and(|x| x.networks.contains_key(network))
+            } else {
+                d.networks.iter().any(|n| n == network)
+            }
+    }
+
+    /// The address clients use as their router and resolver on a network:
+    /// the gateway address, or the node's own without one.
+    pub fn gateway_addr(&self, network: &str, node: &str) -> Option<Ipv4Addr> {
+        let net = self.networks.get(network)?;
+        net.vip
+            .as_ref()
+            .or_else(|| net.addresses.get(node))
+            .map(|c| c.0.addr())
+    }
+
+    /// The node's own address on a network, where clients there are sent
+    /// to it as a resolver (#561): `dhcp.<network>.options.dns` names it,
+    /// and the resolver serves the network. In a pair, that gives clients
+    /// a resolver on each node, beside or in place of the gateway address.
+    pub fn resolver_node_address(&self, network: &str, node: &str) -> Option<Ipv4Addr> {
+        let own = self.networks.get(network)?.addresses.get(node)?.0.addr();
+        let named = self
+            .dhcp
+            .as_ref()?
+            .networks
+            .get(network)?
+            .options
+            .as_ref()?
+            .dns
+            .contains(&own);
+        (named && self.resolver_serves(network)).then_some(own)
+    }
+
+    /// The IPv4 addresses the node's resolver listens on for a network:
+    /// the gateway address, and the node's own where DHCP hands it out.
+    /// None on a network it doesn't serve.
+    pub fn resolver_addresses(&self, network: &str, node: &str) -> Vec<Ipv4Addr> {
+        if !self.resolver_serves(network) {
+            return vec![];
+        }
+        self.gateway_addr(network, node)
+            .into_iter()
+            .chain(self.resolver_node_address(network, node))
+            .collect()
     }
 
     /// The network that contains `addr`, if any.
