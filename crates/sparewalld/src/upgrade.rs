@@ -151,9 +151,9 @@ pub struct Remote {
     pub requires_verity: bool,
 }
 
-/// How long `skopeo inspect` may take: it reads a manifest and a config,
-/// so a registry that has not answered by then is not going to. The same
-/// for the manifest alone.
+/// How long [`inspect`] may take, over both its calls: they read a
+/// manifest and a config, then the manifest alone, so a registry that has
+/// not answered by then is not going to.
 pub const INSPECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// This node's architecture, as image indexes name it.
@@ -185,10 +185,11 @@ fn platform_digest(manifest: &Value, own: &str, arch: &str) -> Option<String> {
 /// it pulled, so the two never match (#577). Read by digest, so a tag that
 /// moves meanwhile doesn't matter. `None` when it can't be told, and the
 /// caller falls back to asking bootc.
-fn booted_as(image: &str, own: &str) -> Option<String> {
+/// Within what's `left` of the time.
+fn booted_as(image: &str, own: &str, left: std::time::Duration) -> Option<String> {
     let out = host_run(&HostOp::SkopeoManifest {
         image: format!("{}@{own}", split_ref(image).0),
-        timeout_s: INSPECT_TIMEOUT.as_secs(),
+        timeout_s: left.as_secs().max(1),
     })
     .inspect_err(|e| tracing::warn!(image, error = %e, "cannot read the image's manifest"))
     .ok()?;
@@ -197,6 +198,7 @@ fn booted_as(image: &str, own: &str) -> Option<String> {
 
 /// Read an image's digest and version label (`skopeo inspect`).
 pub fn inspect(image: &str) -> Result<Remote, String> {
+    let started = std::time::Instant::now();
     let out = host_run(&HostOp::SkopeoInspect {
         image: image.into(),
         timeout_s: INSPECT_TIMEOUT.as_secs(),
@@ -204,7 +206,13 @@ pub fn inspect(image: &str) -> Result<Remote, String> {
     let v: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let text = |x: &Value| x.as_str().filter(|s| !s.is_empty()).map(str::to_string);
     Ok(Remote {
-        digest: text(&v["Digest"]).and_then(|own| booted_as(image, &own)),
+        digest: text(&v["Digest"]).and_then(|own| {
+            booted_as(
+                image,
+                &own,
+                INSPECT_TIMEOUT.saturating_sub(started.elapsed()),
+            )
+        }),
         version: text(&v["Labels"][VERSION_LABEL]),
         requires_verity: v["Labels"][VERITY_LABEL].as_str() == Some(VERITY_REQUIRED),
     })
