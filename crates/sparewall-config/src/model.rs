@@ -1037,6 +1037,11 @@ pub enum RawHook {
 // ---------------------------------------------------------------------------
 // services
 
+// The networks share this map with the service's settings, so a new
+// setting could take the name of somebody's network, and break a document
+// that was valid (#578). A new one's name must be one a network can't
+// have: over 15 characters (a test checks). `service_settings` can hold
+// any more.
 /// DHCPv4: service-wide settings plus one entry per served network.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Dhcp {
@@ -1059,6 +1064,10 @@ pub struct Dhcp {
     #[serde(flatten)]
     pub networks: BTreeMap<String, DhcpNetwork>,
 }
+
+/// The settings in [`Dhcp`] whose names a network could have too: one that
+/// does can't serve DHCP. No more may be added (#578).
+pub const DHCP_SETTINGS: [&str; 4] = ["provider", "ha", "lease_time", "ping_check"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]

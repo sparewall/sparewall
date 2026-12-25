@@ -1848,6 +1848,31 @@ fn preempt_delay_is_bounded_and_warned_about() {
     assert!(at(with(300), Severity::Warning));
 }
 
+/// #578: a DHCP setting added later must not take a name that a network
+/// may have, or a document that was valid would stop being so.
+#[test]
+fn dhcp_settings_and_networks_keep_apart() {
+    // Today's schema, not the 0.2.0 one in schema/v1.json.
+    let schema: Value = serde_json::to_value(crate::schema::json_schema()).unwrap();
+    let props = schema["$defs"]["Dhcp"]["properties"].as_object().unwrap();
+    for k in props.keys() {
+        assert!(
+            crate::model::DHCP_SETTINGS.contains(&k.as_str()) || !crate::validate::iface_name_ok(k),
+            "dhcp.{k} could be a network's name: use one over 15 characters"
+        );
+    }
+    for k in crate::model::DHCP_SETTINGS {
+        assert!(props.contains_key(k), "{k}");
+        let mut v = to_value(&load(PAIR));
+        v["dhcp"][k] = json!({"pool": "192.0.2.100-192.0.2.199"});
+        let e = from_value(v).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("a network named {k} can't serve DHCP")),
+            "{e}"
+        );
+    }
+}
+
 #[test]
 fn node_names_are_hostnames() {
     use crate::identity::{BootstrapPort, Identity};
