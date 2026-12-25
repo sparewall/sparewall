@@ -1848,6 +1848,51 @@ fn preempt_delay_is_bounded_and_warned_about() {
     assert!(at(with(300), Severity::Warning));
 }
 
+/// #561: DHCP may hand out the nodes' own addresses as resolvers, where
+/// the resolver serves the network; an address of the firewall's where it
+/// doesn't answer is warned about.
+#[test]
+fn dhcp_resolvers_that_do_not_answer_are_warned_about() {
+    let warned = |patch: Value| {
+        let mut v = to_value(&load(PAIR));
+        merge_patch(&mut v, &patch);
+        let doc = from_value(v).unwrap();
+        let issues = validate(&doc);
+        assert!(
+            issues.iter().all(|i| i.severity != Severity::Error),
+            "{issues:#?}"
+        );
+        issues
+            .iter()
+            .filter(|i| i.severity == Severity::Warning && i.path.contains("options.dns"))
+            .map(|i| i.path.clone())
+            .collect::<Vec<_>>()
+    };
+    let dns = |a: Value| json!({"dhcp": {"users": {"options": {"dns": a}}}});
+    // The gateway address, each node's own, and a server elsewhere.
+    let all = json!(["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.53"]);
+    assert!(warned(dns(all.clone())).is_empty());
+    // A node's address on another network.
+    assert_eq!(
+        warned(dns(json!(["192.0.2.1", "10.0.99.2"]))),
+        ["dhcp.users.options.dns[1]"]
+    );
+    // The resolver off, or not serving the network.
+    let three = [0, 1, 2].map(|i| format!("dhcp.users.options.dns[{i}]"));
+    let mut off = dns(all.clone());
+    off["dns"] = json!({"enabled": false});
+    assert_eq!(warned(off.clone()), three);
+    let mut other = dns(all);
+    other["dns"] = json!({"networks": ["mgmt"]});
+    assert_eq!(warned(other), three);
+    // Forwarded on to a server of the site's own, perhaps.
+    off["zones"] = json!({"mgmt": {"networks": ["mgmt"]}});
+    off["forwards"] = json!({"dns": {
+        "from": "users", "proto": "udp", "dport": 53, "dst": "192.0.2.1", "to": "10.0.99.53"
+    }});
+    assert!(warned(off).is_empty());
+}
+
 #[test]
 fn node_names_are_hostnames() {
     use crate::identity::{BootstrapPort, Identity};

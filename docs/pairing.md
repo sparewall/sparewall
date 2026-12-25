@@ -262,6 +262,30 @@ failover held by the master (#215):
   while it is the backup, as it has no IPv6 on the WAN by design, and
   degraded in FAULT.
 
+## A resolver on each node
+
+By default, DHCP hands out the gateway address as the resolver, and it
+moves to the other node at a failover. To give clients a resolver on each
+node instead, name the nodes' own addresses:
+
+```yaml
+dhcp:
+  users:
+    options: { dns: [192.0.2.2, 192.0.2.3] }
+```
+
+Each node then answers on its own address on that network as well as on
+the gateway address, whichever node is the master, and its `dns-listen`
+health check covers it. A client that knows both can ask the other when
+one doesn't answer. How soon it does is up to the client: some wait a few
+seconds on the first address at every lookup while it's down. You can
+list the gateway address too.
+
+The addresses must be on the network itself, and the resolver must serve
+it (`dns.networks`; by default, every network with DHCP). `validate`
+warns when DHCP hands out an address of the firewall's where the resolver
+doesn't answer.
+
 ## Changing configuration
 
 Apply a change on either node; it runs there first and is pushed to the

@@ -2559,6 +2559,48 @@ fn a_change_of_listeners_restarts_the_resolver() {
     assert_ne!(key, opts);
 }
 
+/// #561: in a pair, DHCP can hand out the nodes' own addresses as
+/// resolvers. Each node then listens on its own beside the gateway
+/// address, and interception leaves queries to it alone, as a standby
+/// would send them to the gateway address, which it doesn't hold.
+#[test]
+fn a_pairs_nodes_answer_on_their_own_addresses() {
+    let with = |dns: serde_json::Value| {
+        patched(
+            &example("pair.yaml"),
+            serde_json::json!({
+                "dhcp": {"users": {"options": {"dns": dns}}},
+                "dns": {"intercept": {"users": {}}},
+            }),
+        )
+    };
+    let both = with(serde_json::json!(["192.0.2.2", "192.0.2.3"]));
+    for (node, own, peer) in [
+        ("fw1", "192.0.2.2", "192.0.2.3"),
+        ("fw2", "192.0.2.3", "192.0.2.2"),
+    ] {
+        let r = render(&both, node).unwrap();
+        let conf = &r.files["dns/unbound.conf"];
+        for a in ["192.0.2.1", own] {
+            assert!(conf.contains(&format!("    interface: {a}\n")), "{conf}");
+        }
+        assert!(!conf.contains(&format!("interface: {peer}\n")), "{conf}");
+        let s = nft_script(&both, node);
+        let want = format!(
+            "iifname \"users\" ip daddr != {{ 192.0.2.1, {own} }} meta l4proto {{ tcp, udp }} th dport 53 counter dnat ip to 192.0.2.1 comment \"dns-intercept:users\""
+        );
+        assert!(s.contains(&want), "missing {want}\n{s}");
+    }
+    // Only the node DHCP names listens on its own.
+    let one = with(serde_json::json!(["192.0.2.1", "192.0.2.2"]));
+    let conf = |node: &str| render(&one, node).unwrap().files["dns/unbound.conf"].clone();
+    assert!(conf("fw1").contains("interface: 192.0.2.2\n"));
+    assert!(!conf("fw2").contains("interface: 192.0.2.3\n"));
+    // By default, the gateway address alone.
+    let r = render(&example("pair.yaml"), "fw1").unwrap();
+    assert!(!r.files["dns/unbound.conf"].contains("interface: 192.0.2.2\n"));
+}
+
 /// #363: whatever the policies say, the WAN never reaches DNS, DHCP or NTP
 /// on the node. Validation refuses a policy that opens them, so this one
 /// bypasses it, and a real ruleset in a namespace takes packets from an

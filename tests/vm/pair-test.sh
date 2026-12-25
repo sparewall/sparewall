@@ -573,12 +573,17 @@ status fw2 | jq -e '.dynamic_dns.test.active == false' >/dev/null \
     || fail "fw2 (backup) says it updates dynamic DNS: $(status fw2 | jq -c .dynamic_dns)"
 
 log "the resolver on the pair, for the failover (#402)"
-echo '{"dns": {"enabled": true, "domain": "home.arpa", "records": {"printer": "192.0.2.9"}}}' \
+# DHCP hands out the nodes' own addresses too (#561), and the network's
+# DNS is intercepted, which must leave queries to those alone.
+echo '{"dns": {"enabled": true, "domain": "home.arpa", "records": {"printer": "192.0.2.9"}, "intercept": {"users": {}}},
+       "dhcp": {"users": {"options": {"dns": ["192.0.2.1", "192.0.2.2", "192.0.2.3"]}}}}' \
     | at fw1 'cat > /tmp/dns.json'
 at fw1 'sudo sparewall merge -f /tmp/dns.json --confirm 0' >/dev/null
 wait_for 120 "fw2 in sync with the resolver on" in_sync fw2
-printer() { [ "$(ns users dig +short +time=2 +tries=1 @192.0.2.1 printer.home.arpa A)" = 192.0.2.9 ]; }
-wait_for 60 "the resolver at 192.0.2.1 to answer for printer.home.arpa" printer
+printer() { [ "$(ns users dig +short +time=2 +tries=1 "@$1" printer.home.arpa A)" = 192.0.2.9 ]; }
+for a in 192.0.2.1 192.0.2.2 192.0.2.3; do
+    wait_for 60 "the resolver at $a to answer for printer.home.arpa" printer "$a"
+done
 listen_ok() {
     status "$1" | jq -e '.health.checks[] | select(.name == "dns-listen") | .level == "ok"' >/dev/null
 }

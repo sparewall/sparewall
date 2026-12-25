@@ -2192,6 +2192,7 @@ impl Validator<'_> {
                 self.err(&p, "the network has no addresses");
                 continue;
             };
+            self.dhcp_resolvers(name, dn);
             let mut taken: BTreeSet<Ipv4Addr> =
                 net.addresses.values().map(|a| a.0.addr()).collect();
             taken.extend(net.vip.iter().chain(&net.extra_vips).map(|v| v.0.addr()));
@@ -2236,6 +2237,49 @@ impl Validator<'_> {
                 if !taken.insert(r.address) {
                     self.err(format!("{rp}.address"), "address already used");
                 }
+            }
+        }
+    }
+
+    /// `dhcp.<network>.options.dns` naming an address of the firewall's
+    /// own where its resolver doesn't listen (#561): clients would be
+    /// handed a resolver that never answers. A forward from the clients' zone
+    /// may send the queries on to another server, so there it isn't
+    /// warned about.
+    fn dhcp_resolvers(&mut self, name: &str, dn: &crate::model::DhcpNetwork) {
+        let doc = self.doc;
+        let Some(o) = &dn.options else { return };
+        let zone = doc.zone_of_network(name);
+        if zone.is_some() && doc.forwards.values().any(|f| f.from.as_deref() == zone) {
+            return;
+        }
+        for (i, a) in o.dns.iter().enumerate() {
+            let ours = doc.networks.values().any(|n| {
+                n.addresses
+                    .values()
+                    .chain(&n.vip)
+                    .chain(&n.extra_vips)
+                    .any(|c| c.0.addr() == *a)
+            });
+            // A network's gateway address: the `vip`, or without one each
+            // node's own.
+            let answers = doc.networks.iter().any(|(m, n)| {
+                doc.resolver_serves(m)
+                    && match &n.vip {
+                        Some(v) if v.0.addr() == *a => true,
+                        Some(_) if m != name => false,
+                        _ => n.addresses.values().any(|c| c.0.addr() == *a),
+                    }
+            });
+            if ours && !answers {
+                self.warn(
+                    format!("dhcp.{}.options.dns[{i}]", seg(name)),
+                    format!(
+                        "{a} is the firewall's, but its resolver doesn't answer {name}'s clients there: \
+                         it answers on the gateway address of each network it serves (dns.networks), \
+                         and on the nodes' own addresses on {name} if it serves {name}"
+                    ),
+                );
             }
         }
     }

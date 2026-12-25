@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use ipnet::Ipv4Net;
 
 use crate::model::{Document, Ipv6Mode, Match, MatchItem, Network, NetworkRole, ObjectKind};
+use crate::providers::{self, Role};
 
 /// Name of the WireGuard interface for the pair's sync tunnel.
 pub const SYNC_TUNNEL_IFACE: &str = "swsync";
@@ -313,6 +314,40 @@ impl Document {
         role: NetworkRole,
     ) -> impl Iterator<Item = (&String, &Network)> {
         self.networks.iter().filter(move |(_, n)| n.role == role)
+    }
+
+    /// Whether the firewall's own resolver (Unbound) serves a network:
+    /// one of `dns.networks`, or, with none named, one with DHCP.
+    pub fn resolver_serves(&self, network: &str) -> bool {
+        let Some(d) = self.dns.as_ref().filter(|d| d.enabled) else {
+            return false;
+        };
+        providers::chosen(self, Role::Dns) == Some("unbound")
+            && if d.networks.is_empty() {
+                self.dhcp
+                    .as_ref()
+                    .is_some_and(|x| x.networks.contains_key(network))
+            } else {
+                d.networks.iter().any(|n| n == network)
+            }
+    }
+
+    /// The node's own address on a network, where clients there are sent
+    /// to it as a resolver (#561): `dhcp.<network>.options.dns` names it,
+    /// and the resolver serves the network. In a pair, that gives clients
+    /// a resolver on each node, beside or in place of the gateway address.
+    pub fn resolver_node_address(&self, network: &str, node: &str) -> Option<Ipv4Addr> {
+        let own = self.networks.get(network)?.addresses.get(node)?.0.addr();
+        let named = self
+            .dhcp
+            .as_ref()?
+            .networks
+            .get(network)?
+            .options
+            .as_ref()?
+            .dns
+            .contains(&own);
+        (named && self.resolver_serves(network)).then_some(own)
     }
 
     /// The network that contains `addr`, if any.
