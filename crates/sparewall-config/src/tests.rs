@@ -1852,7 +1852,8 @@ fn preempt_delay_is_bounded_and_warned_about() {
 /// may have, or a document that was valid would stop being so.
 #[test]
 fn dhcp_settings_and_networks_keep_apart() {
-    let schema: Value = serde_json::from_str(include_str!("../schema/v1.json")).unwrap();
+    // Today's schema, not the 0.2.0 one in schema/v1.json.
+    let schema: Value = serde_json::to_value(crate::schema::json_schema()).unwrap();
     let props = schema["$defs"]["Dhcp"]["properties"].as_object().unwrap();
     for k in props.keys() {
         assert!(
