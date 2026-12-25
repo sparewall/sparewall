@@ -14,7 +14,6 @@ use sparewall_config::model::{Document, Ipv6Mode};
 use sparewall_config::passthrough;
 use sparewall_config::providers::{self, Role};
 
-use crate::kea::gateway_addr;
 use crate::{CheckSpec, Error, Rendered, Service, Subsystem};
 
 pub const UNIT: &str = "sparewall-unbound.service";
@@ -108,12 +107,11 @@ pub fn serves_ipv6(doc: &Document) -> bool {
 pub fn listen_addresses(doc: &Document, node: &str) -> BTreeSet<String> {
     let mut listen = BTreeSet::new();
     for n in served_networks(doc) {
-        if let Some(a) = gateway_addr(doc, &n, node) {
-            listen.insert(a.to_string());
-        }
-        if let Some(a) = doc.resolver_node_address(&n, node) {
-            listen.insert(a.to_string());
-        }
+        listen.extend(
+            doc.resolver_addresses(&n, node)
+                .iter()
+                .map(ToString::to_string),
+        );
     }
     for vpn in doc.vpn.values() {
         for a in &vpn.addresses {

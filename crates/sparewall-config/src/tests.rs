@@ -1885,12 +1885,35 @@ fn dhcp_resolvers_that_do_not_answer_are_warned_about() {
     let mut other = dns(all);
     other["dns"] = json!({"networks": ["mgmt"]});
     assert_eq!(warned(other), three);
-    // Forwarded on to a server of the site's own, perhaps.
-    off["zones"] = json!({"mgmt": {"networks": ["mgmt"]}});
-    off["forwards"] = json!({"dns": {
-        "from": "users", "proto": "udp", "dport": 53, "dst": "192.0.2.1", "to": "10.0.99.53"
-    }});
-    assert!(warned(off).is_empty());
+    // Listening isn't enough: the resolver must serve the clients' network.
+    let mgmt = |networks: Value| {
+        json!({
+            "dhcp": {"users": {"options": {"dns": ["10.0.99.2"]}}},
+            "networks": {"mgmt": {"vip": null}},
+            "dns": {"networks": networks},
+        })
+    };
+    assert_eq!(warned(mgmt(json!(["mgmt"]))), ["dhcp.users.options.dns[0]"]);
+    assert!(warned(mgmt(json!(["mgmt", "users"]))).is_empty());
+    // Sent on to a server of the site's own: only the addresses that a
+    // forward of DNS covers.
+    let forward = |f: Value| {
+        let mut v = off.clone();
+        v["zones"] = json!({"mgmt": {"networks": ["mgmt"]}});
+        v["forwards"] = json!({"dns": f});
+        warned(v)
+    };
+    let to = "10.0.99.53";
+    let base = |dst: &str, dport: u16| json!({"from": "users", "proto": "udp", "dport": dport, "dst": dst, "to": to});
+    assert_eq!(forward(base("192.0.2.1", 53)), three[1..]);
+    assert_eq!(forward(base("192.0.2.1", 443)), three);
+    assert!(forward(base("192.0.2.0/29", 53)).is_empty());
+    assert!(forward(json!({"from": "users", "proto": "udp", "dport": 53, "to": to})).is_empty());
+    // And by interception.
+    let mut to_site = off.clone();
+    to_site["zones"] = json!({"mgmt": {"networks": ["mgmt"]}});
+    to_site["dns"]["intercept"] = json!({"users": {"to": to}});
+    assert!(warned(to_site).is_empty());
 }
 
 #[test]

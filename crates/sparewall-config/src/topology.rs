@@ -332,6 +332,16 @@ impl Document {
             }
     }
 
+    /// The address clients use as their router and resolver on a network:
+    /// the gateway address, or the node's own without one.
+    pub fn gateway_addr(&self, network: &str, node: &str) -> Option<Ipv4Addr> {
+        let net = self.networks.get(network)?;
+        net.vip
+            .as_ref()
+            .or_else(|| net.addresses.get(node))
+            .map(|c| c.0.addr())
+    }
+
     /// The node's own address on a network, where clients there are sent
     /// to it as a resolver (#561): `dhcp.<network>.options.dns` names it,
     /// and the resolver serves the network. In a pair, that gives clients
@@ -348,6 +358,19 @@ impl Document {
             .dns
             .contains(&own);
         (named && self.resolver_serves(network)).then_some(own)
+    }
+
+    /// The IPv4 addresses the node's resolver listens on for a network:
+    /// the gateway address, and the node's own where DHCP hands it out.
+    /// None on a network it doesn't serve.
+    pub fn resolver_addresses(&self, network: &str, node: &str) -> Vec<Ipv4Addr> {
+        if !self.resolver_serves(network) {
+            return vec![];
+        }
+        self.gateway_addr(network, node)
+            .into_iter()
+            .chain(self.resolver_node_address(network, node))
+            .collect()
     }
 
     /// The network that contains `addr`, if any.

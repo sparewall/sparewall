@@ -2242,17 +2242,21 @@ impl Validator<'_> {
     }
 
     /// `dhcp.<network>.options.dns` naming an address of the firewall's
-    /// own where its resolver doesn't listen (#561): clients would be
-    /// handed a resolver that never answers. A forward from the clients' zone
-    /// may send the queries on to another server, so there it isn't
-    /// warned about.
+    /// own where its resolver doesn't answer the network's clients (#561):
+    /// it doesn't listen there, or doesn't serve their network. Queries
+    /// that a forward or `dns.intercept` sends elsewhere are answered
+    /// there, so they aren't warned about.
     fn dhcp_resolvers(&mut self, name: &str, dn: &crate::model::DhcpNetwork) {
         let doc = self.doc;
         let Some(o) = &dn.options else { return };
-        let zone = doc.zone_of_network(name);
-        if zone.is_some() && doc.forwards.values().any(|f| f.from.as_deref() == zone) {
+        if doc
+            .dns
+            .as_ref()
+            .is_some_and(|d| d.intercept.contains_key(name))
+        {
             return;
         }
+        let zone = doc.zone_of_network(name);
         for (i, a) in o.dns.iter().enumerate() {
             let ours = doc.networks.values().any(|n| {
                 n.addresses
@@ -2261,23 +2265,30 @@ impl Validator<'_> {
                     .chain(&n.extra_vips)
                     .any(|c| c.0.addr() == *a)
             });
-            // A network's gateway address: the `vip`, or without one each
-            // node's own.
-            let answers = doc.networks.iter().any(|(m, n)| {
-                doc.resolver_serves(m)
-                    && match &n.vip {
-                        Some(v) if v.0.addr() == *a => true,
-                        Some(_) if m != name => false,
-                        _ => n.addresses.values().any(|c| c.0.addr() == *a),
-                    }
+            let answers = doc.resolver_serves(name)
+                && doc.networks.keys().any(|m| {
+                    doc.cluster
+                        .nodes
+                        .iter()
+                        .any(|node| doc.resolver_addresses(m, node).contains(a))
+                });
+            let forwarded = zone.is_some_and(|z| {
+                doc.forwards.values().any(|f| {
+                    (f.from.as_deref().unwrap_or("wan") == z || f.hairpin.iter().any(|h| h == z))
+                        && f.proto == "udp"
+                        && match_has_port(doc, &f.dport, 53)
+                        && f.dst
+                            .as_ref()
+                            .is_none_or(|m| match_may_have_addr(doc, m, *a))
+                })
             });
-            if ours && !answers {
+            if ours && !answers && !forwarded {
                 self.warn(
                     format!("dhcp.{}.options.dns[{i}]", seg(name)),
                     format!(
                         "{a} is the firewall's, but its resolver doesn't answer {name}'s clients there: \
-                         it answers on the gateway address of each network it serves (dns.networks), \
-                         and on the nodes' own addresses on {name} if it serves {name}"
+                         it must serve {name} (dns.networks), and it answers on the gateway address of \
+                         each network it serves, and on a node's own where that network's DHCP names it"
                     ),
                 );
             }
@@ -3833,6 +3844,38 @@ fn match_has_port(doc: &Document, m: &Match, port: u16) -> bool {
             MatchItem::Number(n) => *n == u32::from(port),
             MatchItem::Text(t) => text(doc, t, port),
         }),
+    }
+}
+
+/// Whether an address match may include `a`: addresses, prefixes,
+/// ranges, lists and `@object` sets. An object filled as it runs, from
+/// DNS or a network, may.
+fn match_may_have_addr(doc: &Document, m: &Match, a: Ipv4Addr) -> bool {
+    fn text(doc: &Document, t: &str, a: Ipv4Addr) -> bool {
+        if let Some(obj) = t.strip_prefix('@') {
+            return doc.objects.get(obj).is_some_and(|o| {
+                o.dynamic.is_some()
+                    || o.resolved.is_some()
+                    || o.elements
+                        .iter()
+                        .any(|e| matches!(e, MatchItem::Text(t) if text(doc, t, a)))
+            });
+        }
+        let t = t.trim();
+        if let Ok(net) = t.parse::<ipnet::Ipv4Net>() {
+            return net.contains(&a);
+        }
+        match parse_range(t) {
+            Some((first, last)) => (first..=last).contains(&a),
+            None => t.parse() == Ok(a),
+        }
+    }
+    match m {
+        Match::Number(_) => false,
+        Match::Text(t) => text(doc, t, a),
+        Match::List(items) => items
+            .iter()
+            .any(|i| matches!(i, MatchItem::Text(t) if text(doc, t, a))),
     }
 }
 
