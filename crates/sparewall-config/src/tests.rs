@@ -1848,6 +1848,41 @@ fn preempt_delay_is_bounded_and_warned_about() {
     assert!(at(with(300), Severity::Warning));
 }
 
+/// An object that names itself is an error, and a rule's port or address
+/// doesn't follow it.
+#[test]
+fn an_object_that_names_itself_is_refused() {
+    let mut v = to_value(&load(PAIR));
+    merge_patch(
+        &mut v,
+        &json!({
+            "objects": {
+                "ports": {"type": "port", "elements": ["@ports"]},
+                "loop_a": {"type": "ipv4", "elements": ["@loop_b"]},
+                "loop_b": {"type": "ipv4", "elements": ["@loop_a"]},
+            },
+            "policy": {"wan->self": {"rules": {
+                "open": {"order": 300, "proto": "tcp", "src": "@loop_a", "dport": "@ports", "action": "accept"},
+                "any": {"order": 310, "proto": "udp", "dport": ["@ports", 53], "action": "accept"},
+            }}},
+            "management": {"sources": "@loop_a"},
+            "forwards": {
+                "a": {"proto": "tcp", "dport": "@ports", "dst": "@loop_a", "src": "@loop_b", "to": "192.0.2.25"},
+            },
+        }),
+    );
+    let issues = validate(&from_value(v).unwrap());
+    for o in ["ports", "loop_a", "loop_b"] {
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.severity == Severity::Error
+                    && i.path.starts_with(&format!("objects.{o}"))),
+            "{o}: {issues:#?}"
+        );
+    }
+}
+
 #[test]
 fn node_names_are_hostnames() {
     use crate::identity::{BootstrapPort, Identity};

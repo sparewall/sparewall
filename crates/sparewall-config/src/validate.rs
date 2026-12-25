@@ -3761,35 +3761,39 @@ fn wan_udp_user(doc: &Document, port: u16) -> Option<String> {
     None
 }
 
+/// Whether a match has an item that `literal` accepts, in itself or in an
+/// `@object` it names. An object's elements are literals: a reference in
+/// one is an error reported elsewhere, and isn't followed here, as it may
+/// lead back.
+fn match_any(doc: &Document, m: &Match, literal: impl Fn(&MatchItem) -> bool) -> bool {
+    let item = |i: &MatchItem| match i {
+        MatchItem::Text(t) if t.starts_with('@') => doc
+            .objects
+            .get(&t[1..])
+            .is_some_and(|o| o.elements.iter().any(&literal)),
+        i => literal(i),
+    };
+    match m {
+        Match::Number(n) => item(&MatchItem::Number(*n)),
+        Match::Text(t) => item(&MatchItem::Text(t.clone())),
+        Match::List(items) => items.iter().any(item),
+    }
+}
+
 /// Whether a port match includes `port`: numbers, `a-b` ranges, lists
 /// and `@object` port sets.
 fn match_has_port(doc: &Document, m: &Match, port: u16) -> bool {
-    fn text(doc: &Document, t: &str, port: u16) -> bool {
-        let port = u32::from(port);
-        if let Some(obj) = t.strip_prefix('@') {
-            return doc.objects.get(obj).is_some_and(|o| {
-                o.elements.iter().any(|e| match e {
-                    MatchItem::Number(n) => *n == port,
-                    MatchItem::Text(t) => text(doc, t, port as u16),
-                })
-            });
-        }
-        match t.split_once('-') {
+    let port = u32::from(port);
+    match_any(doc, m, |i| match i {
+        MatchItem::Number(n) => *n == port,
+        MatchItem::Text(t) => match t.split_once('-') {
             Some((a, b)) => match (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
                 (Ok(a), Ok(b)) => (a..=b).contains(&port),
                 _ => false,
             },
             None => t.trim().parse::<u32>() == Ok(port),
-        }
-    }
-    match m {
-        Match::Number(n) => *n == u32::from(port),
-        Match::Text(t) => text(doc, t, port),
-        Match::List(items) => items.iter().any(|i| match i {
-            MatchItem::Number(n) => *n == u32::from(port),
-            MatchItem::Text(t) => text(doc, t, port),
-        }),
-    }
+        },
+    })
 }
 
 /// A WireGuard peer's endpoint, `host:port`: its host (an IPv4 address or
