@@ -1941,13 +1941,16 @@ fn an_object_that_names_itself_is_refused() {
                 "loop_b": {"type": "ipv4", "elements": ["@loop_a"]},
             },
             "policy": {"wan->self": {"rules": {
-                "open": {"order": 300, "proto": "tcp", "dport": "@ports", "action": "accept"},
+                "open": {"order": 300, "proto": "tcp", "src": "@loop_a", "dport": "@ports", "action": "accept"},
+                "any": {"order": 310, "proto": "udp", "dport": ["@ports", 53], "action": "accept"},
             }}},
             "dhcp": {"users": {"options": {"dns": ["192.0.2.2"]}}},
             "dns": {"enabled": false},
+            "management": {"sources": "@loop_a"},
             "forwards": {
-                "a": {"from": "users", "proto": "udp", "dport": "@ports", "to": "192.0.2.53"},
-                "b": {"from": "users", "proto": "udp", "dport": 53, "dst": "@loop_a", "to": "192.0.2.53"},
+                "a": {"proto": "tcp", "dport": "@ports", "dst": "@loop_a", "src": "@loop_b", "to": "192.0.2.25"},
+                "b": {"from": "users", "proto": "udp", "dport": "@ports", "to": "192.0.2.53"},
+                "c": {"from": "users", "proto": "udp", "dport": 53, "dst": "@loop_a", "to": "192.0.2.53"},
             },
         }),
     );
