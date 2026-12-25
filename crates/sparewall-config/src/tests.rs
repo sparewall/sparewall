@@ -1909,11 +1909,58 @@ fn dhcp_resolvers_that_do_not_answer_are_warned_about() {
     assert_eq!(forward(base("192.0.2.1", 443)), three);
     assert!(forward(base("192.0.2.0/29", 53)).is_empty());
     assert!(forward(json!({"from": "users", "proto": "udp", "dport": 53, "to": to})).is_empty());
+    // By objects, too.
+    let mut objects = off.clone();
+    objects["zones"] = json!({"mgmt": {"networks": ["mgmt"]}});
+    objects["objects"] = json!({
+        "dns_port": {"type": "port", "elements": ["50-60"]},
+        "gateway": {"type": "ipv4", "elements": ["192.0.2.1"]},
+    });
+    objects["forwards"] = json!({"dns": {
+        "from": "users", "proto": "udp", "dport": "@dns_port", "dst": "@gateway", "to": to
+    }});
+    assert_eq!(warned(objects), three[1..]);
     // And by interception.
     let mut to_site = off.clone();
     to_site["zones"] = json!({"mgmt": {"networks": ["mgmt"]}});
     to_site["dns"]["intercept"] = json!({"users": {"to": to}});
     assert!(warned(to_site).is_empty());
+}
+
+/// An object that names itself is an error, and is not followed: by a
+/// forward's port or address, or by a rule that opens the WAN.
+#[test]
+fn an_object_that_names_itself_is_refused() {
+    let mut v = to_value(&load(PAIR));
+    merge_patch(
+        &mut v,
+        &json!({
+            "objects": {
+                "ports": {"type": "port", "elements": ["@ports"]},
+                "loop_a": {"type": "ipv4", "elements": ["@loop_b"]},
+                "loop_b": {"type": "ipv4", "elements": ["@loop_a"]},
+            },
+            "policy": {"wan->self": {"rules": {
+                "open": {"order": 300, "proto": "tcp", "dport": "@ports", "action": "accept"},
+            }}},
+            "dhcp": {"users": {"options": {"dns": ["192.0.2.2"]}}},
+            "dns": {"enabled": false},
+            "forwards": {
+                "a": {"from": "users", "proto": "udp", "dport": "@ports", "to": "192.0.2.53"},
+                "b": {"from": "users", "proto": "udp", "dport": 53, "dst": "@loop_a", "to": "192.0.2.53"},
+            },
+        }),
+    );
+    let issues = validate(&from_value(v).unwrap());
+    for o in ["ports", "loop_a", "loop_b"] {
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.severity == Severity::Error
+                    && i.path.starts_with(&format!("objects.{o}"))),
+            "{o}: {issues:#?}"
+        );
+    }
 }
 
 #[test]
