@@ -30,6 +30,9 @@ pub enum HostOp {
     BootcApplyDownloaded,
     /// `skopeo inspect --no-tags docker://IMAGE`.
     SkopeoInspect { image: String, timeout_s: u64 },
+    /// `skopeo inspect --raw docker://IMAGE`: the manifest as the registry
+    /// has it, which may be an index of one per architecture.
+    SkopeoManifest { image: String, timeout_s: u64 },
     /// Reboot in five seconds (a transient timer).
     RebootSoon,
     /// keepalived: stop (without waiting), start, or its `ActiveState`.
@@ -179,6 +182,19 @@ impl HostOp {
                     format!("--command-timeout={timeout_s}s"),
                     "inspect".into(),
                     "--no-tags".into(),
+                    format!("docker://{image}"),
+                ]
+            }
+            HostOp::SkopeoManifest { image, timeout_s } => {
+                image_ok(image)?;
+                if !(1..=3600).contains(timeout_s) {
+                    return Err(format!("timeout {timeout_s}s out of range"));
+                }
+                vec![
+                    "skopeo".into(),
+                    format!("--command-timeout={timeout_s}s"),
+                    "inspect".into(),
+                    "--raw".into(),
                     format!("docker://{image}"),
                 ]
             }
@@ -712,6 +728,24 @@ mod tests {
             image: "ghcr.io/x/y z".into(),
             timeout_s: 10,
         });
+        refused(HostOp::SkopeoManifest {
+            image: "--config".into(),
+            timeout_s: 10,
+        });
+        let op = HostOp::SkopeoManifest {
+            image: "ghcr.io/x/y@sha256:0a".into(),
+            timeout_s: 10,
+        };
+        assert_eq!(
+            op.argv(Some(&roots())).unwrap(),
+            [
+                "skopeo",
+                "--command-timeout=10s",
+                "inspect",
+                "--raw",
+                "docker://ghcr.io/x/y@sha256:0a"
+            ]
+        );
     }
 
     #[test]

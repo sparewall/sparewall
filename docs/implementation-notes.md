@@ -204,7 +204,7 @@ Where the implementation departs from, or settles open questions in,
   `sparewall-run@<id>.service`; `systemd-run` from inside the sandbox fails.
   The coordinator spools an operation for it, not a command line
   (`sparewall_core::hostop::HostOp`, #279): bootc status, check, stage and
-  apply; `skopeo inspect`; a reboot; keepalived's stop, start and state;
+  apply; `skopeo inspect`, of an image and of its raw manifest; a reboot; keepalived's stop, start and state;
   `sparewall-*` timers that run a known job; a calendar check; one lego
   order (its arguments rebuilt from checked values, so no hook or other
   option), in the image `/usr` ships, with only the state directory's
