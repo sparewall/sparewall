@@ -93,23 +93,28 @@ key reveals nothing, even to a quantum computer.
 - **A node replaced** (its sync key changed in the document) starts over:
   the tunnel runs on WireGuard's key exchange alone until the first new
   exchange, seconds later.
-- **Nothing sensitive crosses before the key** (#512). Until the tunnel
-  has a post-quantum key, a node sends its peer neither cluster secrets
-  nor configuration. `sparewall sync --from` waits too. So a node that is
-  rebuilt and paired again gets its secrets, and the configuration that
-  uses them, only once Rosenpass has keyed the tunnel. The `pair` check
-  says when sync is held. If Rosenpass stays down on either node while
-  the tunnel works, sync stays held, and `sync-pq` says why;
+- **Nothing sensitive crosses before the key is in use** (#512, #601).
+  Until a WireGuard handshake has used a post-quantum key, a node sends
+  its peer neither cluster secrets nor configuration. With the first
+  key, a node restarts the tunnel's session, so that takes seconds, not
+  the two minutes to WireGuard's next handshake. `sparewall sync --from`
+  waits too. So a node that is rebuilt and paired again gets its
+  secrets, and the configuration that uses them, only then. The `pair`
+  check says when sync is held. If Rosenpass stays down on either node
+  while the tunnel works, sync stays held, and `sync-pq` says why;
   `cluster.sync_post_quantum: false` turns the hold off with the rest. A
   peer on a release without Rosenpass (0.11 or earlier) is sent to as
   before.
 - **Turning it off:** `cluster.sync_post_quantum: false`. Validation warns
   that the tunnel then relies on X25519 alone.
 
-**Secrets that crossed the tunnel before** the first post-quantum key
-was only protected by X25519. On a pair set up before 0.12.0, replace
-the cluster secrets once `sync-pq` is ok on both nodes: the remote-access
-VPN server keys and peers' preshared keys, DNS and ACME credentials, the
+**Secrets that crossed the tunnel before** it used its first post-quantum
+key were only protected by X25519. That's so on a pair set up before
+0.12.0, and also on one set up, or with a node rebuilt, on 0.12.0 to
+0.14.1: those releases waited for the key, not for the tunnel to use it
+(#601). If someone may have recorded the sync network's traffic then,
+replace the cluster secrets once `sync-pq` is ok on both nodes: the
+remote-access VPN server keys and peers' preshared keys, DNS and ACME credentials, the
 backup password, API tokens, and the admin password. `sparewall secret
 list` shows what the pair holds.
 
@@ -373,7 +378,8 @@ to rebuild fw1.
    ssh admin@fw1 sudo sparewall export -o json | ssh admin@fw2 'cat > /tmp/pair.json'
    ssh admin@fw2 sudo sparewall apply -f /tmp/pair.json --confirm 0
    ```
-6. The tunnel comes up and Rosenpass keys it. Only then does the peer
+6. The tunnel comes up and Rosenpass keys it. Only once the tunnel uses
+   that key does the peer
    send the cluster secrets and the configuration (#512), so the
    remote-access keys and preshared keys arrive over a post-quantum
    tunnel. Kea's HA copies the leases, and conntrackd copies the

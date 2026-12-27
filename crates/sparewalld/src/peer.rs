@@ -920,8 +920,8 @@ async fn sync_once(
                 if !h.delegated.is_empty() {
                     status.peer_delegated = Some((std::time::Instant::now(), h.delegated.clone()));
                 }
-                // Neither secrets nor a generation before the tunnel has a
-                // post-quantum key (#512).
+                // Neither secrets nor a generation before the tunnel is
+                // protected by a post-quantum key (#512).
                 let held = doc
                     .as_ref()
                     .and_then(|d| crate::rosenpass::hold(d, &node, reads));
@@ -929,7 +929,7 @@ async fn sync_once(
                     (None, Some(why)) => tracing::info!(peer, "{why}"),
                     (Some(_), None) => tracing::info!(
                         peer,
-                        "the sync tunnel has a post-quantum key: sending secrets and configuration"
+                        "the sync tunnel is protected by a post-quantum key: sending secrets and configuration"
                     ),
                     _ => {}
                 }
@@ -1128,9 +1128,10 @@ async fn confirm_pushed(link: Link, id: u64) -> Result<(), String> {
 }
 
 /// Refuse to take a generation or secrets from the peer, or to hand it a
-/// generation, while this node's tunnel has no post-quantum key (#512),
-/// as the peer should have held them: a 0.12 peer doesn't. Until the peer's hello says what it reads, it is
-/// taken to run Rosenpass.
+/// generation, while this node's tunnel isn't protected by a post-quantum
+/// key (#512, #601), as the peer should have held them: a 0.12 peer
+/// doesn't, and one up to 0.14.1 only until it has the key. Until the
+/// peer's hello says what it reads, it is taken to run Rosenpass.
 async fn refuse_held_here(core: &Core, events: &broadcast::Sender<Value>) -> Result<(), PeerError> {
     let held = with_core_raw(core, events, |c| {
         let Some(doc) = c.live_document()? else {
@@ -1160,8 +1161,8 @@ fn reads_of(h: &HelloReply) -> u32 {
         .map_or(1, |s| s.clamp(1, i64::from(u32::MAX)) as u32)
 }
 
-/// Refuse to move a generation either way while the tunnel has no
-/// post-quantum key (#512): it would run without the secrets, which wait
+/// Refuse to move a generation either way while the tunnel isn't protected
+/// by a post-quantum key (#512): it would run without the secrets, which wait
 /// for the key too.
 fn refuse_held(
     doc: Option<&sparewall_config::Document>,

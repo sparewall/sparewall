@@ -50,6 +50,9 @@ pub const STATE_PEER_FOR: &str = "peer.for";
 /// replaced. Kept on disk, since the published key outlives a restart of
 /// the coordinator; only a fresh exchange is installed after either.
 pub const STATE_IGNORED: &str = "ignored";
+/// The peer's sync-tunnel public key, once a handshake with it has used a
+/// key from Rosenpass (#601).
+pub const STATE_PROVED: &str = "proved";
 
 /// The preshared key a kept [`STATE_PSK`] holds for the peer whose sync
 /// key is `peer_sync_key`: none when it was agreed with another (a node
