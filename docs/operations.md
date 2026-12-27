@@ -1788,7 +1788,8 @@ about every 6 hours after that, with the same comparison as
 `--check`. It contacts only the registry of the image it would upgrade to
 (`ghcr.io` unless the node was installed from a mirror), with `skopeo
 inspect`, which reads the image's manifest and labels without downloading
-it. The answer is in `sparewall status -o json` (`update`), and in
+it. When a tag covers several architectures, the node compares its own
+one's image. The answer is in `sparewall status -o json` (`update`), and in
 `/metrics`:
 
 | Metric | Meaning |
