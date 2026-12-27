@@ -143,18 +143,62 @@ pub fn compare_versions(running: &str, target: Option<&str>) -> Compared {
 /// What the registry says of an image, without pulling it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Remote {
+    /// The digest bootc gives the image once it's booted: this node's
+    /// architecture's, when the reference is an index (#577).
     pub digest: Option<String>,
     pub version: Option<String>,
     /// It carries [`VERITY_LABEL`]`=`[`VERITY_REQUIRED`].
     pub requires_verity: bool,
 }
 
-/// How long `skopeo inspect` may take: it reads a manifest and a config,
-/// so a registry that has not answered by then is not going to.
+/// How long [`inspect`] may take, over both its calls: they read a
+/// manifest and a config, then the manifest alone, so a registry that has
+/// not answered by then is not going to.
 pub const INSPECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// This node's architecture, as image indexes name it.
+fn image_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+/// The digest of `arch`'s image, from a manifest as the registry has it
+/// and that manifest's own digest: the entry for `arch` in an index, or
+/// the manifest itself.
+fn platform_digest(manifest: &Value, own: &str, arch: &str) -> Option<String> {
+    let Some(entries) = manifest["manifests"].as_array() else {
+        return Some(own.to_string());
+    };
+    entries
+        .iter()
+        .find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == arch)
+        .and_then(|m| m["digest"].as_str())
+        .map(str::to_string)
+}
+
+/// The digest bootc will report for `image`, whose reference has the
+/// digest `own`. A tag for several architectures points at an index:
+/// `skopeo inspect` gives the index's digest, and bootc that of the image
+/// it pulled, so the two never match (#577). Read by digest, so a tag that
+/// moves meanwhile doesn't matter. `None` when it can't be told, and the
+/// caller falls back to asking bootc.
+/// Within what's `left` of the time.
+fn booted_as(image: &str, own: &str, left: std::time::Duration) -> Option<String> {
+    let out = host_run(&HostOp::SkopeoManifest {
+        image: format!("{}@{own}", split_ref(image).0),
+        timeout_s: left.as_secs().max(1),
+    })
+    .inspect_err(|e| tracing::warn!(image, error = %e, "cannot read the image's manifest"))
+    .ok()?;
+    platform_digest(&serde_json::from_str(&out).ok()?, own, image_arch())
+}
 
 /// Read an image's digest and version label (`skopeo inspect`).
 pub fn inspect(image: &str) -> Result<Remote, String> {
+    let started = std::time::Instant::now();
     let out = host_run(&HostOp::SkopeoInspect {
         image: image.into(),
         timeout_s: INSPECT_TIMEOUT.as_secs(),
@@ -162,7 +206,13 @@ pub fn inspect(image: &str) -> Result<Remote, String> {
     let v: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let text = |x: &Value| x.as_str().filter(|s| !s.is_empty()).map(str::to_string);
     Ok(Remote {
-        digest: text(&v["Digest"]),
+        digest: text(&v["Digest"]).and_then(|own| {
+            booted_as(
+                image,
+                &own,
+                INSPECT_TIMEOUT.saturating_sub(started.elapsed()),
+            )
+        }),
         version: text(&v["Labels"][VERSION_LABEL]),
         requires_verity: v["Labels"][VERITY_LABEL].as_str() == Some(VERITY_REQUIRED),
     })
@@ -1126,6 +1176,40 @@ mod tests {
         assert_eq!(
             compare_versions("0.3.1", Some("not a version")),
             Compared::Unknown
+        );
+    }
+
+    /// #577: an index gives the digest of the node's own architecture,
+    /// which is the one bootc reports, and a plain image its own.
+    #[test]
+    fn an_index_is_compared_by_this_architectures_digest() {
+        let index = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {"digest": "sha256:sbom", "platform": {"os": "unknown", "architecture": "unknown"}},
+                {"digest": "sha256:arm", "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}},
+                {"digest": "sha256:amd", "platform": {"os": "linux", "architecture": "amd64"}},
+            ],
+        });
+        let of = |arch| platform_digest(&index, "sha256:index", arch);
+        assert_eq!(of("amd64").as_deref(), Some("sha256:amd"));
+        assert_eq!(of("arm64").as_deref(), Some("sha256:arm"));
+        assert_eq!(of("s390x"), None);
+        let plain = json!({"schemaVersion": 2, "config": {}, "layers": []});
+        assert_eq!(
+            platform_digest(&plain, "sha256:own", "amd64").as_deref(),
+            Some("sha256:own")
+        );
+        // The image this node runs isn't a rebuild of itself.
+        let remote = Ok(Remote {
+            digest: of("amd64"),
+            version: Some("1.0.0".into()),
+            ..Remote::default()
+        });
+        assert_eq!(
+            offer("1.0.0", Some("sha256:amd"), &remote).available,
+            Some(false)
         );
     }
 

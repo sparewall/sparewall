@@ -299,7 +299,12 @@ log "each node notices a newer image on its channel (#188)"
 # A label-only image on another tag, which says it is a newer version.
 printf 'FROM %s\nLABEL org.sparewall.version=99.0.0\n' "$IMAGE" \
     | sudo podman build -q -t localhost/sparewall:newer -f - "$(mktemp -d)" >/dev/null
-sudo podman push -q --tls-verify=false localhost/sparewall:newer docker://127.0.0.1:5000/sparewall:newer
+# The tag is an index of two architectures (#577), the other one a stub.
+printf 'FROM scratch\nLABEL stub=1\n' \
+    | sudo podman build -q --platform linux/arm64 -t localhost/sparewall:newer-arm64 -f - "$(mktemp -d)" >/dev/null
+sudo podman manifest create localhost/sparewall-newer-index \
+    containers-storage:localhost/sparewall:newer containers-storage:localhost/sparewall:newer-arm64 >/dev/null
+sudo podman manifest push -q --all --tls-verify=false localhost/sparewall-newer-index docker://127.0.0.1:5000/sparewall:newer
 # Changing the channel makes each node check within a minute or two,
 # instead of hours. In a pair, the change reaches both nodes.
 M=fw1
@@ -428,7 +433,9 @@ if [ "$MODE" = single ]; then
     at fw1 'sudo sparewall confirm'
 
     log "the next window upgrades the node to 99.0.0"
-    want=$(sudo skopeo inspect --tls-verify=false --no-tags docker://127.0.0.1:5000/sparewall:newer | jq -r .Digest)
+    want=$(sudo skopeo inspect --tls-verify=false --raw docker://127.0.0.1:5000/sparewall:newer \
+        | jq -r '.manifests[] | select(.platform.architecture == "amd64").digest')
+    [ -n "$want" ] || fail "the newer tag isn't an index with an amd64 image"
     boot_id=$(at fw1 'cat /proc/sys/kernel/random/boot_id')
     at fw1 "sudo sparewall set 'updates.window=$(soon)' --confirm 0"
     rebooted() { b=$(at fw1 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [ -n "$b" ] && [ "$b" != "$boot_id" ]; }
@@ -436,6 +443,9 @@ if [ "$MODE" = single ]; then
     wait_for 300 "fw1 healthy after the scheduled upgrade" healthy fw1
     at fw1 'sudo bootc status --format=json' | jq -e --arg d "$want" '.status.booted.image.imageDigest == $d' >/dev/null \
         || fail "fw1 does not run the 99.0.0 image after the scheduled upgrade"
+    # The digest a check compares with the booted one's (#577).
+    same_digest() { status fw1 | jq -e --arg d "$want" '.update.digest == $d' >/dev/null; }
+    wait_for 600 "fw1's update check to give the digest bootc reports" same_digest
     settled_ok() { at fw1 'sudo cat /var/lib/sparewall/scheduled-upgrade.json' | jq -e '.last.result == "succeeded" and (.blocking | not)' >/dev/null; }
     wait_for 120 "the scheduled upgrade recorded as succeeded" settled_ok
     logged=$(attempts)

@@ -7,7 +7,8 @@
 //! Each address is asked, from itself, for `localhost.`, which Unbound
 //! answers from its own local zone: the forwarders and the Internet don't
 //! come into it. A pair's standby holds no gateway addresses, so it asks
-//! loopback alone, and asks again when it becomes master (#402); IPv6
+//! loopback and any address of its own that DHCP hands out (#561), and
+//! asks again when it becomes master (#402); IPv6
 //! (`::0`, every address) is left to the IPv4 checks.
 
 use std::net::{Ipv4Addr, SocketAddr};
