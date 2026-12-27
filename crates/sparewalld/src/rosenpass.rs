@@ -180,6 +180,8 @@ struct State {
     proof: Proof,
     /// When the tunnel's session was restarted without a record of it.
     unrecorded: Option<Instant>,
+    /// Why to restart Rosenpass, once the coordinator's lock is released.
+    restart: Option<&'static str>,
 }
 
 /// Whether a handshake has used the last key, and what was done about it
@@ -250,29 +252,85 @@ fn disagree(key_age: Duration, handshake: Duration, first: bool) -> bool {
     handshake > key_age && key_age >= SETTLE + turn && handshake >= OVERDUE + turn
 }
 
+/// A question to the peer, put to it without the coordinator's lock.
+struct Ask {
+    /// The peer it's for: an answer that comes after it was replaced is
+    /// dropped.
+    peer_sync_key: String,
+    /// Its public key that this node has.
+    have: Option<Vec<u8>>,
+}
+
+type Answer = (String, Result<Option<Vec<u8>>, String>);
+
 pub async fn rosenpass_loop(core: Core, events: broadcast::Sender<Value>) {
-    let state_dir = PathBuf::from(STATE_DIR);
     let mut st = State::default();
+    let mut answer: Option<Answer> = None;
     loop {
-        let (doc, node) = with_core_raw(&core, &events, |c| {
-            Ok((c.active_document()?, c.node().to_string()))
-        })
-        .await
-        .unwrap_or((None, String::new()));
-        let checks = match doc.as_ref() {
-            Some(d) => round(d, &node, &state_dir, &mut st).await,
-            None => Vec::new(),
-        };
-        let _ = with_core_raw(&core, &events, move |c| {
+        // Under the coordinator's lock, from the document it runs now (an
+        // in-doubt node may be on the old link): it changes the tunnel, the
+        // key file and the proof too, and a step based on the peer before
+        // would undo that (#601).
+        let (given, mut state) = (answer.take(), std::mem::take(&mut st));
+        let r = with_core_raw(&core, &events, move |c| {
+            let node = c.node().to_string();
+            let doc = c.live_document().unwrap_or_default();
+            let (checks, ask) = match &doc {
+                Some(d) => step(d, &node, Path::new(STATE_DIR), &mut state, &mut Wg, given),
+                None => (Vec::new(), None),
+            };
             c.set_named_checks(CHECK, checks);
-            Ok(())
+            Ok((state, ask.zip(doc), node))
         })
         .await;
+        let ask = match r {
+            Ok((state, ask, node)) => {
+                st = state;
+                ask.map(|(a, d)| (a, d, node))
+            }
+            // A new State finds out from the disk again.
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot look after the sync tunnel's post-quantum key");
+                None
+            }
+        };
+        // These can take long, so without the lock.
+        if let Some(why) = st.restart.take() {
+            restart_rosenpass(why).await;
+        }
+        if let Some((a, doc, node)) = ask {
+            let r = ask_peer(&doc, &node, a.have.as_deref()).await;
+            answer = Some((a.peer_sync_key, r));
+            continue;
+        }
         tokio::time::sleep(ROUND).await;
     }
 }
 
-async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> Vec<Check> {
+/// One look at the tunnel and its key: the health checks, and what to ask
+/// the peer, whose answer the next step gets.
+fn step(
+    doc: &Document,
+    node: &str,
+    state_dir: &Path,
+    st: &mut State,
+    tunnel: &mut dyn Tunnel,
+    answer: Option<Answer>,
+) -> (Vec<Check>, Option<Ask>) {
+    let mut ask = None;
+    let checks = round(doc, node, state_dir, st, tunnel, answer, &mut ask);
+    (checks, ask)
+}
+
+fn round(
+    doc: &Document,
+    node: &str,
+    state_dir: &Path,
+    st: &mut State,
+    tunnel: &mut dyn Tunnel,
+    answer: Option<Answer>,
+    ask: &mut Option<Ask>,
+) -> Vec<Check> {
     let Some(peer) = doc.peer_of(node) else {
         *st = State::default();
         return Vec::new();
@@ -293,7 +351,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
                 return cannot_reset(&e);
             }
             let _ = std::fs::remove_file(state_dir.join(STATE_PSK));
-            match install(&peer_sync_key, ZERO_KEY).await {
+            match install(tunnel, &peer_sync_key, ZERO_KEY) {
                 Ok(()) => st.installed = Some((ZERO_KEY.into(), SystemTime::now())),
                 Err(e) => {
                     tracing::warn!(error = %e, "cannot take the post-quantum key off the sync tunnel")
@@ -328,14 +386,16 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             // until it's recorded, nothing is dropped, and nothing new is
             // installed (st.for_peer still names the old peer, so the
             // next round comes back here).
-            if let Err(e) = ignore_published(state_dir).and_then(|()| forget_proof(state_dir)) {
+            if let Err(e) =
+                ignore_published(state_dir, tunnel).and_then(|()| forget_proof(state_dir))
+            {
                 return cannot_reset(&e);
             }
             for f in [STATE_PEER_KEY, STATE_PEER_FOR, STATE_PSK] {
                 let _ = std::fs::remove_file(state_dir.join(f));
             }
             let _ = std::fs::remove_file(Path::new(PEER_DIR).join(PEER_KEY));
-            restart_rosenpass("the peer's new public key").await;
+            st.restart = Some("the peer's new public key");
         }
         // What the tunnel holds now: the kept key, which the coordinator
         // installed when it wrote the netdev, or zeros. Set it live too,
@@ -358,7 +418,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
         {
             return cannot_reset(&e);
         }
-        if let Err(e) = install(&peer_sync_key, &psk).await {
+        if let Err(e) = install(tunnel, &peer_sync_key, &psk) {
             tracing::warn!(error = %e, "cannot put the kept post-quantum key on the sync tunnel");
         }
         st.installed = Some((psk, when));
@@ -377,14 +437,9 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             tracing::warn!(error = %e, "cannot hand Rosenpass the peer's public key");
         }
     }
-    let due = match st.asked {
-        None => true,
-        Some(t) if kept_peer_key.is_some() && st.ask_error.is_none() => now - t >= REASK,
-        Some(t) => now - t >= RETRY,
-    };
-    if due {
+    if let Some((_, r)) = answer.filter(|(k, _)| *k == peer_sync_key) {
         st.asked = Some(now);
-        st.ask_error = match ask_peer(doc, node, kept_peer_key.as_deref()).await {
+        st.ask_error = match r {
             Ok(None) => None,
             Ok(Some(key)) => {
                 let changed = kept_peer_key.is_some();
@@ -398,7 +453,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
                         // A new key replaces the one Rosenpass started
                         // with; the first it picks up by itself.
                         if changed {
-                            restart_rosenpass("the peer's new public key").await;
+                            st.restart = Some("the peer's new public key");
                         }
                         None
                     }
@@ -408,9 +463,25 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             Err(e) => Some(e),
         };
     }
+    let due = match st.asked {
+        None => true,
+        Some(t) if kept_peer_key.is_some() && st.ask_error.is_none() => now - t >= REASK,
+        Some(t) => now - t >= RETRY,
+    };
+    if due {
+        st.asked = Some(now);
+        *ask = Some(Ask {
+            peer_sync_key: peer_sync_key.clone(),
+            have: kept_peer_key.clone(),
+        });
+    }
 
     // A newly exchanged key.
-    if let Ok(published) = std::fs::read_to_string(PUBLISHED) {
+    // Not while Rosenpass is about to restart for another peer key: what it
+    // has published may be the old one's.
+    if st.restart.is_none()
+        && let Ok(Some(published)) = tunnel.published()
+    {
         let psk = published.trim();
         // A marker that can't be read might name this key: install nothing
         // until it can.
@@ -431,7 +502,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
                 st.unrecorded = None;
             }
             match keep_psk(state_dir, &peer_sync_key, psk) {
-                Ok(()) => match install(&peer_sync_key, psk).await {
+                Ok(()) => match install(tunnel, &peer_sync_key, psk) {
                     Ok(()) => {
                         if st.installed.as_ref().is_none_or(|(k, _)| k == ZERO_KEY) {
                             tracing::info!(peer, "the sync tunnel has a post-quantum key");
@@ -457,14 +528,14 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
     // The key file, rewritten with each netdev, holds another when the
     // coordinator couldn't tell which to use: put the right one back.
     if let Some((psk, _)) = &st.installed
-        && std::fs::read_to_string(SYNC_PSK_RUNTIME).is_ok_and(|t| t.trim() != psk)
+        && tunnel.key_file().is_some_and(|t| t.trim() != psk)
     {
         if psk == ZERO_KEY
             && let Err(e) = forget_proof(state_dir)
         {
             return cannot_reset(&e);
         }
-        if let Err(e) = install(&peer_sync_key, psk).await {
+        if let Err(e) = install(tunnel, &peer_sync_key, psk) {
             tracing::warn!(error = %e, "cannot put the sync tunnel's key back");
         }
     }
@@ -475,8 +546,8 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
         match proof_of(state_dir, &peer_sync_key) {
             Some(Session::Proved) => protected = true,
             Some(Session::Waiting) => {
-                if handshake_age(&peer_sync_key)
-                    .await
+                if tunnel
+                    .handshake_age(&peer_sync_key)
                     .is_some_and(|a| a != Duration::MAX)
                 {
                     match keep_proof(state_dir, &peer_sync_key, Session::Proved) {
@@ -492,7 +563,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             }
             // Not each round, if it can't be recorded.
             None if st.unrecorded.is_some_and(|t| t.elapsed() < REASK) => {}
-            None => match rejoin(doc, node, &psk).await {
+            None => match rejoin(tunnel, doc, node, &psk) {
                 Ok(true) => {
                     // If the peer holds another key, this ends in a fresh
                     // exchange.
@@ -514,14 +585,14 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
     // A new key the peer may not hold (#549): settled by the first
     // handshake that uses it, or by a fresh exchange.
     if st.proof.due(Instant::now())
-        && let Some(handshake) = handshake_age(&peer_sync_key).await
+        && let Some(handshake) = tunnel.handshake_age(&peer_sync_key)
         && st.proof.look(Instant::now(), handshake, node < peer)
     {
         tracing::warn!(
             peer,
             "no handshake on the sync tunnel since its last post-quantum key: the peer may hold another; restarting Rosenpass to exchange a new one"
         );
-        restart_rosenpass("a fresh exchange").await;
+        st.restart = Some("a fresh exchange");
     }
 
     // The tunnel down, holding a key the peer may not: one rolled back to
@@ -536,20 +607,20 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
         && k != ZERO_KEY
         && now - wanted_since >= FALLBACK
         && SystemTime::now().duration_since(*at).unwrap_or_default() >= FALLBACK
-        && handshake_age(&peer_sync_key)
-            .await
+        && tunnel
+            .handshake_age(&peer_sync_key)
             .is_some_and(|a| a >= FALLBACK)
     {
         tracing::warn!(
             peer,
             "no handshake on the sync tunnel for 10 minutes: back to WireGuard's own key exchange until Rosenpass exchanges a new key"
         );
-        if let Err(e) = ignore_published(state_dir).and_then(|()| forget_proof(state_dir)) {
+        if let Err(e) = ignore_published(state_dir, tunnel).and_then(|()| forget_proof(state_dir)) {
             return cannot_reset(&e);
         }
         protected = false;
         let _ = std::fs::remove_file(state_dir.join(STATE_PSK));
-        match install(&peer_sync_key, ZERO_KEY).await {
+        match install(tunnel, &peer_sync_key, ZERO_KEY) {
             Ok(()) => {
                 st.installed = Some((ZERO_KEY.into(), SystemTime::now()));
                 st.fell_back = true;
@@ -676,11 +747,9 @@ async fn ask_peer(
 /// Never install what Rosenpass has published now (see [`STATE_IGNORED`]).
 /// An error means the marker may not be on disk: the caller must not go
 /// on to drop what it would protect, but try again next round.
-fn ignore_published(dir: &Path) -> std::io::Result<()> {
-    let published = match std::fs::read_to_string(PUBLISHED) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+fn ignore_published(dir: &Path, tunnel: &dyn Tunnel) -> std::io::Result<()> {
+    let Some(published) = tunnel.published()? else {
+        return Ok(());
     };
     let digest = hex::encode(Sha256::digest(published.trim().as_bytes()));
     write_private(
@@ -829,42 +898,140 @@ fn write_private(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-/// Put `psk` on the tunnel's peer, live and in networkd's key file.
-async fn install(peer_sync_key: &str, psk: &str) -> Result<(), String> {
-    let file = Path::new(SYNC_PSK_RUNTIME);
-    write_private(file, format!("{psk}\n").as_bytes(), 0o640).map_err(|e| e.to_string())?;
-    let chgrp = tokio::process::Command::new("chgrp")
-        .args(["systemd-network", SYNC_PSK_RUNTIME])
+/// The sync tunnel as it runs, its key file, and the key that Rosenpass
+/// has published.
+trait Tunnel {
+    fn published(&self) -> std::io::Result<Option<String>>;
+    fn key_file(&self) -> Option<String>;
+    fn write_key_file(&mut self, psk: &str) -> Result<(), String>;
+    /// The peers' keys; `None` without a tunnel.
+    fn peers(&self) -> Result<Option<Vec<String>>, String>;
+    fn wg(&mut self, args: &[String]) -> Result<(), String>;
+    /// How long ago the last handshake with the peer was: `None` without
+    /// one of that key, a very long time if there was none since it was
+    /// added.
+    fn handshake_age(&self, peer_sync_key: &str) -> Option<Duration>;
+}
+
+struct Wg;
+
+fn output(program: &str, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new(program)
+        .args(args)
         .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !chgrp.status.success() {
-        return Err(String::from_utf8_lossy(&chgrp.stderr).trim().to_string());
-    }
-    // No tunnel yet (networkd still creating it): the file is enough.
-    if !Path::new("/sys/class/net").join(SYNC_TUNNEL_IFACE).exists() {
-        return Ok(());
-    }
-    let out = tokio::process::Command::new("wg")
-        .args([
-            "set",
-            SYNC_TUNNEL_IFACE,
-            "peer",
-            peer_sync_key,
-            "preshared-key",
-            SYNC_PSK_RUNTIME,
-        ])
-        .output()
-        .await
-        .map_err(|e| format!("wg: {e}"))?;
+        .map_err(|e| format!("{program}: {e}"))?;
     if out.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         Err(format!(
-            "wg set: {}",
+            "{program} {}: {}",
+            args.first().unwrap_or(&""),
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+impl Tunnel for Wg {
+    fn published(&self) -> std::io::Result<Option<String>> {
+        match std::fs::read_to_string(PUBLISHED) {
+            Ok(p) => Ok(Some(p)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn key_file(&self) -> Option<String> {
+        std::fs::read_to_string(SYNC_PSK_RUNTIME).ok()
+    }
+
+    fn write_key_file(&mut self, psk: &str) -> Result<(), String> {
+        write_private(
+            Path::new(SYNC_PSK_RUNTIME),
+            format!("{psk}\n").as_bytes(),
+            0o640,
+        )
+        .map_err(|e| e.to_string())?;
+        output("chgrp", &["systemd-network", SYNC_PSK_RUNTIME]).map(|_| ())
+    }
+
+    fn peers(&self) -> Result<Option<Vec<String>>, String> {
+        if !Path::new("/sys/class/net").join(SYNC_TUNNEL_IFACE).exists() {
+            return Ok(None);
+        }
+        let out = output("wg", &["show", SYNC_TUNNEL_IFACE, "peers"])?;
+        Ok(Some(out.lines().map(|l| l.trim().to_string()).collect()))
+    }
+
+    fn wg(&mut self, args: &[String]) -> Result<(), String> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        output("wg", &args).map(|_| ())
+    }
+
+    fn handshake_age(&self, peer_sync_key: &str) -> Option<Duration> {
+        let out = output("wg", &["show", SYNC_TUNNEL_IFACE, "latest-handshakes"]).ok()?;
+        let when: u64 = out
+            .lines()
+            .find_map(|l| l.strip_prefix(peer_sync_key))?
+            .trim()
+            .parse()
+            .ok()?;
+        if when == 0 {
+            return Some(Duration::MAX);
+        }
+        Some(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH + Duration::from_secs(when))
+                .unwrap_or_default(),
+        )
+    }
+}
+
+/// How the tunnel stands to the peer that the document has.
+#[derive(Debug, PartialEq, Eq)]
+enum Peer {
+    On,
+    /// No peer at all: lost by a [`rejoin`] that failed halfway.
+    Lost,
+    /// No tunnel, or one still set up for another peer: networkd is about
+    /// to change it, and reads the key file then.
+    NotYet,
+}
+
+/// The tunnel has one peer only, so any other beside the right one is a
+/// leftover, which would hold on to the tunnel's address: removed.
+fn look_for(tunnel: &mut dyn Tunnel, peer_sync_key: &str) -> Result<Peer, String> {
+    let Some(peers) = tunnel.peers()? else {
+        return Ok(Peer::NotYet);
+    };
+    if peers.is_empty() {
+        return Ok(Peer::Lost);
+    }
+    if !peers.iter().any(|p| p == peer_sync_key) {
+        return Ok(Peer::NotYet);
+    }
+    for old in peers.iter().filter(|p| *p != peer_sync_key) {
+        tracing::warn!(peer = %old, "removing another node's key from the sync tunnel");
+        tunnel.wg(&["set", SYNC_TUNNEL_IFACE, "peer", old, "remove"].map(String::from))?;
+    }
+    Ok(Peer::On)
+}
+
+/// Put `psk` on the tunnel's peer, live and in networkd's key file.
+fn install(tunnel: &mut dyn Tunnel, peer_sync_key: &str, psk: &str) -> Result<(), String> {
+    tunnel.write_key_file(psk)?;
+    if look_for(tunnel, peer_sync_key)? != Peer::On {
+        // The file is enough.
+        return Ok(());
+    }
+    tunnel.wg(&[
+        "set",
+        SYNC_TUNNEL_IFACE,
+        "peer",
+        peer_sync_key,
+        "preshared-key",
+        SYNC_PSK_RUNTIME,
+    ]
+    .map(String::from))
 }
 
 /// Take the peer off the tunnel and put it back with `psk` (#601). A new
@@ -873,45 +1040,15 @@ async fn install(peer_sync_key: &str, psk: &str) -> Result<(), String> {
 /// handshake: one after this used a key from Rosenpass, as every key
 /// installed since is one. The peer's settings are the document's, so a
 /// try after one that failed halfway, or was cut off, puts it back whole.
-/// False without a tunnel, or if it's another peer's by now.
-async fn rejoin(doc: &Document, node: &str, psk: &str) -> Result<bool, String> {
+/// False if there's no tunnel to this peer yet.
+fn rejoin(tunnel: &mut dyn Tunnel, doc: &Document, node: &str, psk: &str) -> Result<bool, String> {
     let peer = sparewall_render::networkd::sync_peer(doc, node).ok_or("no peer")?;
-    if !Path::new("/sys/class/net").join(SYNC_TUNNEL_IFACE).exists() {
+    if look_for(tunnel, &peer.key)? == Peer::NotYet {
         return Ok(false);
     }
-    // Replaced since this round began: adding the old one would take the
-    // tunnel's address from the new one. None at all is ours, lost by a
-    // try that failed halfway.
-    let out = tokio::process::Command::new("wg")
-        .args(["show", SYNC_TUNNEL_IFACE, "peers"])
-        .output()
-        .await
-        .map_err(|e| format!("wg: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "wg show: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    if String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .any(|k| k.trim() != peer.key)
-    {
-        return Ok(false);
-    }
-    // Live and in the key file, which `wg set` reads below.
-    install(&peer.key, psk).await?;
-    let out = tokio::process::Command::new("wg")
-        .args(rejoin_args(&peer))
-        .output()
-        .await
-        .map_err(|e| format!("wg: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "wg set: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
+    // `wg set` reads the key from there.
+    tunnel.write_key_file(psk)?;
+    tunnel.wg(&rejoin_args(&peer))?;
     Ok(true)
 }
 
@@ -937,31 +1074,6 @@ fn rejoin_args(p: &sparewall_render::networkd::SyncPeer) -> Vec<String> {
     ]
     .map(String::from)
     .to_vec()
-}
-
-/// How long ago the tunnel's last handshake with the peer was: none
-/// without a tunnel, a very long time with no handshake since it came up.
-async fn handshake_age(peer_sync_key: &str) -> Option<Duration> {
-    let out = tokio::process::Command::new("wg")
-        .args(["show", SYNC_TUNNEL_IFACE, "latest-handshakes"])
-        .output()
-        .await
-        .ok()
-        .filter(|o| o.status.success())?;
-    let when: u64 = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|l| l.strip_prefix(peer_sync_key))?
-        .trim()
-        .parse()
-        .ok()?;
-    if when == 0 {
-        return Some(Duration::MAX);
-    }
-    Some(
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH + Duration::from_secs(when))
-            .unwrap_or_default(),
-    )
 }
 
 async fn restart_rosenpass(why: &str) {
@@ -1197,18 +1309,183 @@ pub(crate) mod tests {
 
     /// A kept key that can't be read isn't one that's gone: nothing on
     /// the tunnel changes, and what was proved still holds (#601).
-    #[tokio::test]
-    async fn an_unreadable_key_changes_nothing() {
+    #[test]
+    fn an_unreadable_key_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let d = paired(serde_json::json!({}));
         keep_proof(dir.path(), K2, Session::Proved).unwrap();
         std::fs::create_dir(dir.path().join(STATE_PSK)).unwrap();
         let mut st = State::default();
-        let c = round(&d, "fw1", dir.path(), &mut st).await;
+        let mut t = Fake::with(K2, "10.255.0.2:51871");
+        let (c, _) = step(&d, "fw1", dir.path(), &mut st, &mut t, None);
+        assert_eq!(t.key_file, "");
         assert_eq!(c[0].level, Level::Degraded, "{c:?}");
         assert!(c[0].message.contains("cannot read"), "{c:?}");
         assert!(st.installed.is_none() && st.for_peer.is_none());
         assert_eq!(proof_of(dir.path(), K2), Some(Session::Proved));
+    }
+
+    /// The tunnel as `wg` would have it: each peer's preshared key,
+    /// endpoint, and whether a handshake was made since it was added.
+    #[derive(Default)]
+    struct Fake {
+        peers: std::collections::BTreeMap<String, (String, String, bool)>,
+        key_file: String,
+        published: Option<String>,
+    }
+
+    impl Fake {
+        fn with(peer: &str, endpoint: &str) -> Fake {
+            let mut f = Fake::default();
+            f.recreate(peer, endpoint);
+            f
+        }
+        /// As networkd sets it up, from the key file.
+        fn recreate(&mut self, peer: &str, endpoint: &str) {
+            let p = (self.key_file.clone(), endpoint.to_string(), false);
+            self.peers = [(peer.to_string(), p)].into();
+        }
+        fn handshake(&mut self, peer: &str) {
+            self.peers.get_mut(peer).unwrap().2 = true;
+        }
+    }
+
+    impl Tunnel for Fake {
+        fn published(&self) -> std::io::Result<Option<String>> {
+            Ok(self.published.clone())
+        }
+        fn key_file(&self) -> Option<String> {
+            Some(self.key_file.clone())
+        }
+        fn write_key_file(&mut self, psk: &str) -> Result<(), String> {
+            self.key_file = psk.to_string();
+            Ok(())
+        }
+        fn peers(&self) -> Result<Option<Vec<String>>, String> {
+            Ok(Some(self.peers.keys().cloned().collect()))
+        }
+        fn wg(&mut self, args: &[String]) -> Result<(), String> {
+            assert_eq!(args[..2], ["set", SYNC_TUNNEL_IFACE]);
+            let mut words = args[2..].iter().map(String::as_str);
+            let mut peer = String::new();
+            while let Some(w) = words.next() {
+                if w == "remove" {
+                    self.peers.remove(&peer);
+                    continue;
+                }
+                let v = words.next().unwrap();
+                if w == "peer" {
+                    peer = v.to_string();
+                    self.peers.entry(peer.clone()).or_default();
+                    continue;
+                }
+                let p = self.peers.get_mut(&peer).unwrap();
+                match w {
+                    "preshared-key" => p.0 = self.key_file.clone(),
+                    "endpoint" => p.1 = v.to_string(),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        fn handshake_age(&self, peer: &str) -> Option<Duration> {
+            let made = self.peers.get(peer)?.2;
+            Some(if made { Duration::ZERO } else { Duration::MAX })
+        }
+    }
+
+    /// Review of #609: the peer is replaced while this node waits for the
+    /// old one's answer. Only the new one stays on the tunnel, and it gets
+    /// its own key and proof.
+    #[test]
+    fn a_peer_replaced_during_a_question_stays_replaced() {
+        const K3: &str = "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM=";
+        const NEW: &str = "Tk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk4=";
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let old = paired(serde_json::json!({}));
+        let new = paired(serde_json::json!({"cluster": {"sync_keys": {"fw2": K3}}}));
+        let hold = |d: &Document| {
+            let read = |f| std::fs::read_to_string(dir.join(f)).ok();
+            let (kept, proved) = (read(STATE_PSK), read(STATE_PROVED));
+            hold_for(d, "fw1", 11, kept.as_deref(), proved.as_deref())
+        };
+        keep_psk(dir, K2, K).unwrap();
+        keep_proof(dir, K2, Session::Proved).unwrap();
+        let mut t = Fake {
+            key_file: K.into(),
+            published: Some(K.into()),
+            ..Fake::default()
+        };
+        t.recreate(K2, "old");
+        let mut st = State::default();
+        let (_, ask) = step(&old, "fw1", dir, &mut st, &mut t, None);
+        assert_eq!(ask.unwrap().peer_sync_key, K2);
+        assert_eq!(hold(&old), None);
+
+        // The coordinator brings in the new peer, and the old one's answer
+        // comes after that.
+        t.key_file = ZERO_KEY.into();
+        t.recreate(K3, "new");
+        assert!(hold(&new).is_some());
+        let late = (K2.to_string(), Ok(Some(b"the old one's".to_vec())));
+        let (_, ask) = step(&new, "fw1", dir, &mut st, &mut t, Some(late));
+        assert_eq!(ask.unwrap().peer_sync_key, K3);
+        assert!(!dir.join(STATE_PEER_KEY).exists());
+        assert!(st.restart.take().is_some());
+        assert_eq!(t.peers.keys().collect::<Vec<_>>(), [K3]);
+        // What the old one agreed is still published: never installed.
+        step(&new, "fw1", dir, &mut st, &mut t, None);
+        assert_eq!(t.peers[K3].0, ZERO_KEY);
+
+        // Its first key: a new session, and nothing before its handshake.
+        t.handshake(K3);
+        t.published = Some(NEW.into());
+        step(&new, "fw1", dir, &mut st, &mut t, None);
+        assert_eq!((t.peers[K3].0.as_str(), t.peers[K3].2), (NEW, false));
+        step(&new, "fw1", dir, &mut st, &mut t, None);
+        assert!(hold(&new).is_some());
+        t.handshake(K3);
+        step(&new, "fw1", dir, &mut st, &mut t, None);
+        assert_eq!(hold(&new), None);
+    }
+
+    /// A leftover peer beside the right one goes; a tunnel that is still
+    /// another's is left to networkd.
+    #[test]
+    fn the_tunnel_keeps_one_peer() {
+        let mut t = Fake::with(K1, "old");
+        install(&mut t, K2, K).unwrap();
+        assert_eq!(t.peers.keys().collect::<Vec<_>>(), [K1]);
+        assert_eq!(t.key_file, K);
+        t.peers.insert(K2.into(), Default::default());
+        install(&mut t, K2, K).unwrap();
+        assert_eq!(t.peers.keys().collect::<Vec<_>>(), [K2]);
+        assert_eq!(t.peers[K2].0, K);
+    }
+
+    /// The session restarts with the settings the tunnel runs with: on the
+    /// old link while a change of port is in doubt, then on the new one,
+    /// also when the peer was lost.
+    #[test]
+    fn the_session_restarts_on_the_link_that_runs() {
+        for port in [51871, 51999] {
+            let dir = tempfile::tempdir().unwrap();
+            let d = paired(serde_json::json!({"cluster": {"sync_port": port}}));
+            keep_psk(dir.path(), K2, K).unwrap();
+            for lost in [false, true] {
+                forget_proof(dir.path()).unwrap();
+                let mut t = Fake::with(K2, "x");
+                if lost {
+                    t.peers.clear();
+                }
+                step(&d, "fw1", dir.path(), &mut State::default(), &mut t, None);
+                let (psk, endpoint, _) = &t.peers[K2];
+                assert_eq!(psk, K);
+                assert!(endpoint.ends_with(&format!(":{port}")), "{endpoint}");
+                assert_eq!(proof_of(dir.path(), K2), Some(Session::Waiting));
+            }
+        }
     }
 
     #[test]
