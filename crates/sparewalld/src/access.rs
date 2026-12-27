@@ -6,14 +6,19 @@
 //! of the socket and checks each call against the role [`needed`] for its
 //! method before the service sees it, so a method missing from the table
 //! is refused rather than open. The token is looked up again on each
-//! call, so revoking it or its expiry ends the connection's access at
-//! once.
+//! call, and every [`RECHECK`] while a reply streams ([`Watched`]), so
+//! revoking it or its expiry ends the connection's access.
 
 use std::cell::{OnceCell, RefCell};
 use std::fmt;
 use std::marker::PhantomData;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures_util::Stream;
 
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
@@ -21,7 +26,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sparewall_api::FirewallError;
 use sparewall_core::tokens::{self, Role};
 use zlink::connection::{PeerInfo, Socket};
-use zlink::service::{HandleResult, MethodReply};
+use zlink::service::{HandleResult, MethodReply, ReplyStreamItem};
 use zlink::{Call, Service};
 
 /// Who a restricted connection acts as, once bound.
@@ -175,8 +180,9 @@ impl<S> Guard<S> {
     }
 
     /// Whether the connection may call `method`, logging calls that need
-    /// an operator or more with their principal.
-    fn check(&self, method: &str) -> Result<(), FirewallError> {
+    /// an operator or more with their principal. For a method that needs
+    /// a role, what to check again while its reply streams.
+    fn check(&self, method: &str) -> Result<Option<Watch>, FirewallError> {
         let Some(need) = needed(method) else {
             return Err(denied(
                 "none",
@@ -184,7 +190,7 @@ impl<S> Guard<S> {
             ));
         };
         let Need::Role(need) = need else {
-            return Ok(());
+            return Ok(None);
         };
         let mut session = self.session.lock().unwrap_or_else(|p| p.into_inner());
         let Some(p) = session.as_ref() else {
@@ -193,35 +199,116 @@ impl<S> Guard<S> {
                 "bind the connection to a token first (org.sparewall.Auth.Bind)",
             ));
         };
-        let current =
-            tokens::current(&self.store, &p.hash).map_err(|e| FirewallError::ApplyFailed {
-                message: e.to_string(),
-            })?;
-        let Some(t) = current else {
-            tracing::info!(
-                principal = p.describe(),
-                method,
-                "refused a call: the token is gone"
-            );
-            *session = None;
-            return Err(denied("none", "the token was revoked or has expired"));
-        };
-        if !t.role.allows(need) {
-            tracing::info!(
-                token = p.name,
-                role = t.role.as_str(),
-                method,
-                "refused a call"
-            );
-            return Err(denied(
-                t.role.as_str(),
-                format!("{method} needs the {} role", need.as_str()),
-            ));
+        if let Err(e) = still_allowed(&self.store, p, method, need) {
+            if matches!(&e, FirewallError::PermissionDenied { role, .. } if role == "none") {
+                *session = None;
+            }
+            return Err(e);
         }
         if need >= Role::Operator {
             tracing::info!(principal = p.describe(), method, "call");
         }
-        Ok(())
+        Ok(Some(Watch {
+            store: self.store.clone(),
+            principal: p.clone(),
+            method: method.into(),
+            need,
+        }))
+    }
+}
+
+/// Whether `p`'s token still exists, and its role now allows `need`.
+fn still_allowed(
+    store: &Path,
+    p: &Principal,
+    method: &str,
+    need: Role,
+) -> Result<(), FirewallError> {
+    let current = tokens::current(store, &p.hash).map_err(|e| FirewallError::ApplyFailed {
+        message: e.to_string(),
+    })?;
+    let Some(t) = current else {
+        tracing::info!(
+            principal = p.describe(),
+            method,
+            "refused a call: the token is gone"
+        );
+        return Err(denied("none", "the token was revoked or has expired"));
+    };
+    if !t.role.allows(need) {
+        tracing::info!(
+            token = p.name,
+            role = t.role.as_str(),
+            method,
+            "refused a call"
+        );
+        return Err(denied(
+            t.role.as_str(),
+            format!("{method} needs the {} role", need.as_str()),
+        ));
+    }
+    Ok(())
+}
+
+/// How often an open stream's access is checked again.
+const RECHECK: Duration = Duration::from_secs(1);
+
+/// Who a streamed reply goes to, and the role it needs.
+struct Watch {
+    store: PathBuf,
+    principal: Principal,
+    method: String,
+    need: Role,
+}
+
+/// A streamed reply that ends with a refusal once its caller loses access
+/// (#602): the token revoked or expired, the user logged out, removed or
+/// given a lower role. Checked by the clock, not only when there is a
+/// reply to send, so that a quiet stream gives up its place too.
+pub struct Watched<S> {
+    /// `None` once ended: dropping the stream stops what feeds it.
+    inner: Option<S>,
+    watch: Option<Watch>,
+    tick: tokio::time::Interval,
+}
+
+impl<S> Watched<S> {
+    fn new(inner: S, watch: Option<Watch>) -> Self {
+        let mut tick = tokio::time::interval(RECHECK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Watched {
+            inner: Some(inner),
+            watch,
+            tick,
+        }
+    }
+}
+
+impl<S, P, E> Stream for Watched<S>
+where
+    S: Stream<Item = ReplyStreamItem<P, E>> + Unpin,
+{
+    type Item = ReplyStreamItem<P, GuardError<E>>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        if let Some(w) = &this.watch {
+            // Until the next tick is pending, so that it wakes this task.
+            while this.tick.poll_tick(cx).is_ready() {
+                if let Err(e) = still_allowed(&w.store, &w.principal, &w.method, w.need) {
+                    this.inner = None;
+                    return Poll::Ready(Some((Err(GuardError::Denied(e)), vec![])));
+                }
+            }
+        }
+        let item = std::task::ready!(Pin::new(inner).poll_next(cx));
+        if item.is_none() {
+            this.inner = None;
+        }
+        Poll::Ready(item.map(|(r, fds)| (r.map_err(GuardError::Inner), fds)))
     }
 }
 
@@ -236,8 +323,8 @@ where
     where
         Self: 'ser;
     type ReplyStreamParams = S::ReplyStreamParams;
-    type ReplyStreamError = S::ReplyStreamError;
-    type ReplyStream = S::ReplyStream;
+    type ReplyStreamError = GuardError<S::ReplyStreamError>;
+    type ReplyStream = Watched<S::ReplyStream>;
     type ReplyError<'ser>
         = GuardError<S::ReplyError<'ser>>
     where
@@ -258,13 +345,14 @@ where
     > {
         let g = call.method();
         let inner = g.call(call);
-        if let Err(e) = self.check(&g.name) {
-            return (MethodReply::Error(GuardError::Denied(e)), vec![]);
-        }
+        let watch = match self.check(&g.name) {
+            Ok(w) => w,
+            Err(e) => return (MethodReply::Error(GuardError::Denied(e)), vec![]),
+        };
         let (reply, fds) = self.inner.handle(inner, peer_info, fds).await;
         let reply = match reply {
             MethodReply::Single(p) => MethodReply::Single(p),
-            MethodReply::Multi(s) => MethodReply::Multi(s),
+            MethodReply::Multi(s) => MethodReply::Multi(Watched::new(s, watch)),
             MethodReply::Error(e) => MethodReply::Error(GuardError::Inner(e)),
             MethodReply::Upgrade(p, u) => MethodReply::Upgrade(p, u),
             // A kind of reply a later zlink adds: refuse the call rather
@@ -631,6 +719,93 @@ mod tests {
                 .unwrap();
             let e = a.history(None).await.unwrap().unwrap_err();
             assert!(e.to_string().contains("revoked"), "{e}");
+        };
+        tokio::select! {
+            () = server => unreachable!(),
+            () = test => {}
+        }
+    }
+
+    /// An open stream ends with a refusal, though nothing is sent on it,
+    /// once its token is revoked or expires, or its user logs out, is
+    /// removed or gets a lower role (#602). One with access goes on.
+    #[tokio::test(flavor = "current_thread")]
+    async fn open_streams_end_with_their_access() {
+        use futures_util::{FutureExt, StreamExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (core, f) = firewall(dir.path());
+        let token = |name: &str| {
+            let mut c = core.lock().unwrap();
+            c.token_create(name, Role::Viewer, None).unwrap().0
+        };
+        let (kept, revoked, expired) = (token("kept"), token("revoked"), token("expired"));
+        let server = serve(dir.path(), f);
+        let test = async {
+            let mut root = connect(dir.path(), "root.sock").await;
+            let mut sessions = vec![];
+            for u in ["out", "removed", "lowered"] {
+                root.set_user(u, "viewer", NOT_A_PASSWORD)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut c = connect(dir.path(), "api.sock").await;
+                sessions.push(c.login(u, "not a password").await.unwrap().unwrap().token);
+            }
+            let mut conns = vec![];
+            for t in [&kept, &revoked, &expired].into_iter().chain(&sessions) {
+                let mut c = connect(dir.path(), "api.sock").await;
+                c.bind(t).await.unwrap().unwrap();
+                conns.push(c);
+            }
+            let mut streams = vec![];
+            for c in &mut conns {
+                let mut s = Box::pin(c.subscribe().await.unwrap());
+                s.next().await.unwrap().unwrap().unwrap();
+                streams.push(s);
+            }
+            tokio::time::sleep(RECHECK * 2).await;
+            for s in &mut streams {
+                assert!(s.next().now_or_never().is_none(), "ended with its access");
+            }
+
+            root.revoke_token("revoked").await.unwrap().unwrap();
+            let path = dir.path().join("tokens.json");
+            let mut all: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            for t in all.as_array_mut().unwrap() {
+                if t["name"] == "expired" {
+                    t["expires"] = json!(1);
+                }
+            }
+            std::fs::write(&path, all.to_string()).unwrap();
+            let mut c = connect(dir.path(), "api.sock").await;
+            c.bind(&sessions[0]).await.unwrap().unwrap();
+            c.logout().await.unwrap().unwrap();
+            root.remove_user("removed").await.unwrap().unwrap();
+            root.set_user("lowered", "monitor", NOT_A_PASSWORD)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let mut streams = streams.into_iter();
+            let mut kept = streams.next().unwrap();
+            for (mut s, who) in streams.zip(["revoked", "expired", "out", "removed", "lowered"]) {
+                let e = tokio::time::timeout(RECHECK * 3, async {
+                    loop {
+                        // What came before the check, such as events.
+                        if let Err(e) = s.next().await.expect(who).unwrap() {
+                            break e;
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{who}: still open"));
+                assert_eq!(role_of(e), "none", "{who}");
+            }
+            tokio::time::sleep(RECHECK * 2).await;
+            while let Some(r) = kept.next().now_or_never() {
+                r.expect("still open").unwrap().unwrap();
+            }
         };
         tokio::select! {
             () = server => unreachable!(),

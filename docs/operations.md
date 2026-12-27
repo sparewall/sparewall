@@ -244,7 +244,8 @@ SPAREWALL_TOKEN=$(cat ci.token) sparewall set networks.users.mtu=1400
 A refused call exits with code 6. Changes made with a token are
 recorded as `token <name>` in the history and in the journal. Revoking
 a token, or its expiry, takes effect at once, also on connections
-already bound to it. From another machine, point a context's
+already bound to it. A stream already open, such as `sparewall logs -f`
+or a capture, ends within a second or two (#602). From another machine, point a context's
 `remote_command` at the restricted socket and keep the token on your
 side: `sparewall bridge --socket /run/sparewall-api/org.sparewall.Api`
 runs without `sudo`.
@@ -290,7 +291,8 @@ sparewall user remove alice
 Only the password's SHA-512 crypt hash leaves your machine. Users are
 cluster secrets, so the peer and the encrypted backup have them too. A
 login opens a session of 12 hours on the node that took it. Changing a
-user's password or role, or removing it, ends its sessions at once.
+user's password or role, or removing it, ends its sessions at once,
+and streams already open within a second or two.
 After five failed logins, a user's logins are refused for 15 minutes
 (attempts made at once count before any is checked). Attempts with
 names that are not users are counted apart, so they cannot lock a user
