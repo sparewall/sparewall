@@ -104,7 +104,9 @@ key reveals nothing, even to a quantum computer.
   while the tunnel works, sync stays held, and `sync-pq` says why;
   `cluster.sync_post_quantum: false` turns the hold off with the rest. A
   peer on a release without Rosenpass (0.11 or earlier) is sent to as
-  before.
+  before. A peer on 0.12.0 to 0.14.1 still sends its own secrets as soon
+  as it has a key, so upgrade both nodes before you rebuild or pair one
+  again.
 - **Turning it off:** `cluster.sync_post_quantum: false`. Validation warns
   that the tunnel then relies on X25519 alone.
 

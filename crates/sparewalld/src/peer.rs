@@ -938,8 +938,15 @@ async fn sync_once(
                 // older one would store an empty secret.
                 let tombstones = h.protocol >= 4;
                 if status.held.is_none()
-                    && let Err(e) =
-                        send_secrets(core, events, link, tombstones, &mut status.secrets_sent).await
+                    && let Err(e) = send_secrets(
+                        core,
+                        events,
+                        link,
+                        (doc.as_ref(), reads),
+                        tombstones,
+                        &mut status.secrets_sent,
+                    )
+                    .await
                 {
                     tracing::warn!(peer, error = %e, "sending secrets to the peer failed");
                     status.last_error = Some(e);
@@ -983,7 +990,16 @@ async fn sync_once(
                     && status.held.is_none()
                     && pending.is_none()
                     && !h.pending
-                    && let Err(e) = push_missing(core, events, link, &local, &pv, gated).await
+                    && let Err(e) = push_missing(
+                        core,
+                        events,
+                        link,
+                        (doc.as_ref(), reads),
+                        &local,
+                        &pv,
+                        gated,
+                    )
+                    .await
                 {
                     tracing::warn!(peer, error = %e, "push to peer failed: {e}");
                     status.last_error = Some(e);
@@ -993,12 +1009,22 @@ async fn sync_once(
                 // which runs nothing new, so the next change is pushed
                 // rather than reported as divergence (#101).
                 if state == SyncState::InSync
+                    && status.held.is_none()
                     && pending.is_none()
                     && doubt.is_none()
                     && !h.pending
                     && adopt_peer_base(&local, &pv)
                 {
-                    match adopt_common_base(core, events, link, pv.active, &local.desired).await {
+                    match adopt_common_base(
+                        core,
+                        events,
+                        link,
+                        (doc.as_ref(), reads),
+                        pv.active,
+                        &local.desired,
+                    )
+                    .await
+                    {
                         Ok(true) => tracing::info!(
                             id = pv.active,
                             peer,
@@ -1076,11 +1102,16 @@ async fn sync_once(
     Ok(())
 }
 
+/// The document a sync pass began with, and the schema revision the peer
+/// reads, for [`still_clear`].
+type Seen<'a> = (Option<&'a sparewall_config::Document>, u32);
+
 /// Deliver cluster secrets whose versions the peer has not had from us.
 async fn send_secrets(
     core: &Core,
     events: &broadcast::Sender<Value>,
     link: Link,
+    seen: Seen<'_>,
     tombstones: bool,
     sent: &mut Vec<(String, u64, bool)>,
 ) -> Result<(), String> {
@@ -1113,6 +1144,7 @@ async fn send_secrets(
         })
         .collect();
     let mut conn = connect(link).await?;
+    still_clear(core, events, seen.0, seen.1).await?;
     bounded("put secrets", CALL_TIMEOUT, conn.put_secrets(secrets)).await?;
     *sent = now;
     Ok(())
@@ -1175,6 +1207,47 @@ fn refuse_held(
     }
 }
 
+/// Whether both documents have the same peer at the other end of `node`'s
+/// sync tunnel, and the same own key.
+fn same_tunnel(
+    a: Option<&sparewall_config::Document>,
+    b: Option<&sparewall_config::Document>,
+    node: &str,
+) -> bool {
+    let ends = |d: Option<&sparewall_config::Document>| {
+        let d = d?;
+        Some((
+            d.cluster.sync_keys.get(node)?.clone(),
+            sparewall_render::networkd::sync_peer(d, node)?,
+        ))
+    };
+    ends(a) == ends(b)
+}
+
+/// Right before something goes to the peer or is asked of it: that the
+/// pair is still the one `seen` when this began, and nothing is held for
+/// it. The peer may have been replaced since, at the same address, and
+/// what was decided then was about the old one (#601).
+async fn still_clear(
+    core: &Core,
+    events: &broadcast::Sender<Value>,
+    seen: Option<&sparewall_config::Document>,
+    reads: u32,
+) -> Result<(), String> {
+    let (live, node) = with_core_raw(core, events, |c| {
+        Ok((c.live_document()?, c.node().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !same_tunnel(live.as_ref(), seen, &node) {
+        return Err("the sync tunnel changed meanwhile: trying again".into());
+    }
+    match live.and_then(|d| crate::rosenpass::hold(&d, &node, reads)) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
+
 async fn hello(link: Link, node: &str) -> Result<HelloReply, String> {
     let mut conn = connect(link).await?;
     let r = tokio::time::timeout(Duration::from_secs(5), conn.hello(node, PEER_PROTOCOL))
@@ -1188,6 +1261,7 @@ async fn push_missing(
     core: &Core,
     events: &broadcast::Sender<Value>,
     link: Link,
+    seen: Seen<'_>,
     local: &NodeView,
     peer: &NodeView,
     gated: bool,
@@ -1205,6 +1279,7 @@ async fn push_missing(
         })
         .await
         .map_err(|e| e.to_string())?;
+        still_clear(core, events, seen.0, seen.1).await?;
         tracing::info!(id, peer = %peer.node, "pushing generation to the peer");
         let activate = (Some(id) != last).then_some(false);
         let gate = (gated && Some(id) == last).then_some(true);
@@ -1252,9 +1327,10 @@ pub async fn push_first(
     events: &broadcast::Sender<Value>,
     id: u64,
 ) -> Result<PushFirst, String> {
-    let (doc, node, g, config) = with_core_raw(core, events, move |c| {
+    let (doc, live, node, g, config) = with_core_raw(core, events, move |c| {
         Ok((
             c.active_document()?,
+            c.live_document()?,
             c.node().to_string(),
             c.generation(id)?,
             c.document_value(id)?,
@@ -1277,6 +1353,7 @@ pub async fn push_first(
     }
     tracing::info!(id, peer = %name, "pushing a sync-link change to the peer first");
     let mut conn = connect(link).await?;
+    still_clear(core, events, live.as_ref(), reads_of(&h)).await?;
     let reply = tokio::time::timeout(
         PUSH_FIRST_REPLY,
         conn.push(&to_peer(&g), &config, None, None, Some(true)),
@@ -1296,8 +1373,12 @@ pub async fn take_from_peer(
     core: &Core,
     events: &broadcast::Sender<Value>,
 ) -> Result<Generation, String> {
-    let (doc, node) = with_core_raw(core, events, |c| {
-        Ok((c.active_document()?, c.node().to_string()))
+    let (doc, live, node) = with_core_raw(core, events, |c| {
+        Ok((
+            c.active_document()?,
+            c.live_document()?,
+            c.node().to_string(),
+        ))
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -1306,8 +1387,10 @@ pub async fn take_from_peer(
         .and_then(|d| tunnel_addrs(d, &node))
         .ok_or("this node is not paired")?;
     let link = Link { own, peer };
-    refuse_held(doc.as_ref(), &node, &hello(link, &node).await?)?;
+    let h = hello(link, &node).await?;
+    refuse_held(doc.as_ref(), &node, &h)?;
     let mut conn = connect(link).await?;
+    still_clear(core, events, live.as_ref(), reads_of(&h)).await?;
     let f = bounded("fetch", CALL_TIMEOUT, conn.fetch(None)).await?;
     let g = from_peer(&f.generation);
     let g2 = g.clone();
@@ -1329,10 +1412,12 @@ async fn adopt_common_base(
     core: &Core,
     events: &broadcast::Sender<Value>,
     link: Link,
+    seen: Seen<'_>,
     id: u64,
     hash: &str,
 ) -> Result<bool, String> {
     let mut conn = connect(link).await?;
+    still_clear(core, events, seen.0, seen.1).await?;
     let f = bounded("fetch", CALL_TIMEOUT, conn.fetch(Some(id as i64))).await?;
     let g = from_peer(&f.generation);
     if g.id != id || g.hash != hash {
@@ -1355,8 +1440,13 @@ pub async fn give_to_peer(
     core: &Core,
     events: &broadcast::Sender<Value>,
 ) -> Result<Generation, String> {
-    let (doc, node, active) = with_core_raw(core, events, |c| {
-        Ok((c.active_document()?, c.node().to_string(), c.active()?))
+    let (doc, live, node, active) = with_core_raw(core, events, |c| {
+        Ok((
+            c.active_document()?,
+            c.live_document()?,
+            c.node().to_string(),
+            c.active()?,
+        ))
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -1374,6 +1464,7 @@ pub async fn give_to_peer(
     refuse_held(doc.as_ref(), &node, &h)?;
     let gated = h.protocol >= 2;
     let mut conn = connect(link).await?;
+    still_clear(core, events, live.as_ref(), reads_of(&h)).await?;
     bounded(
         "push",
         PUSH_TIMEOUT,
@@ -1418,6 +1509,25 @@ fn standby_only(role: Option<&str>, staged: Option<&str>) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #601: a peer replaced at the same address isn't the one that a
+    /// sync pass began with.
+    #[test]
+    fn a_replaced_peer_is_another_tunnel() {
+        let doc = |k1: &str, k2: &str| {
+            let mut d = crate::rosenpass::tests::paired(serde_json::json!({}));
+            d.cluster.sync_keys = [("fw1", k1), ("fw2", k2)]
+                .map(|(n, k)| (n.to_string(), k.to_string()))
+                .into();
+            d
+        };
+        let d = doc("a", "b");
+        assert!(sparewall_render::networkd::sync_peer(&d, "fw1").is_some());
+        assert!(same_tunnel(Some(&d), Some(&d), "fw1"));
+        assert!(!same_tunnel(Some(&doc("a", "c")), Some(&d), "fw1"));
+        assert!(!same_tunnel(Some(&doc("c", "b")), Some(&d), "fw1"));
+        assert!(!same_tunnel(None, Some(&d), "fw1"));
+    }
 
     /// #454, review of #458: the peer stages and reboots only as BACKUP,
     /// and checks again after staging.

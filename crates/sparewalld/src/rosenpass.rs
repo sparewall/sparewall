@@ -52,10 +52,11 @@ use sha2::{Digest, Sha256};
 use sparewall_api::RosenpassKeyReply;
 use sparewall_config::Document;
 use sparewall_config::topology::SYNC_TUNNEL_IFACE;
+use sparewall_core::linux::forget_proof;
 use sparewall_core::{Check, Level};
 use sparewall_render::rosenpass::{
     OWN_PUBLIC_KEY, PEER_DIR, PEER_KEY, PUBLISHED, STATE_DIR, STATE_IGNORED, STATE_PEER_FOR,
-    STATE_PEER_KEY, STATE_PROVED, STATE_PSK, UNIT, is_key, kept_psk,
+    STATE_PEER_KEY, STATE_PROVED, STATE_PSK, UNIT, WAITING, is_key, kept_psk,
 };
 use sparewall_render::{SYNC_PSK_RUNTIME, ZERO_KEY};
 use tokio::sync::broadcast;
@@ -134,7 +135,7 @@ fn hold_for(
     if kept
         .and_then(|k| kept_psk(k, peer_sync_key))
         .is_some_and(|k| k != ZERO_KEY)
-        && proved.is_some_and(|p| p.trim() == peer_sync_key)
+        && proved.and_then(|p| session_of(p, peer_sync_key)) == Some(Session::Proved)
     {
         return None;
     }
@@ -177,11 +178,8 @@ struct State {
     fell_back: bool,
     /// Whether the tunnel works with the key Rosenpass exchanged last.
     proof: Proof,
-    /// The peer was put back on the tunnel with a key from Rosenpass, so
-    /// that every handshake since has used one ([`rejoin`]).
-    rejoined: bool,
-    /// The peer as it was on the tunnel, to put it back if that failed.
-    peer_args: Option<Vec<String>>,
+    /// When the tunnel's session was restarted without a record of it.
+    unrecorded: Option<Instant>,
 }
 
 /// Whether a handshake has used the last key, and what was done about it
@@ -294,7 +292,6 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             if let Err(e) = forget_proof(state_dir) {
                 return cannot_reset(&e);
             }
-            st.rejoined = false;
             let _ = std::fs::remove_file(state_dir.join(STATE_PSK));
             match install(&peer_sync_key, ZERO_KEY).await {
                 Ok(()) => st.installed = Some((ZERO_KEY.into(), SystemTime::now())),
@@ -315,8 +312,13 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
     // the new peer's public key; and the key it published last, agreed
     // with the old peer, is never installed.
     if st.for_peer.as_deref() != Some(peer_sync_key.as_str()) {
-        let kept_for = std::fs::read_to_string(state_dir.join(STATE_PEER_FOR)).unwrap_or_default();
-        let kept = std::fs::read_to_string(state_dir.join(STATE_PSK)).unwrap_or_default();
+        // A read that fails isn't a key that's gone: change nothing until
+        // it works.
+        let read = |f| read_state(&state_dir.join(f));
+        let (kept_for, kept) = match read(STATE_PEER_FOR).and_then(|f| Ok((f, read(STATE_PSK)?))) {
+            Ok(k) => k,
+            Err(e) => return unreadable_key(&e),
+        };
         let replaced = st.for_peer.is_some()
             || (!kept_for.trim().is_empty() && kept_for.trim() != peer_sync_key)
             || (!kept.trim().is_empty() && kept_psk(&kept, &peer_sync_key).is_none());
@@ -338,7 +340,10 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
         // What the tunnel holds now: the kept key, which the coordinator
         // installed when it wrote the netdev, or zeros. Set it live too,
         // in case the netdev predates the key file (an upgrade from 0.11).
-        let kept = std::fs::read_to_string(state_dir.join(STATE_PSK)).unwrap_or_default();
+        let kept = match read(STATE_PSK) {
+            Ok(k) => k,
+            Err(e) => return unreadable_key(&e),
+        };
         let (psk, when) = match kept_psk(&kept, &peer_sync_key) {
             Some(k) => (
                 k.to_string(),
@@ -348,13 +353,16 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             ),
             None => (ZERO_KEY.to_string(), SystemTime::UNIX_EPOCH),
         };
+        if psk == ZERO_KEY
+            && let Err(e) = forget_proof(state_dir)
+        {
+            return cannot_reset(&e);
+        }
         if let Err(e) = install(&peer_sync_key, &psk).await {
             tracing::warn!(error = %e, "cannot put the kept post-quantum key on the sync tunnel");
         }
         st.installed = Some((psk, when));
         st.proof = Proof::default();
-        st.rejoined = false;
-        st.peer_args = None;
         st.for_peer = Some(peer_sync_key.clone());
         st.asked = None;
     }
@@ -420,7 +428,7 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
                 if let Err(e) = forget_proof(state_dir) {
                     return cannot_reset(&e);
                 }
-                st.rejoined = false;
+                st.unrecorded = None;
             }
             match keep_psk(state_dir, &peer_sync_key, psk) {
                 Ok(()) => match install(&peer_sync_key, psk).await {
@@ -446,40 +454,60 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
         }
     }
 
+    // The key file, rewritten with each netdev, holds another when the
+    // coordinator couldn't tell which to use: put the right one back.
+    if let Some((psk, _)) = &st.installed
+        && std::fs::read_to_string(SYNC_PSK_RUNTIME).is_ok_and(|t| t.trim() != psk)
+    {
+        if psk == ZERO_KEY
+            && let Err(e) = forget_proof(state_dir)
+        {
+            return cannot_reset(&e);
+        }
+        if let Err(e) = install(&peer_sync_key, psk).await {
+            tracing::warn!(error = %e, "cannot put the sync tunnel's key back");
+        }
+    }
+
     // Whether the tunnel's sessions use a key from Rosenpass (#601).
-    let mut protected = is_proved(state_dir, &peer_sync_key);
-    if !protected && let Some((psk, _)) = st.installed.clone().filter(|(k, _)| k != ZERO_KEY) {
-        if !st.rejoined {
-            match rejoin(&peer_sync_key, &psk, &mut st.peer_args).await {
+    let mut protected = false;
+    if let Some((psk, _)) = st.installed.clone().filter(|(k, _)| k != ZERO_KEY) {
+        match proof_of(state_dir, &peer_sync_key) {
+            Some(Session::Proved) => protected = true,
+            Some(Session::Waiting) => {
+                if handshake_age(&peer_sync_key)
+                    .await
+                    .is_some_and(|a| a != Duration::MAX)
+                {
+                    match keep_proof(state_dir, &peer_sync_key, Session::Proved) {
+                        Ok(()) => {
+                            tracing::info!(peer, "{PROTECTED}");
+                            protected = true;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "cannot record that the sync tunnel uses its post-quantum key")
+                        }
+                    }
+                }
+            }
+            // Not each round, if it can't be recorded.
+            None if st.unrecorded.is_some_and(|t| t.elapsed() < REASK) => {}
+            None => match rejoin(doc, node, &psk).await {
                 Ok(true) => {
-                    st.rejoined = true;
                     // If the peer holds another key, this ends in a fresh
                     // exchange.
                     st.proof.new_key(Instant::now());
+                    if let Err(e) = keep_proof(state_dir, &peer_sync_key, Session::Waiting) {
+                        tracing::warn!(error = %e, "cannot record that the sync tunnel's session was restarted");
+                        st.unrecorded = Some(Instant::now());
+                    }
                 }
                 // No tunnel yet.
                 Ok(false) => {}
                 Err(e) => {
                     tracing::warn!(peer, error = %e, "cannot restart the sync tunnel's session with its post-quantum key")
                 }
-            }
-        } else if handshake_age(&peer_sync_key)
-            .await
-            .is_some_and(|a| a != Duration::MAX)
-        {
-            match write_private(
-                &state_dir.join(STATE_PROVED),
-                format!("{peer_sync_key}\n").as_bytes(),
-                0o600,
-            ) {
-                Ok(()) => {
-                    tracing::info!(peer, "{PROTECTED}");
-                    protected = true;
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "cannot record that the sync tunnel uses its post-quantum key")
-                }
-            }
+            },
         }
     }
 
@@ -520,7 +548,6 @@ async fn round(doc: &Document, node: &str, state_dir: &Path, st: &mut State) -> 
             return cannot_reset(&e);
         }
         protected = false;
-        st.rejoined = false;
         let _ = std::fs::remove_file(state_dir.join(STATE_PSK));
         match install(&peer_sync_key, ZERO_KEY).await {
             Ok(()) => {
@@ -699,20 +726,58 @@ fn unreadable_marker(e: &std::io::Error) -> Vec<Check> {
 /// What the journal says once a handshake has used a key from Rosenpass.
 const PROTECTED: &str = "the sync tunnel is protected by its post-quantum key";
 
-/// Whether a handshake with the peer has used a key from Rosenpass, and
-/// the tunnel has had one ever since.
-fn is_proved(dir: &Path, peer_sync_key: &str) -> bool {
-    std::fs::read_to_string(dir.join(STATE_PROVED)).is_ok_and(|p| p.trim() == peer_sync_key)
+/// How the tunnel's sessions with the peer stand (#601), as
+/// [`STATE_PROVED`] has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Session {
+    /// Restarted with a key from Rosenpass, so the next handshake uses one.
+    Waiting,
+    /// A handshake used one, and the tunnel has had one ever since.
+    Proved,
 }
 
-/// Before the tunnel goes back to "none", or gets a key after it: a proof
-/// left behind would let secrets out too early.
-fn forget_proof(dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(dir.join(STATE_PROVED)) {
-        Ok(()) => std::fs::File::open(dir)?.sync_all(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+fn session_of(state: &str, peer_sync_key: &str) -> Option<Session> {
+    match state.trim().strip_prefix(peer_sync_key)?.trim() {
+        "" => Some(Session::Proved),
+        WAITING => Some(Session::Waiting),
+        _ => None,
     }
+}
+
+fn proof_of(dir: &Path, peer_sync_key: &str) -> Option<Session> {
+    session_of(
+        &std::fs::read_to_string(dir.join(STATE_PROVED)).ok()?,
+        peer_sync_key,
+    )
+}
+
+fn keep_proof(dir: &Path, peer_sync_key: &str, s: Session) -> std::io::Result<()> {
+    let text = match s {
+        Session::Waiting => format!("{peer_sync_key} {WAITING}\n"),
+        Session::Proved => format!("{peer_sync_key}\n"),
+    };
+    write_private(&dir.join(STATE_PROVED), text.as_bytes(), 0o600)
+}
+
+/// A state file's text: empty if there's none.
+fn read_state(p: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        r => r,
+    }
+}
+
+/// Health while the kept key can't be read: the tunnel is left alone.
+fn unreadable_key(e: &std::io::Error) -> Vec<Check> {
+    tracing::warn!(error = %e, "cannot read the sync tunnel's kept post-quantum key; trying again");
+    vec![Check::new(
+        CHECK,
+        Level::Degraded,
+        format!(
+            "cannot read the sync tunnel's kept post-quantum key ({e}) under {STATE_DIR}: \
+             the tunnel is left as it is until that works"
+        ),
+    )]
 }
 
 /// Whether the marker names `psk`. No marker names nothing; one that
@@ -802,41 +867,42 @@ async fn install(peer_sync_key: &str, psk: &str) -> Result<(), String> {
     }
 }
 
-/// Take the peer off the tunnel and put it back as it was, with `psk`
-/// (#601). A new preshared key leaves the session in progress alone, but
-/// this ends it, along with any handshake under way, and clears the time
-/// of the last handshake: one after this used a key from Rosenpass, as
-/// every key installed since is one. `args` keeps the peer's settings, to
-/// put it back on a later try if this one fails. False without a tunnel.
-async fn rejoin(
-    peer_sync_key: &str,
-    psk: &str,
-    args: &mut Option<Vec<String>>,
-) -> Result<bool, String> {
-    // Live and in the key file, which `wg set` reads below.
-    install(peer_sync_key, psk).await?;
+/// Take the peer off the tunnel and put it back with `psk` (#601). A new
+/// preshared key leaves the session in progress alone, but this ends it,
+/// along with any handshake under way, and clears the time of the last
+/// handshake: one after this used a key from Rosenpass, as every key
+/// installed since is one. The peer's settings are the document's, so a
+/// try after one that failed halfway, or was cut off, puts it back whole.
+/// False without a tunnel, or if it's another peer's by now.
+async fn rejoin(doc: &Document, node: &str, psk: &str) -> Result<bool, String> {
+    let peer = sparewall_render::networkd::sync_peer(doc, node).ok_or("no peer")?;
     if !Path::new("/sys/class/net").join(SYNC_TUNNEL_IFACE).exists() {
         return Ok(false);
     }
-    let dump = tokio::process::Command::new("wg")
-        .args(["show", SYNC_TUNNEL_IFACE, "dump"])
+    // Replaced since this round began: adding the old one would take the
+    // tunnel's address from the new one. None at all is ours, lost by a
+    // try that failed halfway.
+    let out = tokio::process::Command::new("wg")
+        .args(["show", SYNC_TUNNEL_IFACE, "peers"])
         .output()
         .await
         .map_err(|e| format!("wg: {e}"))?;
-    if !dump.status.success() {
+    if !out.status.success() {
         return Err(format!(
             "wg show: {}",
-            String::from_utf8_lossy(&dump.stderr).trim()
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    if let Some(a) = rejoin_args(&String::from_utf8_lossy(&dump.stdout), peer_sync_key) {
-        *args = Some(a);
+    if String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|k| k.trim() != peer.key)
+    {
+        return Ok(false);
     }
-    let Some(a) = args.as_ref() else {
-        return Err("the peer isn't on the tunnel".into());
-    };
+    // Live and in the key file, which `wg set` reads below.
+    install(&peer.key, psk).await?;
     let out = tokio::process::Command::new("wg")
-        .args(a)
+        .args(rejoin_args(&peer))
         .output()
         .await
         .map_err(|e| format!("wg: {e}"))?;
@@ -846,46 +912,31 @@ async fn rejoin(
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    *args = None;
     Ok(true)
 }
 
-/// `wg`'s arguments to remove the peer and add it with the settings it
-/// has in `wg show IFACE dump`: none if it isn't there with an endpoint
-/// and addresses.
-fn rejoin_args(dump: &str, peer_sync_key: &str) -> Option<Vec<String>> {
-    // public-key, preshared-key, endpoint, allowed-ips, latest-handshake,
-    // received, sent, persistent-keepalive
-    let f: Vec<&str> = dump
-        .lines()
-        .skip(1)
-        .map(|l| l.split('\t').collect::<Vec<_>>())
-        .find(|f| f.first() == Some(&peer_sync_key))?;
-    let (endpoint, allowed, keepalive) = (*f.get(2)?, *f.get(3)?, *f.get(7)?);
-    if endpoint == "(none)" || allowed == "(none)" {
-        return None;
-    }
-    Some(
-        [
-            "set",
-            SYNC_TUNNEL_IFACE,
-            "peer",
-            peer_sync_key,
-            "remove",
-            "peer",
-            peer_sync_key,
-            "preshared-key",
-            SYNC_PSK_RUNTIME,
-            "endpoint",
-            endpoint,
-            "allowed-ips",
-            allowed,
-            "persistent-keepalive",
-            keepalive,
-        ]
-        .map(String::from)
-        .to_vec(),
-    )
+/// `wg`'s arguments to remove the peer and add it, in one change.
+fn rejoin_args(p: &sparewall_render::networkd::SyncPeer) -> Vec<String> {
+    let keepalive = p.keepalive.to_string();
+    [
+        "set",
+        SYNC_TUNNEL_IFACE,
+        "peer",
+        &p.key,
+        "remove",
+        "peer",
+        &p.key,
+        "preshared-key",
+        SYNC_PSK_RUNTIME,
+        "endpoint",
+        &p.endpoint,
+        "allowed-ips",
+        &p.allowed_ips,
+        "persistent-keepalive",
+        &keepalive,
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// How long ago the tunnel's last handshake with the peer was: none
@@ -925,7 +976,7 @@ async fn restart_rosenpass(why: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn st(installed: Option<(&str, Duration)>, ask_error: Option<&str>) -> State {
@@ -1069,7 +1120,7 @@ mod tests {
         assert!(p.tried.is_none() && p.key.is_none());
     }
 
-    fn paired(extra: serde_json::Value) -> Document {
+    pub(crate) fn paired(extra: serde_json::Value) -> Document {
         let text = std::fs::read_to_string(format!(
             "{}/../../examples/pair.yaml",
             env!("CARGO_MANIFEST_DIR")
@@ -1100,7 +1151,8 @@ mod tests {
         assert_eq!(hold_for(&d, "fw1", 11, Some(&kept)), None);
         // The key is there, but no handshake has used it (#601), or only
         // one with fw2's old sync key: held.
-        for p in [None, Some(K1), Some("")] {
+        let waiting = format!("{K2} {WAITING}\n");
+        for p in [None, Some(K1), Some(""), Some(waiting.as_str())] {
             let why = super::hold_for(&d, "fw1", 11, Some(&kept), p).unwrap();
             assert!(why.contains("isn't protected"), "{why}");
         }
@@ -1130,32 +1182,52 @@ mod tests {
     #[test]
     fn a_proof_is_the_peers_until_forgotten() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!is_proved(dir.path(), K2));
-        forget_proof(dir.path()).unwrap();
-        write_private(&dir.path().join(STATE_PROVED), K2.as_bytes(), 0o600).unwrap();
-        assert!(is_proved(dir.path(), K2));
-        assert!(!is_proved(dir.path(), K1));
-        forget_proof(dir.path()).unwrap();
-        assert!(!is_proved(dir.path(), K2));
+        let d = dir.path();
+        assert_eq!(proof_of(d, K2), None);
+        forget_proof(d).unwrap();
+        for s in [Session::Waiting, Session::Proved] {
+            keep_proof(d, K2, s).unwrap();
+            assert_eq!(proof_of(d, K2), Some(s));
+            assert_eq!(proof_of(d, K1), None);
+        }
+        forget_proof(d).unwrap();
+        assert_eq!(proof_of(d, K2), None);
+        assert_eq!(session_of(&format!("{K2} else"), K2), None);
+    }
+
+    /// A kept key that can't be read isn't one that's gone: nothing on
+    /// the tunnel changes, and what was proved still holds (#601).
+    #[tokio::test]
+    async fn an_unreadable_key_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = paired(serde_json::json!({}));
+        keep_proof(dir.path(), K2, Session::Proved).unwrap();
+        std::fs::create_dir(dir.path().join(STATE_PSK)).unwrap();
+        let mut st = State::default();
+        let c = round(&d, "fw1", dir.path(), &mut st).await;
+        assert_eq!(c[0].level, Level::Degraded, "{c:?}");
+        assert!(c[0].message.contains("cannot read"), "{c:?}");
+        assert!(st.installed.is_none() && st.for_peer.is_none());
+        assert_eq!(proof_of(dir.path(), K2), Some(Session::Proved));
     }
 
     #[test]
-    fn the_peer_goes_back_as_it_was() {
-        let dump = format!(
-            "priv\tpub\t51871\toff\n\
-             {K1}\t(none)\t10.0.0.9:51871\t10.255.0.9/32\t0\t0\t0\toff\n\
-             {K2}\t{K}\t10.0.0.2:51871\t10.255.0.2/32\t1798383272\t436\t528\t5\n"
-        );
+    fn the_peer_goes_back_as_the_document_has_it() {
+        let d = paired(serde_json::json!({}));
+        let p = sparewall_render::networkd::sync_peer(&d, "fw1").unwrap();
+        assert_eq!(p.key, K2);
         assert_eq!(
-            rejoin_args(&dump, K2).unwrap().join(" "),
+            rejoin_args(&p).join(" "),
             format!(
                 "set {SYNC_TUNNEL_IFACE} peer {K2} remove peer {K2} preshared-key {SYNC_PSK_RUNTIME} \
-                 endpoint 10.0.0.2:51871 allowed-ips 10.255.0.2/32 persistent-keepalive 5"
+                 endpoint {} allowed-ips {} persistent-keepalive 5",
+                p.endpoint, p.allowed_ips
             )
         );
-        assert_eq!(rejoin_args("priv\tpub\t51871\toff\n", K2), None);
-        let bare = format!("priv\tpub\t1\toff\n{K2}\t(none)\t(none)\t(none)\t0\t0\t0\toff\n");
-        assert_eq!(rejoin_args(&bare, K2), None);
+        assert!(
+            p.endpoint.ends_with(":51871") && p.allowed_ips.ends_with("/32"),
+            "{p:?}"
+        );
     }
 
     #[test]
