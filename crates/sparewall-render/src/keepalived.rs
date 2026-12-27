@@ -39,12 +39,12 @@ pub const YIELD_SCRIPT: &str = "/usr/libexec/keepalived/sparewall-yield";
 /// cannot leave the node in FAULT.
 pub const YIELD_FILE: &str = "/run/sparewall/failover-yield";
 pub const YIELD_MAX_S: u64 = 120;
-/// How long the scripts that only look for a file may take. A single
-/// failure moves the gateway addresses, and keepalived counts a script
-/// that is too slow as failed, after one interval unless told otherwise:
-/// on a node busy with a download, starting it can take that long (#613).
-/// One that does find its file fails at once.
-const ASK_TIMEOUT_S: u64 = 10;
+/// How long [`YIELD_SCRIPT`] may take. A single failure moves the gateway
+/// addresses, and keepalived counts a script that is too slow as failed,
+/// after one interval unless told otherwise: on a node busy with a
+/// download, starting it can take that long (#613). With a request to
+/// yield there, it fails at once.
+const YIELD_TIMEOUT_S: u64 = 10;
 pub const SYNC_GROUP: &str = "SPAREWALL";
 pub const DEFAULT_PRIORITY: [u8; 2] = [150, 100];
 
@@ -111,7 +111,7 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) {
     writeln!(
         s,
         "vrrp_script sparewall_yield {{\n    script \"{YIELD_SCRIPT}\"\n    \
-         interval 1\n    timeout {ASK_TIMEOUT_S}\n    fall 1\n    rise 1\n}}\n"
+         interval 1\n    timeout {YIELD_TIMEOUT_S}\n    fall 1\n    rise 1\n}}\n"
     )
     .unwrap();
     let hold = doc.cluster.hold;
@@ -119,7 +119,7 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) {
         writeln!(
             s,
             "vrrp_script sparewall_held {{\n    script \"{HELD_SCRIPT}\"\n    \
-             interval 2\n    timeout {ASK_TIMEOUT_S}\n    fall 1\n    rise 1\n}}\n"
+             interval 2\n    fall 1\n    rise 1\n}}\n"
         )
         .unwrap();
     }

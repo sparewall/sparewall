@@ -154,8 +154,9 @@ t=$(at fw1 'date +%s')
 sleep 12
 at fw1 'pgrep -f "[s]parewall-yield" >/dev/null || { sleep 1; pgrep -f "[s]parewall-yield" >/dev/null; }' \
     || fail "the slow check doesn't run"
-moved=$(at fw1 "sudo journalctl -u keepalived --since @$t --no-pager" | grep -E 'timed_out|FAULT' || true)
-at fw1 "sudo umount -l $yield && sudo rm /var/tmp/slow"
+journal=$(at fw1 "sudo journalctl -u keepalived --since @$t --no-pager") || fail "cannot read keepalived's journal"
+at fw1 "sudo umount -l $yield && sudo rm /var/tmp/slow" || fail "cannot put the check back"
+moved=$(grep -E 'timed_out|FAULT' <<<"$journal" || true)
 [ -z "$moved" ] || fail "a slow check moved the gateway addresses: $moved"
 [ "$(at fw1 'sudo sparewall status -o json' | jq -r .role)" = MASTER ] || fail "fw1 is no longer the master"
 
