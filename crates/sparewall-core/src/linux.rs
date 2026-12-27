@@ -18,6 +18,45 @@ use crate::hostop::HostOp;
 use crate::store::write_atomic;
 use crate::system::{CLOCK_WAIT, Files, System};
 
+/// The preshared key for a sync tunnel to the peer whose sync key is
+/// `peer`: the one kept, or zeros, WireGuard's "none", if there is none
+/// for it. Zeros end what a handshake proved (#601), so that goes first. If the
+/// kept key can't be read, or the proof can't be removed, a random key:
+/// the tunnel then stays down until sparewalld puts the right one on,
+/// rather than running without one while it's taken to have one.
+fn sync_psk(state: &Path, peer: &str) -> Result<String, Error> {
+    use sparewall_render::rosenpass::{STATE_PSK, kept_psk};
+    let why = match fs::read_to_string(state.join(STATE_PSK)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => e,
+        kept => match kept
+            .ok()
+            .and_then(|k| kept_psk(&k, peer).map(str::to_string))
+        {
+            Some(psk) => return Ok(psk),
+            None => match forget_proof(state) {
+                Ok(()) => return Ok(sparewall_render::ZERO_KEY.to_string()),
+                Err(e) => e,
+            },
+        },
+    };
+    tracing::warn!(error = %why, "cannot tell the sync tunnel's post-quantum key: the tunnel stays down until it's known");
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).map_err(|e| Error::Internal(format!("getrandom: {e}")))?;
+    use base64::Engine;
+    Ok(base64::engine::general_purpose::STANDARD.encode(key))
+}
+
+/// Forget that a handshake used a key from Rosenpass, before the sync
+/// tunnel can run without one (#601): left behind, that would let secrets
+/// cross it unprotected.
+pub fn forget_proof(state: &Path) -> std::io::Result<()> {
+    match fs::remove_file(state.join(sparewall_render::rosenpass::STATE_PROVED)) {
+        Ok(()) => fs::File::open(state)?.sync_all(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 pub struct Linux {
     /// Where networkd reads runtime configuration.
     pub network_dir: PathBuf,
@@ -868,19 +907,20 @@ impl System for Linux {
             .values()
             .find(|c| c.contains(sparewall_render::SYNC_PSK_RUNTIME))
         {
-            use sparewall_render::rosenpass::{STATE_PSK, kept_psk};
             let peer = nd
                 .lines()
                 .find_map(|l| l.strip_prefix("PublicKey="))
                 .unwrap_or_default();
-            let kept = fs::read_to_string(self.rosenpass_state.join(STATE_PSK)).unwrap_or_default();
-            let psk = kept_psk(&kept, peer).unwrap_or(sparewall_render::ZERO_KEY);
+            let psk = sync_psk(&self.rosenpass_state, peer)?;
             let name = std::path::Path::new(sparewall_render::SYNC_PSK_RUNTIME)
                 .file_name()
                 .expect("file name")
                 .to_string_lossy()
                 .into_owned();
             self.install_key(&name, format!("{psk}\n").as_bytes(), "systemd-network")?;
+        } else if let Err(e) = forget_proof(&self.rosenpass_state) {
+            // A tunnel without a preshared key, or none.
+            tracing::warn!(error = %e, "cannot forget that the sync tunnel used a post-quantum key");
         }
         for (name, content) in new {
             let p = dir.join(name);
@@ -1446,6 +1486,48 @@ impl Linux {
 mod tests {
     /// #542: Kea waiting for the clock at boot isn't a fault; a Kea that
     /// stopped, or doesn't start once the wait is over, is.
+    /// #601: the tunnel never gets zeros while a proof says that it has a
+    /// key, and a kept key that can't be read isn't taken for none.
+    #[test]
+    fn the_sync_tunnel_never_falls_back_to_no_key_silently() {
+        use sparewall_render::ZERO_KEY;
+        use sparewall_render::rosenpass::{STATE_PROVED, STATE_PSK, is_key};
+        const PEER: &str = "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjI=";
+        const K: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWY=";
+        let dir = tempfile::tempdir().unwrap();
+        let (psk, proved) = (dir.path().join(STATE_PSK), dir.path().join(STATE_PROVED));
+        fs::write(&proved, PEER).unwrap();
+        fs::write(&psk, format!("{PEER} {K}\n")).unwrap();
+        assert_eq!(sync_psk(dir.path(), PEER).unwrap(), K);
+        assert!(proved.exists());
+
+        // Unreadable, then readable again: never zeros in between, and what
+        // was proved still holds.
+        fs::remove_file(&psk).unwrap();
+        fs::create_dir(&psk).unwrap();
+        let k = sync_psk(dir.path(), PEER).unwrap();
+        assert!(is_key(&k) && k != ZERO_KEY && k != K, "{k}");
+        assert!(proved.exists());
+        fs::remove_dir(&psk).unwrap();
+        fs::write(&psk, format!("{PEER} {K}\n")).unwrap();
+        assert_eq!(sync_psk(dir.path(), PEER).unwrap(), K);
+
+        // None for this peer, or none at all: zeros, and nothing proved.
+        for kept in [Some(format!("{K} {K}\n")), None] {
+            fs::write(&proved, PEER).unwrap();
+            match kept {
+                Some(t) => fs::write(&psk, t).unwrap(),
+                None => fs::remove_file(&psk).unwrap(),
+            }
+            assert_eq!(sync_psk(dir.path(), PEER).unwrap(), ZERO_KEY);
+            assert!(!proved.exists());
+        }
+
+        // The proof can't be removed: no zeros.
+        fs::create_dir_all(proved.join("x")).unwrap();
+        assert_ne!(sync_psk(dir.path(), PEER).unwrap(), ZERO_KEY);
+    }
+
     #[test]
     fn kea_waits_for_the_clock_only_at_boot() {
         let unit = |state: &str, entered: u64| {

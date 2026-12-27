@@ -510,12 +510,12 @@ wait_for 30 "echoes through fw1 on a new connection" echoes
 count=$(echoes)
 pq_ok() { [ "$(check "$1" sync-pq)" = ok ]; }
 v6_through() { ns users ping -6 -c 1 -W 2 -I "$c6b" 2001:db8:ffff::1 >/dev/null; }
-# What the node's journal says first: the tunnel's post-quantum key, or
-# a cluster secret from the peer (#512). psk-vpna was set on fw1 only, so
+# What the node's journal says first: a handshake that used the tunnel's
+# post-quantum key, or a cluster secret from the peer (#512, #601). psk-vpna was set on fw1 only, so
 # a rebuilt node only ever stores it as the peer's.
 first_of() { # node
     at "$1" 'sudo journalctl -b -u sparewalld -o json' | jq -rn 'first(inputs | select(
-        .MESSAGE == "the sync tunnel has a post-quantum key"
+        .MESSAGE == "the sync tunnel is protected by its post-quantum key"
         or (.MESSAGE == "stored secret" and .F_NAME == "psk-vpna"))) | .MESSAGE'
 }
 rebuild() { # node peer (the master)
@@ -558,12 +558,13 @@ rebuild() { # node peer (the master)
         || fail "the rebuilt $n has its own remote-access key, not the pair's"
     wait_for 120 "$n to hold the lease of $LEASE (Kea's HA)" holds_lease "$n"
     for x in "$n" "$p"; do wait_for 60 "$x's sync-pq ok" pq_ok "$x"; done
-    # Nothing secret crossed before the post-quantum key (#512): the
-    # rebuilt node stored the peer's secret only after its key. (Whether
+    # Nothing secret crossed before the post-quantum key was in use (#512,
+    # #601): the rebuilt node stored the peer's secret only after a
+    # handshake with it. (Whether
     # the peer logs a hold depends on whether Rosenpass keyed the tunnel
     # before the peer's first hello got through.)
-    [ "$(first_of "$n")" = "the sync tunnel has a post-quantum key" ] \
-        || fail "the rebuilt $n stored psk-vpna before the tunnel had a post-quantum key"
+    [ "$(first_of "$n")" = "the sync tunnel is protected by its post-quantum key" ] \
+        || fail "the rebuilt $n stored psk-vpna before the tunnel used its post-quantum key"
 
     # It takes over, connections and all.
     wait_for 120 "the rebuilt $n healthy" healthy "$n"
