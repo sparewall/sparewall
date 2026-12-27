@@ -394,7 +394,7 @@ fn round(
             for f in [STATE_PEER_KEY, STATE_PEER_FOR, STATE_PSK] {
                 let _ = std::fs::remove_file(state_dir.join(f));
             }
-            let _ = std::fs::remove_file(Path::new(PEER_DIR).join(PEER_KEY));
+            let _ = std::fs::remove_file(tunnel.peer_dir().join(PEER_KEY));
             st.restart = Some("the peer's new public key");
         }
         // What the tunnel holds now: the kept key, which the coordinator
@@ -430,7 +430,7 @@ fn round(
     // The peer's public key, where the container reads it.
     let kept_peer_key = std::fs::read(state_dir.join(STATE_PEER_KEY)).ok();
     if let Some(k) = &kept_peer_key {
-        let run = Path::new(PEER_DIR).join(PEER_KEY);
+        let run = tunnel.peer_dir().join(PEER_KEY);
         if std::fs::read(&run).ok().as_ref() != Some(k)
             && let Err(e) = write_private(&run, k, 0o644)
         {
@@ -445,7 +445,7 @@ fn round(
                 let changed = kept_peer_key.is_some();
                 match keep_peer_key(state_dir, &peer_sync_key, &key) {
                     Ok(()) => {
-                        let run = Path::new(PEER_DIR).join(PEER_KEY);
+                        let run = tunnel.peer_dir().join(PEER_KEY);
                         if let Err(e) = write_private(&run, &key, 0o644) {
                             tracing::warn!(error = %e, "cannot hand Rosenpass the peer's public key");
                         }
@@ -901,6 +901,8 @@ fn write_private(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
 /// The sync tunnel as it runs, its key file, and the key that Rosenpass
 /// has published.
 trait Tunnel {
+    /// Where the container reads the peer's public key.
+    fn peer_dir(&self) -> PathBuf;
     fn published(&self) -> std::io::Result<Option<String>>;
     fn key_file(&self) -> Option<String>;
     fn write_key_file(&mut self, psk: &str) -> Result<(), String>;
@@ -932,6 +934,10 @@ fn output(program: &str, args: &[&str]) -> Result<String, String> {
 }
 
 impl Tunnel for Wg {
+    fn peer_dir(&self) -> PathBuf {
+        PEER_DIR.into()
+    }
+
     fn published(&self) -> std::io::Result<Option<String>> {
         match std::fs::read_to_string(PUBLISHED) {
             Ok(p) => Ok(Some(p)),
@@ -1327,11 +1333,22 @@ pub(crate) mod tests {
 
     /// The tunnel as `wg` would have it: each peer's preshared key,
     /// endpoint, and whether a handshake was made since it was added.
-    #[derive(Default)]
     struct Fake {
+        run: tempfile::TempDir,
         peers: std::collections::BTreeMap<String, (String, String, bool)>,
         key_file: String,
         published: Option<String>,
+    }
+
+    impl Default for Fake {
+        fn default() -> Fake {
+            Fake {
+                run: tempfile::tempdir().unwrap(),
+                peers: Default::default(),
+                key_file: String::new(),
+                published: None,
+            }
+        }
     }
 
     impl Fake {
@@ -1351,6 +1368,9 @@ pub(crate) mod tests {
     }
 
     impl Tunnel for Fake {
+        fn peer_dir(&self) -> PathBuf {
+            self.run.path().into()
+        }
         fn published(&self) -> std::io::Result<Option<String>> {
             Ok(self.published.clone())
         }
@@ -1418,10 +1438,13 @@ pub(crate) mod tests {
             ..Fake::default()
         };
         t.recreate(K2, "old");
+        let run_key = t.run.path().join(PEER_KEY);
+        keep_peer_key(dir, K2, b"the old one's").unwrap();
         let mut st = State::default();
         let (_, ask) = step(&old, "fw1", dir, &mut st, &mut t, None);
         assert_eq!(ask.unwrap().peer_sync_key, K2);
         assert_eq!(hold(&old), None);
+        assert_eq!(std::fs::read(&run_key).unwrap(), b"the old one's");
 
         // The coordinator brings in the new peer, and the old one's answer
         // comes after that.
@@ -1431,7 +1454,7 @@ pub(crate) mod tests {
         let late = (K2.to_string(), Ok(Some(b"the old one's".to_vec())));
         let (_, ask) = step(&new, "fw1", dir, &mut st, &mut t, Some(late));
         assert_eq!(ask.unwrap().peer_sync_key, K3);
-        assert!(!dir.join(STATE_PEER_KEY).exists());
+        assert!(!dir.join(STATE_PEER_KEY).exists() && !run_key.exists());
         assert!(st.restart.take().is_some());
         assert_eq!(t.peers.keys().collect::<Vec<_>>(), [K3]);
         // What the old one agreed is still published: never installed.
