@@ -44,11 +44,7 @@ pub fn subnet_id(name: &str, vlan: Option<u16>) -> u32 {
 
 /// The address clients use as their router and resolver on a network.
 pub fn gateway_addr(doc: &Document, network: &str, node: &str) -> Option<Ipv4Addr> {
-    let net = doc.networks.get(network)?;
-    net.vip
-        .as_ref()
-        .or_else(|| net.addresses.get(node))
-        .map(|c| c.0.addr())
+    doc.gateway_addr(network, node)
 }
 
 /// Whether clients on `network` are handed the node as their resolver:

@@ -1848,8 +1848,87 @@ fn preempt_delay_is_bounded_and_warned_about() {
     assert!(at(with(300), Severity::Warning));
 }
 
-/// An object that names itself is an error, and a rule's port or address
-/// doesn't follow it.
+/// #561: DHCP may hand out the nodes' own addresses as resolvers, where
+/// the resolver serves the network; an address of the firewall's where it
+/// doesn't answer is warned about.
+#[test]
+fn dhcp_resolvers_that_do_not_answer_are_warned_about() {
+    let warned = |patch: Value| {
+        let mut v = to_value(&load(PAIR));
+        merge_patch(&mut v, &patch);
+        let doc = from_value(v).unwrap();
+        let issues = validate(&doc);
+        assert!(
+            issues.iter().all(|i| i.severity != Severity::Error),
+            "{issues:#?}"
+        );
+        issues
+            .iter()
+            .filter(|i| i.severity == Severity::Warning && i.path.contains("options.dns"))
+            .map(|i| i.path.clone())
+            .collect::<Vec<_>>()
+    };
+    let dns = |a: Value| json!({"dhcp": {"users": {"options": {"dns": a}}}});
+    // The gateway address, each node's own, and a server elsewhere.
+    let all = json!(["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.53"]);
+    assert!(warned(dns(all.clone())).is_empty());
+    // A node's address on another network.
+    assert_eq!(
+        warned(dns(json!(["192.0.2.1", "10.0.99.2"]))),
+        ["dhcp.users.options.dns[1]"]
+    );
+    // The resolver off, or not serving the network.
+    let three = [0, 1, 2].map(|i| format!("dhcp.users.options.dns[{i}]"));
+    let mut off = dns(all.clone());
+    off["dns"] = json!({"enabled": false});
+    assert_eq!(warned(off.clone()), three);
+    let mut other = dns(all);
+    other["dns"] = json!({"networks": ["mgmt"]});
+    assert_eq!(warned(other), three);
+    // Listening isn't enough: the resolver must serve the clients' network.
+    let mgmt = |networks: Value| {
+        json!({
+            "dhcp": {"users": {"options": {"dns": ["10.0.99.2"]}}},
+            "networks": {"mgmt": {"vip": null}},
+            "dns": {"networks": networks},
+        })
+    };
+    assert_eq!(warned(mgmt(json!(["mgmt"]))), ["dhcp.users.options.dns[0]"]);
+    assert!(warned(mgmt(json!(["mgmt", "users"]))).is_empty());
+    // Sent on to a server of the site's own: only the addresses that a
+    // forward of DNS covers.
+    let forward = |f: Value| {
+        let mut v = off.clone();
+        v["zones"] = json!({"mgmt": {"networks": ["mgmt"]}});
+        v["forwards"] = json!({"dns": f});
+        warned(v)
+    };
+    let to = "10.0.99.53";
+    let base = |dst: &str, dport: u16| json!({"from": "users", "proto": "udp", "dport": dport, "dst": dst, "to": to});
+    assert_eq!(forward(base("192.0.2.1", 53)), three[1..]);
+    assert_eq!(forward(base("192.0.2.1", 443)), three);
+    assert!(forward(base("192.0.2.0/29", 53)).is_empty());
+    assert!(forward(json!({"from": "users", "proto": "udp", "dport": 53, "to": to})).is_empty());
+    // By objects, too.
+    let mut objects = off.clone();
+    objects["zones"] = json!({"mgmt": {"networks": ["mgmt"]}});
+    objects["objects"] = json!({
+        "dns_port": {"type": "port", "elements": ["50-60"]},
+        "gateway": {"type": "ipv4", "elements": ["192.0.2.1"]},
+    });
+    objects["forwards"] = json!({"dns": {
+        "from": "users", "proto": "udp", "dport": "@dns_port", "dst": "@gateway", "to": to
+    }});
+    assert_eq!(warned(objects), three[1..]);
+    // And by interception.
+    let mut to_site = off.clone();
+    to_site["zones"] = json!({"mgmt": {"networks": ["mgmt"]}});
+    to_site["dns"]["intercept"] = json!({"users": {"to": to}});
+    assert!(warned(to_site).is_empty());
+}
+
+/// An object that names itself is an error, and is not followed: by a
+/// forward's port or address, or by a rule that opens the WAN.
 #[test]
 fn an_object_that_names_itself_is_refused() {
     let mut v = to_value(&load(PAIR));
@@ -1865,9 +1944,13 @@ fn an_object_that_names_itself_is_refused() {
                 "open": {"order": 300, "proto": "tcp", "src": "@loop_a", "dport": "@ports", "action": "accept"},
                 "any": {"order": 310, "proto": "udp", "dport": ["@ports", 53], "action": "accept"},
             }}},
+            "dhcp": {"users": {"options": {"dns": ["192.0.2.2"]}}},
+            "dns": {"enabled": false},
             "management": {"sources": "@loop_a"},
             "forwards": {
                 "a": {"proto": "tcp", "dport": "@ports", "dst": "@loop_a", "src": "@loop_b", "to": "192.0.2.25"},
+                "b": {"from": "users", "proto": "udp", "dport": "@ports", "to": "192.0.2.53"},
+                "c": {"from": "users", "proto": "udp", "dport": 53, "dst": "@loop_a", "to": "192.0.2.53"},
             },
         }),
     );
