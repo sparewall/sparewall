@@ -144,6 +144,21 @@ if at fw1 "sudo journalctl -u sparewalld --since @$t --no-pager" | grep 'a link 
 fi
 check_lease fw1 fw2
 
+log "a slow check on the master doesn't move the gateway addresses (#613)"
+# Not under /run, which is noexec. -l, since the script may be running.
+yield=/usr/libexec/keepalived/sparewall-yield
+at fw1 "printf '#!/bin/sh\nsleep 3\n' | sudo tee /var/tmp/slow >/dev/null
+    sudo chmod 755 /var/tmp/slow && sudo chcon --reference=$yield /var/tmp/slow \
+        && sudo mount --bind /var/tmp/slow $yield" || fail "cannot slow the check down"
+t=$(at fw1 'date +%s')
+sleep 12
+at fw1 'pgrep -f "[s]parewall-yield" >/dev/null || { sleep 1; pgrep -f "[s]parewall-yield" >/dev/null; }' \
+    || fail "the slow check doesn't run"
+moved=$(at fw1 "sudo journalctl -u keepalived --since @$t --no-pager" | grep -E 'timed_out|FAULT' || true)
+at fw1 "sudo umount -l $yield && sudo rm /var/tmp/slow"
+[ -z "$moved" ] || fail "a slow check moved the gateway addresses: $moved"
+[ "$(at fw1 'sudo sparewall status -o json' | jq -r .role)" = MASTER ] || fail "fw1 is no longer the master"
+
 log "a connection through the pair"
 dhcp_script
 got_lease() { ns users busybox udhcpc -i eth0 -n -q -t 5 -T 3 -s "$WORK/udhcpc.sh" >/dev/null 2>&1; }
