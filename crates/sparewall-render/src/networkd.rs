@@ -825,23 +825,32 @@ fn ipv6_gateway_link(doc: &Document, name: &str, net: &Network, out: &mut Render
     );
 }
 
+/// The peer on `node`'s sync tunnel, as the netdev has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncPeer {
+    pub key: String,
+    pub endpoint: String,
+    pub allowed_ips: String,
+    pub keepalive: u16,
+}
+
+/// `None` until the pair has a sync network and both sync keys.
+pub fn sync_peer(doc: &Document, node: &str) -> Option<SyncPeer> {
+    let peer = doc.peer_of(node)?;
+    let net = doc.networks.get(doc.cluster.sync_network.as_deref()?)?;
+    let port = doc.cluster.sync_port.unwrap_or(SYNC_TUNNEL_PORT);
+    Some(SyncPeer {
+        key: doc.cluster.sync_keys.get(peer)?.clone(),
+        endpoint: format!("{}:{port}", net.addresses.get(peer)?.0.addr()),
+        allowed_ips: format!("{}/32", sync_tunnel_addr(doc, peer)?.addr()),
+        keepalive: 5,
+    })
+}
+
 fn sync_tunnel(doc: &Document, node: &str, out: &mut Rendered) {
-    let Some(peer) = doc.peer_of(node) else {
-        return;
-    };
-    let Some(peer_key) = doc.cluster.sync_keys.get(peer) else {
-        // Not paired yet: the tunnel comes up once both keys are in the
-        // document.
-        return;
-    };
-    let Some(sync_net) = doc.cluster.sync_network.as_deref() else {
-        return;
-    };
-    let Some(peer_addr) = doc
-        .networks
-        .get(sync_net)
-        .and_then(|n| n.addresses.get(peer))
-    else {
+    // Not paired yet: the tunnel comes up once both keys are in the
+    // document.
+    let Some(sync) = sync_peer(doc, node) else {
         return;
     };
     let port = doc.cluster.sync_port.unwrap_or(SYNC_TUNNEL_PORT);
@@ -853,13 +862,12 @@ fn sync_tunnel(doc: &Document, node: &str, out: &mut Rendered) {
     nd.section("WireGuard")
         .set("PrivateKeyFile", SYNC_KEY_RUNTIME)
         .set("ListenPort", port);
-    let peer_tunnel = sync_tunnel_addr(doc, peer).expect("peer is a node");
     let wp = nd
         .section("WireGuardPeer")
-        .set("PublicKey", peer_key)
-        .set("Endpoint", format!("{}:{port}", peer_addr.0.addr()))
-        .set("AllowedIPs", format!("{}/32", peer_tunnel.addr()))
-        .set("PersistentKeepalive", 5);
+        .set("PublicKey", &sync.key)
+        .set("Endpoint", &sync.endpoint)
+        .set("AllowedIPs", &sync.allowed_ips)
+        .set("PersistentKeepalive", sync.keepalive);
     // Rosenpass's key (#497): all zeros, WireGuard's "none", until the
     // first exchange, so a netdev networkd recreates reads the live key.
     if crate::rosenpass::ends(doc, node).is_some() {

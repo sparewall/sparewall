@@ -503,8 +503,9 @@ fn pair_check(n: &Node) -> String {
         .unwrap_or_default()
 }
 
-/// Until the sync tunnel has a post-quantum key, a node sends its peer
-/// neither cluster secrets nor a generation (#512).
+/// Until a handshake on the sync tunnel has used a post-quantum key, a
+/// node sends its peer neither cluster secrets nor a generation (#512,
+/// #601).
 #[test]
 fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
     if reexec("pair_holds_secrets_and_changes_until_a_post_quantum_key") {
@@ -537,7 +538,7 @@ fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
     // Paired, but no key yet: each says so, and holds.
     for n in [&fw1, &fw2] {
         let t0 = Instant::now();
-        while !pair_check(n).contains("has no post-quantum key yet") {
+        while !pair_check(n).contains("isn't protected by a post-quantum key yet") {
             assert!(
                 t0.elapsed() < Duration::from_secs(40),
                 "{}: the hold isn't reported: {}",
@@ -588,9 +589,8 @@ fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
         );
     }
 
-    // fw1's tunnel gets a key, agreed with fw2's current sync key: fw1
-    // sends both, and fw2, still without one, refuses them, as it would
-    // from a peer that doesn't hold (0.12).
+    // fw1's tunnel gets a key, agreed with fw2's current sync key, but no
+    // handshake has used it: still held, for a sync round and more.
     let fw2_sync_key = "ZmVkY2JhWllYV1ZVVFNSUVBPTk1MS0pJSEdGRURDQkE=";
     let psk = "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=";
     std::fs::write(
@@ -598,9 +598,23 @@ fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
         format!("{fw2_sync_key} {psk}\n"),
     )
     .unwrap();
+    std::thread::sleep(Duration::from_secs(12));
+    assert!(
+        pair_check(&fw1).contains("isn't protected by a post-quantum key yet"),
+        "{}",
+        pair_check(&fw1)
+    );
+    assert!(
+        fw1.status()["sync"]["last_error"].is_null(),
+        "fw1 sent something before a handshake used the key"
+    );
+
+    // A handshake uses it: fw1 sends both, and fw2, still without one,
+    // refuses them, as it would from a peer that doesn't hold (0.12).
+    std::fs::write(fw1.pq.as_ref().unwrap().join("proved"), fw2_sync_key).unwrap();
     fw1.wait("fw2's refusal", |s| {
         s["sync"]["last_error"].as_str().is_some_and(|e| {
-            e.contains("not yet: the sync tunnel to fw1 has no post-quantum key yet")
+            e.contains("not yet: the sync tunnel to fw1 isn't protected by a post-quantum key yet")
         })
     });
     assert!(!fw2.ok(&["secret", "list"]).contains("dns-tsig"));
@@ -621,6 +635,7 @@ fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
         format!("{fw1_sync_key} {psk}\n"),
     )
     .unwrap();
+    std::fs::write(fw2.pq.as_ref().unwrap().join("proved"), fw1_sync_key).unwrap();
     fw2.wait("fw1's generation", |s| s["sync"]["active"] == active);
     assert!(fw2.ok(&["secret", "list"]).contains("dns-tsig"));
     assert_eq!(fw2.ok(&["get", "networks.users.mtu"]).trim(), "1400");

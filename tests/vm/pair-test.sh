@@ -101,7 +101,10 @@ wait_for 180 "both nodes to hold the same post-quantum key" pq_keyed
 wait_for 30 "fw1's sync-pq check" pq_ok fw1
 wait_for 30 "fw2's sync-pq check" pq_ok fw2
 first_psk=$(psk fw1)
+# Each waits for a handshake that used the key, not for the key (#601).
+proved() { at "$1" 'sudo journalctl -b -u sparewalld -o cat' | grep 'the sync tunnel is protected by its post-quantum key' >/dev/null; }
 for n in fw1 fw2; do
+    wait_for 60 "$n's sync tunnel to use its post-quantum key" proved "$n"
     [ "$(at $n 'sudo stat -c %a /var/lib/sparewall/rosenpass/psk')" = 600 ] \
         || fail "$n keeps its post-quantum key readable by others"
     at $n "sudo nft list chain inet sparewall input" | grep -q 'udp dport 51872 accept comment "infra:sync-pq"' \

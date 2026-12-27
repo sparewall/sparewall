@@ -1077,7 +1077,7 @@ Regenerating node identity instead of backing it up keeps node private keys from
 | --- | --- |
 | Bad configuration change | Confirm timeout reverts it; otherwise `sparewall rollback` |
 | Bad OS or container update | `bootc rollback` and reboot that node |
-| One node destroyed | Reinstall with the same node name, put its new sync key in the peer's document, and apply the peer's document on it ([pairing.md](pairing.md#rebuilding-one-node)); once the sync tunnel has a post-quantum key, the peer pushes configuration and secrets, DHCP HA resyncs leases, conntrackd bulk-syncs |
+| One node destroyed | Reinstall with the same node name, put its new sync key in the peer's document, and apply the peer's document on it ([pairing.md](pairing.md#rebuilding-one-node)); once the sync tunnel is protected by a post-quantum key, the peer pushes configuration and secrets, DHCP HA resyncs leases, conntrackd bulk-syncs |
 | Both nodes destroyed | Reinstall both, restore the bundle (document, secrets, leases) before services first start |
 | Git lost | `sparewall export` from either node, or the latest bundle |
 | Registry lost | Rebuild images from the Containerfile; re-pin container digests if upstream images moved |
