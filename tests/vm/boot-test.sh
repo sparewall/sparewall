@@ -299,11 +299,24 @@ vm 'set -e; d=$(mktemp -d); k=~/.ssh/authorized_keys; cp "$k" "$d/keys"
     ssh -n -F /dev/null -i "$d/hybrid" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null -o BatchMode=yes admin@127.0.0.1 true' \
     || fail "sshd refused an ssh-mldsa44-ed25519 key"
-# The rest of the policy's key types still stand.
-accepted=$(sed -nE 's/^[Pp]ubkey[Aa]ccepted[Aa]lgorithms //p' <<<"$sshd_t")
-for t in $(vm "sed -n 's/^PubkeyAcceptedAlgorithms //p' /etc/crypto-policies/back-ends/opensshserver.config" | tr , ' '); do
-    case ",$accepted," in *",$t,"*) ;; *) fail "sshd no longer accepts $t: $accepted" ;; esac
-done
+# It's the DEFAULT policy's alone: another one allows what it allows, also
+# when the node switches to it and back.
+login_keys() { # policy
+    local t
+    vm "sudo update-crypto-policies --set $1" >/dev/null 2>&1 || fail "cannot set the crypto policy $1"
+    t=$(vm 'sudo /usr/sbin/sshd -T -C user=admin,host=localhost,addr=127.0.0.1' 2>&1) || fail "sshd -T on $1: $t"
+    t=$(sed -nE 's/^[Pp]ubkey[Aa]ccepted[Aa]lgorithms //p' <<<"$t")
+    [ -n "$t" ] || fail "sshd on $1 names no key types"
+    echo "$t"
+}
+future=$(login_keys FUTURE)
+want=$(vm "sed -n 's/^PubkeyAcceptedAlgorithms //p' /usr/share/crypto-policies/FUTURE/opensshserver.txt") \
+    || fail "cannot read the FUTURE policy"
+[ -n "$want" ] && [ "$future" = "$want" ] || fail "on FUTURE, sshd accepts $future, not the policy's $want"
+default=$(login_keys DEFAULT)
+[ "$default" = "$(sed -nE 's/^[Pp]ubkey[Aa]ccepted[Aa]lgorithms //p' <<<"$sshd_t")" ] \
+    || fail "back on DEFAULT, sshd accepts other keys: $default"
+grep -q 'ssh-ed25519' <<<"$default" || fail "sshd no longer accepts ssh-ed25519: $default"
 for f in $(vm 'ls /usr/share/containers/systemd/sparewall-*.container /usr/share/containers/systemd/sparewall-*.image'); do
     img=$(vm "sed -n 's/^Image=//p' $f")
     p=$(vm "sudo podman --storage-opt=additionalimagestore=/usr/lib/bootc/storage run --rm --network none --entrypoint cat $img /etc/crypto-policies/state/current") \

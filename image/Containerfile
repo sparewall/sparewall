@@ -191,21 +191,14 @@ RUN mkdir -p /etc/yum.repos.d && cp /usr/share/dnf5/repos.d/*.repo /etc/yum.repo
 
 # Hybrid post-quantum login keys (#583): OpenSSH 10.6 supports
 # ssh-mldsa44-ed25519, but Fedora 45's crypto policy predates it and leaves
-# it out of the key types sshd accepts. Put it ahead of the policy's own
-# list, in a file sshd reads before the policy's (it keeps the first value).
-# Once the policy has it, no file is written.
-RUN policy=/etc/crypto-policies/back-ends/opensshserver.config \
-    && accepted=$(sed -n "s/^PubkeyAcceptedAlgorithms //p" "$policy") \
-    && test -n "$accepted" \
-    && case ",$accepted," in \
-        *,ssh-mldsa44-ed25519,*) ;; \
-        *) printf "%s\n" \
-            "# Fedora's crypto policy, and the hybrid post-quantum key type it lacks" \
-            "# (image/Containerfile, #583)." \
-            "PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519,$accepted" \
-            > /etc/ssh/sshd_config.d/30-sparewall-hybrid-keys.conf \
-            && chmod 0600 /etc/ssh/sshd_config.d/30-sparewall-hybrid-keys.conf ;; \
-    esac
+# it out of the key types sshd accepts. Add it to the DEFAULT policy's own
+# list, which a node reads only while it's on that policy: any other keeps
+# exactly what it allows. Nothing to do once Fedora's policy has it.
+RUN policy=/usr/share/crypto-policies/DEFAULT/opensshserver.txt \
+    && { grep -Eq "^PubkeyAcceptedAlgorithms (.*,)?ssh-mldsa44-ed25519(,|$)" "$policy" \
+        || sed -i "s/^PubkeyAcceptedAlgorithms /&ssh-mldsa44-ed25519,/" "$policy"; } \
+    && grep -Eq "^PubkeyAcceptedAlgorithms (.*,)?ssh-mldsa44-ed25519(,|$)" "$policy" \
+    && test "$(readlink -f /etc/crypto-policies/back-ends/opensshserver.config)" = "$policy"
 
 # Verified boot (#327): composefs requires fs-verity on every object of
 # the image, so a changed or corrupt file is refused as it's read instead
