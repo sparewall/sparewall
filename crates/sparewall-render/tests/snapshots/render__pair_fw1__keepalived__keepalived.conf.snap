@@ -22,6 +22,7 @@ vrrp_script sparewall_health {
 vrrp_script sparewall_yield {
     script "/usr/libexec/keepalived/sparewall-yield"
     interval 1
+    timeout 10
     fall 1
     rise 1
 }

@@ -905,6 +905,12 @@ fn failback_is_on_request_unless_a_preempt_delay_is_set() {
     assert_eq!(conf.matches("    nopreempt\n").count(), instances, "{conf}");
     assert!(!conf.contains("preempt_delay"), "{conf}");
     assert!(conf.contains("vrrp_script sparewall_yield"), "{conf}");
+    // One slow run must not count as a request to yield (#613).
+    let script = |conf: &str, name: &str| {
+        let from = conf.find(&format!("vrrp_script {name} ")).unwrap();
+        conf[from..].split_once('}').unwrap().0.to_string()
+    };
+    assert!(script(&conf, "sparewall_yield").contains("    timeout 10\n"));
     assert_eq!(
         conf.matches("        sparewall_yield\n").count(),
         instances,
