@@ -105,6 +105,20 @@ pub fn format_value<T: serde::Serialize>(value: &T, format: Format) -> String {
 /// Convert an untyped value into a typed document, reporting the path of the
 /// first type error.
 pub fn from_value(value: Value) -> Result<Document, Error> {
+    // A network with a DHCP setting's name (#578): say so, not that a
+    // string was expected.
+    if let Some(k) = model::DHCP_SETTINGS
+        .iter()
+        .find(|k| value["dhcp"][**k].is_object())
+    {
+        return Err(Error::Type {
+            path: format!("dhcp.{k}"),
+            message: format!(
+                "{k} is a setting of the DHCP service, so a network named {k} can't serve DHCP: \
+                 give the network another name"
+            ),
+        });
+    }
     serde_path_to_error::deserialize(value).map_err(|e| Error::Type {
         path: display_path(&document_path(e.path())),
         message: e.inner().to_string(),
