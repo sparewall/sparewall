@@ -129,7 +129,7 @@ the old one from `keyPaths` before then. The move waits on upstream:
 | --- | --- |
 | Images and `SHA256SUMS` (cosign) | ML-DSA keys in sigstore/cosign, and in containers/image's `sigstoreSigned` checks (bootc, podman) |
 | TLS certificates (ACME, the self-signed one) | ML-DSA certificates from public CAs, and browsers accepting them |
-| SSH host and user keys | ML-DSA keys in OpenSSH |
+| SSH host keys | Fedora's crypto policy allowing the hybrid `ssh-mldsa44-ed25519`. Login keys can use it already (#583) |
 | WireGuard static keys | WireGuard itself; preshared keys protect its traffic meanwhile |
 
 The move to an ML-DSA key will be a key rotation, and so is replacing a

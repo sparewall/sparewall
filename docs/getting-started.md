@@ -117,6 +117,9 @@ A fresh node needs its name, an admin SSH key and its management NIC:
                 "address": "192.168.1.1/24"}}
 ```
 
+A hybrid post-quantum key (`ssh-keygen -t mldsa44-ed25519`, OpenSSH 10.6
+or later on your side) works here too, from 0.14.2.
+
 The management NIC is the LAN port: the one your workstation's switch is
 on. The address is the one the LAN will use as its gateway.
 

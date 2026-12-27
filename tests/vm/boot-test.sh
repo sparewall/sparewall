@@ -289,6 +289,21 @@ sshd_t=$(vm 'sudo /usr/sbin/sshd -T -C user=admin,host=localhost,addr=127.0.0.1'
 # OpenSSH 10.6 prints the keyword as KexAlgorithms; earlier ones in lower case.
 kex=$(sed -nE 's/^[Kk]ex[Aa]lgorithms //p' <<<"$sshd_t")
 [ "${kex%%,*}" = mlkem768x25519-sha256 ] || fail "sshd's first key exchange is not mlkem768x25519-sha256: $kex"
+log "a hybrid post-quantum key logs in (#583)"
+# From the node to itself: the runner's OpenSSH may be too old for the key
+# type. Without the client's configuration, which follows the crypto policy.
+vm 'set -e; d=$(mktemp -d); k=~/.ssh/authorized_keys; cp "$k" "$d/keys"
+    trap '\''cat "$d/keys" > "$k"; rm -r "$d"'\'' EXIT
+    ssh-keygen -q -t mldsa44-ed25519 -N "" -f "$d/hybrid"
+    cat "$d/hybrid.pub" >> "$k"
+    ssh -n -F /dev/null -i "$d/hybrid" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o BatchMode=yes admin@127.0.0.1 true' \
+    || fail "sshd refused an ssh-mldsa44-ed25519 key"
+# The rest of the policy's key types still stand.
+accepted=$(sed -nE 's/^[Pp]ubkey[Aa]ccepted[Aa]lgorithms //p' <<<"$sshd_t")
+for t in $(vm "sed -n 's/^PubkeyAcceptedAlgorithms //p' /etc/crypto-policies/back-ends/opensshserver.config" | tr , ' '); do
+    case ",$accepted," in *",$t,"*) ;; *) fail "sshd no longer accepts $t: $accepted" ;; esac
+done
 for f in $(vm 'ls /usr/share/containers/systemd/sparewall-*.container /usr/share/containers/systemd/sparewall-*.image'); do
     img=$(vm "sed -n 's/^Image=//p' $f")
     p=$(vm "sudo podman --storage-opt=additionalimagestore=/usr/lib/bootc/storage run --rm --network none --entrypoint cat $img /etc/crypto-policies/state/current") \

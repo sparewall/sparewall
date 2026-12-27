@@ -52,5 +52,6 @@ configuration with `sparewall apply -f site.yaml --confirm 120` over SSH.
 | `files/usr/lib/systemd/system/sparewall-rekey-credential-secret.service` | Keeps systemd-creds' host key when a node installed from 0.3.2 media gets a machine ID of its own (#196) |
 | `files/usr/lib/systemd/system/sparewalld.{service,socket}` | The coordinator and its root-only Varlink socket |
 | `files/etc/ssh/sshd_config.d/40-sparewall.conf` | Keys only, no root login; admin keys from the identity |
+| `/etc/ssh/sshd_config.d/30-sparewall-hybrid-keys.conf` (written by the build) | Lets `ssh-mldsa44-ed25519` keys log in, while Fedora's crypto policy lacks them (#583) |
 | `files/etc/containers/policy.json` | Requires the project's cosign signature for `ghcr.io/sparewall` |
 | `files/usr/share/sparewall/cosign.pub` | The project's image signing key |
