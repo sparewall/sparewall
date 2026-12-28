@@ -1693,10 +1693,16 @@ installed from a release's ISO or disk image, which come from a build tag)
 follows `stable`. `--channel` is for one upgrade; the node then tracks
 that channel.
 
-**Rebuilds.** Between releases, the current release is rebuilt on newer
-Fedora base images when they bring security fixes, or at least monthly:
-the same Sparewall source, version `X.Y.Z+rN` (`0.4.0+r2` is the second
-rebuild of 0.4.0). It passes the same tests as a release before `stable`
+**Fedora's security fixes** come with each new release for now, since
+every release is built on the current Fedora base images. Nothing is
+rebuilt between releases yet, so staying up to date means moving to each
+new release.
+
+**Rebuilds.** Scheduled rebuilds are planned for after 1.0, when releases
+come less often (#587). The current release will then be rebuilt on newer
+Fedora base images when they bring security fixes, or at least monthly. A
+rebuild is the same Sparewall source, version `X.Y.Z+rN` (`0.4.0+r2` is
+the second rebuild of 0.4.0). It passes the same tests as a release before `stable`
 moves to it, and the release's notes list each rebuild and the advisories
 it picks up. A node offers it as "a rebuild of 0.4.0", and upgrades to it
 as to any image.

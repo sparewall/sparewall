@@ -236,8 +236,8 @@ what's waiting.
 - **Node.js** in CI is left alone: it's the major that Fedora builds the
   UI with in the image, and it moves with Fedora.
 - **Fedora.** Within a release, the base images (`fedora-bootc:45`,
-  `fedora:45`, `fedora-minimal:45`) float on purpose: the monthly
-  rebuild tracks them, below. A new release comes from Bodhi's release
+  `fedora:45`, `fedora-minimal:45`) float on purpose: each
+  release picks up the current ones, and so does a rebuild, below. A new release comes from Bodhi's release
   list, and only once Bodhi marks it `current` (stable), never while
   it's branched, in beta or Rawhide. It arrives as one pull request
   that changes every Containerfile and the base images `image.yml`
@@ -307,7 +307,8 @@ is that release or a rebuild of it, and rebuilds it when the `stable`
 image has a security advisory pending (`dnf advisory list --security`
 inside it), or when it was built 30 or more days ago. Its summary says
 which, and why. Scheduled runs act only while the repository variable
-`REBUILDS` is `on`.
+`REBUILDS` is `on`. It stays off until after 1.0 (#587): releases are
+frequent until then, and each picks up Fedora's fixes.
 
 **Building.** It dispatches `image.yml` on the release's tag with
 `rebuild=N`, which:
