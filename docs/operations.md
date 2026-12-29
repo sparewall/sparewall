@@ -2077,8 +2077,10 @@ After upgrading a node whose document has one of them:
 
 - The node keeps running it, across reboots: the running configuration is
   not re-checked.
-- Any change, rollback, push or `sync --from` that would run a refused
-  setting is refused until it is gone. Unset it, which uses the built-in
+- Any change, push, `sync --from` or rollback to a generation in the
+  history that would run a refused setting is refused until it is gone.
+  Reverting the change that removes it, while that still waits for
+  confirmation, does go back to the configuration the node ran before. Unset it, which uses the built-in
   default (Kea), and fix or unset passthrough options that are refused:
 
   ```shell
