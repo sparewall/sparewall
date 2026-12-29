@@ -189,11 +189,16 @@ impl Tls {
         // TLS 1.2 stays, for scrapers and tools that lack 1.3. It costs the
         // post-quantum key exchange nothing: a client that offers
         // X25519MLKEM768 speaks 1.3, which can't be downgraded, and gets it.
-        let config = rustls::ServerConfig::builder_with_provider(provider)
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
             .with_no_client_auth()
             .with_cert_resolver(certificates.clone());
+        // A resumed session keeps the certificate it began with, renewed or
+        // expired since. Without resumption each connection gets the right
+        // one, for a full handshake on a port with few clients.
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
         Ok(Tls {
             config: Arc::new(config),
             certificates,
@@ -809,19 +814,29 @@ mod tests {
     }
 
     /// The certificate a client gets that asks for `host`, a name or an
-    /// address.
+    /// address. It reads a reply, and with it any session tickets, so that
+    /// it could resume the session the next time.
     async fn served_to(tls: &Tls, client: &Arc<rustls::ClientConfig>, host: &str) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (a, b) = tokio::io::duplex(64 * 1024);
         let acceptor = tls.acceptor();
-        let server = tokio::spawn(async move { acceptor.accept(b).await.map(|_| ()) });
+        let server = tokio::spawn(async move {
+            let mut s = acceptor.accept(b).await.unwrap();
+            s.write_all(b"x").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
         let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
-        let s = tokio_rustls::TlsConnector::from(client.clone())
+        let mut s = tokio_rustls::TlsConnector::from(client.clone())
             .connect(name, a)
             .await
             .unwrap();
-        let leaf = s.get_ref().1.peer_certificates().unwrap()[0].to_vec();
+        assert_eq!(s.read_u8().await.unwrap(), b'x');
+        let conn = s.get_ref().1;
+        // A resumed session keeps the certificate it began with.
+        assert_eq!(conn.handshake_kind(), Some(rustls::HandshakeKind::Full));
+        let leaf = conn.peer_certificates().unwrap()[0].to_vec();
         drop(s);
-        let _ = server.await;
+        server.await.unwrap();
         leaf
     }
 
@@ -832,43 +847,46 @@ mod tests {
         let ss = self_signed(dir.path(), "fw1").unwrap();
         let tls = Tls::new(&ss).unwrap();
         let provider = Arc::new(crate::crypto_provider());
-        let client = Arc::new(
-            rustls::ClientConfig::builder_with_provider(provider.clone())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
-                .with_no_client_auth(),
-        );
-        assert_eq!(
-            served_to(&tls, &client, "fw.example.com").await,
-            ss.cert_der
-        );
-        let cert = |name: &str, host: &str| Served::new(name, &issued(&[host], i64::MAX)).unwrap();
-        let leaf = |s: &Served| s.key.cert[0].to_vec();
-        let (blog, fw) = (
-            cert("blog", "blog.example.com"),
-            cert("fw", "fw.example.com"),
-        );
-        tls.serve(vec![blog.clone(), fw.clone()]);
-        assert_eq!(served_to(&tls, &client, "fw.example.com").await, leaf(&fw));
-        assert_eq!(
-            served_to(&tls, &client, "blog.example.com").await,
-            leaf(&blog)
-        );
-        assert_eq!(served_to(&tls, &client, "192.0.2.1").await, ss.cert_der);
-        let renewed = cert("fw", "fw.example.com");
-        assert_ne!(leaf(&renewed), leaf(&fw));
-        tls.serve(vec![blog, renewed.clone()]);
-        assert_eq!(
-            served_to(&tls, &client, "fw.example.com").await,
-            leaf(&renewed)
-        );
-        tls.serve(vec![]);
-        assert_eq!(
-            served_to(&tls, &client, "fw.example.com").await,
-            ss.cert_der
-        );
+        for version in rustls::ALL_VERSIONS {
+            let client = Arc::new(
+                rustls::ClientConfig::builder_with_provider(provider.clone())
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(AnyCert(provider.clone())))
+                    .with_no_client_auth(),
+            );
+            assert_eq!(
+                served_to(&tls, &client, "fw.example.com").await,
+                ss.cert_der
+            );
+            let cert =
+                |name: &str, host: &str| Served::new(name, &issued(&[host], i64::MAX)).unwrap();
+            let leaf = |s: &Served| s.key.cert[0].to_vec();
+            let (blog, fw) = (
+                cert("blog", "blog.example.com"),
+                cert("fw", "fw.example.com"),
+            );
+            tls.serve(vec![blog.clone(), fw.clone()]);
+            assert_eq!(served_to(&tls, &client, "fw.example.com").await, leaf(&fw));
+            assert_eq!(
+                served_to(&tls, &client, "blog.example.com").await,
+                leaf(&blog)
+            );
+            assert_eq!(served_to(&tls, &client, "192.0.2.1").await, ss.cert_der);
+            let renewed = cert("fw", "fw.example.com");
+            assert_ne!(leaf(&renewed), leaf(&fw));
+            tls.serve(vec![blog, renewed.clone()]);
+            assert_eq!(
+                served_to(&tls, &client, "fw.example.com").await,
+                leaf(&renewed)
+            );
+            tls.serve(vec![]);
+            assert_eq!(
+                served_to(&tls, &client, "fw.example.com").await,
+                ss.cert_der
+            );
+        }
     }
 
     #[test]
