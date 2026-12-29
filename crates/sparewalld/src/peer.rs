@@ -50,6 +50,9 @@ pub struct PairStatus {
     /// The peer's, from its last hello (#410).
     #[serde(skip)]
     pub peer_role: Option<String>,
+    /// Since when the two roles don't fit together (#594).
+    #[serde(skip)]
+    pub misfit: Option<(Misfit, std::time::Instant)>,
     /// Cluster secret versions last delivered to the peer.
     #[serde(skip)]
     pub secrets_sent: Vec<(String, u64, bool)>,
@@ -863,6 +866,57 @@ fn set_checks(pair: &PairStatus) -> Vec<Check> {
     vec![Check::new("pair", level, msg)]
 }
 
+/// Two roles a pair has only for a moment, in a handover (#594).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Misfit {
+    BothMaster,
+    NoMaster,
+}
+
+/// How long the roles may not fit before health says so: a handover, and
+/// this node's view of the peer's role, take less.
+const MISFIT_AFTER: Duration = Duration::from_secs(30);
+
+/// Whether the two nodes' roles fit together. A role that isn't known (the
+/// peer doesn't answer, or keepalived hasn't said) proves nothing.
+fn misfit(own: Option<&str>, peer: Option<&str>) -> Option<Misfit> {
+    match (own? == "MASTER", peer? == "MASTER") {
+        (true, true) => Some(Misfit::BothMaster),
+        (false, false) => Some(Misfit::NoMaster),
+        _ => None,
+    }
+}
+
+/// `now`'s misfit, and since when: from `before` if it's the same one.
+fn since(
+    now: Option<Misfit>,
+    before: Option<(Misfit, std::time::Instant)>,
+) -> Option<(Misfit, std::time::Instant)> {
+    let now = now?;
+    before
+        .filter(|(m, _)| *m == now)
+        .or_else(|| Some((now, std::time::Instant::now())))
+}
+
+/// The `vrrp` check: degraded once the roles haven't fitted for
+/// [`MISFIT_AFTER`]. Not failed, which would move the addresses.
+fn role_check(misfit: Misfit, for_: Duration, peer: &str) -> Option<Check> {
+    if for_ < MISFIT_AFTER {
+        return None;
+    }
+    let msg = match misfit {
+        Misfit::BothMaster => format!(
+            "this node and {peer} are both master, and both hold the gateway addresses: VRRP \
+             (IP protocol 112) isn't passing between them. Look for a switch that filters it, \
+             or multicast, on their networks"
+        ),
+        Misfit::NoMaster => {
+            format!("neither this node nor {peer} is master: neither holds the gateway addresses")
+        }
+    };
+    Some(Check::new("vrrp", Level::Degraded, msg))
+}
+
 async fn sync_once(
     core: &Core,
     events: &broadcast::Sender<Value>,
@@ -891,6 +945,7 @@ async fn sync_once(
             secrets_sent: p.secrets_sent.clone(),
             doubt_since: p.doubt_since.filter(|_| doubt.is_some()),
             held: p.held.clone(),
+            misfit: p.misfit,
             ..Default::default()
         }
     };
@@ -1081,12 +1136,22 @@ async fn sync_once(
             }
         }
     }
-    let checks = set_checks(&status);
+    let mut checks = set_checks(&status);
+    // A held pair has no master, on purpose (`held` says so).
+    let hold = doc.as_ref().is_some_and(|d| d.cluster.hold);
     {
         // The role belongs to the keepalived reader, which may have moved
         // it while this pass was talking to the peer: keep its value.
         let mut p = pair.lock().unwrap_or_else(|p| p.into_inner());
         status.role = p.role.take();
+        status.misfit = since(
+            misfit(status.role.as_deref(), status.peer_role.as_deref()).filter(|_| !hold),
+            status.misfit,
+        );
+        if let Some((m, at)) = status.misfit {
+            let peer = status.peer.as_deref().unwrap_or("the peer");
+            checks.extend(role_check(m, at.elapsed(), peer));
+        }
         status.reach = std::mem::take(&mut p.reach);
         status.delegated = std::mem::take(&mut p.delegated);
         if status.peer_delegated.is_none() {
@@ -1544,6 +1609,37 @@ mod tests {
                 "{e}"
             );
         }
+    }
+
+    /// #594: both nodes master, or neither, is health's once it lasts
+    /// longer than a handover.
+    #[test]
+    fn roles_that_do_not_fit_degrade_health() {
+        let (m, b, f) = (Some("MASTER"), Some("BACKUP"), Some("FAULT"));
+        assert_eq!(misfit(m, m), Some(Misfit::BothMaster));
+        assert_eq!(misfit(b, b), Some(Misfit::NoMaster));
+        assert_eq!(misfit(f, b), Some(Misfit::NoMaster));
+        for (own, peer) in [(m, b), (b, m), (f, m), (m, None), (None, m), (b, None)] {
+            assert_eq!(misfit(own, peer), None, "{own:?} {peer:?}");
+        }
+        // The time runs from when it began, and starts again when it ends
+        // or turns into the other.
+        let t0 = std::time::Instant::now() - Duration::from_secs(60);
+        let before = Some((Misfit::BothMaster, t0));
+        assert_eq!(since(Some(Misfit::BothMaster), before), before);
+        assert_eq!(since(None, before), None);
+        let (m, at) = since(Some(Misfit::NoMaster), before).unwrap();
+        assert!(m == Misfit::NoMaster && at > t0);
+
+        assert_eq!(
+            role_check(Misfit::BothMaster, Duration::from_secs(29), "fw2"),
+            None
+        );
+        let c = role_check(Misfit::BothMaster, MISFIT_AFTER, "fw2").unwrap();
+        assert_eq!((c.name.as_str(), c.level), ("vrrp", Level::Degraded));
+        assert!(c.message.contains("fw2 are both master"), "{}", c.message);
+        let c = role_check(Misfit::NoMaster, MISFIT_AFTER, "fw2").unwrap();
+        assert!(c.message.starts_with("neither"), "{}", c.message);
     }
 
     /// #419: a call the peer never answers ends, as unreachable.
