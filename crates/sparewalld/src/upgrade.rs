@@ -313,6 +313,8 @@ pub struct Step {
     pub why: String,
     /// The release to move to first, if the image names one.
     pub first: Option<String>,
+    /// It's only that a node hasn't said its version.
+    pub unsaid: bool,
 }
 
 impl Step {
@@ -327,6 +329,7 @@ impl Step {
             (Some(v), Some(image)) => {
                 format!("upgrade to {v} first: sparewall upgrade --image {image}")
             }
+            _ if self.unsaid => "try again once it has (sparewall status shows the pair)".into(),
             _ => "see its release notes for the release to upgrade to first".into(),
         }
     }
@@ -349,9 +352,9 @@ pub fn step_first(remote: &Remote, nodes: &[(&str, Option<&str>)]) -> Option<Ste
                 (Some(r), Some(t), _) if t.cmp_precedence(r).is_le() => true,
                 (Some(r), _, Some(f)) => r.cmp_precedence(f).is_ge(),
                 (Some(r), Some(t), None) => t.major <= r.major,
-                (None, _, Some(_)) => false,
-                // No release says which major version is whose first.
-                (None, Some(_), None) | (_, None, None) => true,
+                // It may be an older one, or of another major version.
+                (None, _, Some(_)) | (None, Some(_), None) => false,
+                (_, None, None) => true,
             };
             (!ok).then(|| match version {
                 Some(v) => format!("{name} runs {v}"),
@@ -364,6 +367,15 @@ pub fn step_first(remote: &Remote, nodes: &[(&str, Option<&str>)]) -> Option<Ste
     }
     let version = remote.version.as_deref().unwrap_or("the target");
     let held = held.join(", and ");
+    // Every version that is known is late enough.
+    let known: Vec<_> = nodes.iter().copied().filter(|n| n.1.is_some()).collect();
+    if known.len() < nodes.len() && step_first(remote, &known).is_none() {
+        return Some(Step {
+            why: format!("{version} can't be checked against each node's version: {held}"),
+            first: None,
+            unsaid: true,
+        });
+    }
     Some(match from {
         Some(mut f) => {
             // Its own tag, which a rebuild moves: a tag can't hold a `+`.
@@ -371,6 +383,7 @@ pub fn step_first(remote: &Remote, nodes: &[(&str, Option<&str>)]) -> Option<Ste
             Step {
                 why: format!("{version} upgrades from {f} or later, and {held}"),
                 first: Some(f.to_string()),
+                unsaid: false,
             }
         }
         None => Step {
@@ -379,8 +392,62 @@ pub fn step_first(remote: &Remote, nodes: &[(&str, Option<&str>)]) -> Option<Ste
                  upgrade to it, and {held}"
             ),
             first: None,
+            unsaid: false,
         },
     })
+}
+
+/// The other node a run would deploy to, and its version if it has said:
+/// none for a standalone node, or a held pair's, which is upgraded alone.
+pub fn pair_peer(pair: &Pair, held: bool) -> Option<(String, Option<String>)> {
+    let p = pair.lock().unwrap_or_else(|p| p.into_inner());
+    if held || !p.paired {
+        return None;
+    }
+    p.peer.clone().map(|n| (n, p.peer_version.clone()))
+}
+
+/// This node and `peer`, for [`step_first`].
+pub fn both<'a>(
+    running: &'a str,
+    peer: Option<&'a (String, Option<String>)>,
+) -> Vec<(&'a str, Option<&'a str>)> {
+    let mut nodes = vec![("this node", Some(running))];
+    nodes.extend(peer.map(|(n, v)| (n.as_str(), v.as_deref())));
+    nodes
+}
+
+/// Marks a scheduled run's refusal as a skip, not a failure (`schedule`).
+pub const NOT_SCHEDULED: &str = "not in a window: ";
+
+/// Why a scheduled upgrade doesn't move to this image (#619): a new major
+/// version for one of the nodes, or one that can't be ruled out, since it's
+/// someone's to start; or one a node has to reach through another release.
+pub fn schedule_refusal(remote: &Remote, nodes: &[(&str, Option<&str>)]) -> Option<String> {
+    let by_hand = "start it with sparewall upgrade";
+    let Some(version) = remote
+        .version
+        .as_deref()
+        .filter(|v| parse_version(v).is_some())
+    else {
+        return Some(format!(
+            "the channel's image doesn't say its version, so it may be a new major one: {by_hand}"
+        ));
+    };
+    for (name, runs) in nodes {
+        match runs.and_then(|r| crosses_major(r, Some(version))) {
+            Some(false) => {}
+            Some(true) => {
+                return Some(format!(
+                    "{version} is a new major version for {name} ({}): read its release notes, \
+                     then {by_hand}",
+                    runs.unwrap_or_default()
+                ));
+            }
+            None => return Some(format!("{name} hasn't said which version it runs")),
+        }
+    }
+    step_first(remote, nodes).map(|s| s.why)
 }
 
 /// [`step_first`], as the refusal of an upgrade.
@@ -454,6 +521,9 @@ pub struct Allow {
     pub downgrade: bool,
     /// Past the release the target says to go through (`--allow-skip`).
     pub skip: bool,
+    /// Not a person's: a window's, which has rules of its own
+    /// ([`schedule_refusal`]), and deploys only the image they passed.
+    pub scheduled: bool,
 }
 
 /// The checks of the target before anything is touched: never backwards,
@@ -461,13 +531,14 @@ pub struct Allow {
 /// an image that requires fs-verity on a node that isn't ready. `peer`:
 /// the other node the run deploys to, which has to qualify too. A target
 /// that can't be read goes ahead, as before (a mirror that drops labels;
-/// staging fails on an unreachable registry anyway).
+/// staging fails on an unreachable registry anyway), unless `scheduled`.
+/// Returns the digest that a scheduled run may deploy.
 async fn check_target(
     target: &str,
     allow: Allow,
     node: &str,
     peer: Option<(&str, Link)>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let t = target.to_string();
     let remote = tokio::task::spawn_blocking(move || inspect(&t))
         .await
@@ -480,7 +551,13 @@ async fn check_target(
     if let Some(why) = step_refusal(target, &remote, &[(node, Some(running))], allow.skip) {
         return Err(why);
     }
-    let Ok(r) = &remote else { return Ok(()) };
+    let r = match &remote {
+        Ok(r) => r,
+        Err(e) if allow.scheduled => {
+            return Err(format!("{NOT_SCHEDULED}cannot check the channel: {e}"));
+        }
+        Err(_) => return Ok(None),
+    };
     let theirs = match peer {
         Some((name, link))
             if r.requires_verity || r.upgrade_from.is_some() || r.version.is_some() =>
@@ -502,8 +579,23 @@ async fn check_target(
     {
         return Err(why);
     }
+    // The tag may have moved since the window looked at it, and the peer's
+    // version is asked now: the rules again, on what will be deployed.
+    let digest =
+        if allow.scheduled {
+            let mut nodes = vec![(node, Some(running))];
+            nodes.extend(theirs.iter().map(|(n, h)| (*n, h.version.as_deref())));
+            if let Some(why) = schedule_refusal(r, &nodes) {
+                return Err(format!("{NOT_SCHEDULED}{why}"));
+            }
+            Some(r.digest.clone().ok_or_else(|| {
+                format!("{NOT_SCHEDULED}the registry gave no digest for {target}")
+            })?)
+        } else {
+            None
+        };
     if !r.requires_verity {
-        return Ok(());
+        return Ok(digest);
     }
     let own = tokio::task::spawn_blocking(crate::verity::local)
         .await
@@ -515,7 +607,7 @@ async fn check_target(
     }
     match verity_refusal(target, &remote, &nodes) {
         Some(why) => Err(why),
-        None => Ok(()),
+        None => Ok(digest),
     }
 }
 
@@ -594,8 +686,9 @@ async fn blocking<T: Send + 'static>(
 #[allow(async_fn_in_trait)]
 pub trait UpgradePeer {
     async fn hello(&self) -> Result<HelloReply, String>;
-    /// Ask the peer to stage `image` and reboot.
-    async fn upgrade(&self, image: &str) -> Result<(), String>;
+    /// Ask the peer to stage `image` and reboot, only if it has `digest`
+    /// when one is given.
+    async fn upgrade(&self, image: &str, digest: Option<&str>) -> Result<(), String>;
 }
 
 /// How long the peer may take to download and stage an upgrade.
@@ -625,14 +718,18 @@ impl UpgradePeer for LinkPeer {
         .await
     }
 
-    async fn upgrade(&self, image: &str) -> Result<(), String> {
+    async fn upgrade(&self, image: &str, digest: Option<&str>) -> Result<(), String> {
         let mut conn = connect(self.link).await?;
         // Bounded (#419), generously: the peer downloads and stages the
         // image before it replies, which a slow link makes long, but a
         // stuck stage mustn't hold the upgrade forever.
-        crate::peer::bounded("stage the upgrade", STAGE_TIMEOUT, conn.upgrade(image))
-            .await
-            .map(|_| ())
+        crate::peer::bounded(
+            "stage the upgrade",
+            STAGE_TIMEOUT,
+            conn.upgrade(image, digest),
+        )
+        .await
+        .map(|_| ())
     }
 }
 
@@ -687,6 +784,8 @@ pub enum Planned {
     /// Run it here: upgrade `peer` first, if there is one.
     Run {
         target: String,
+        /// Deploy it only if it has this digest (a scheduled run).
+        digest: Option<String>,
         peer: Option<Link>,
         steps: Vec<String>,
     },
@@ -723,9 +822,10 @@ pub async fn plan(
         tracked.as_deref(),
     );
     let Some((own, peer_addr, peer)) = doc.as_ref().and_then(|d| tunnel_addrs(d, &node)) else {
-        check_target(&target, allow, &node, None).await?;
+        let digest = check_target(&target, allow, &node, None).await?;
         return Ok(Planned::Run {
             target: target.clone(),
+            digest,
             peer: None,
             steps: vec![
                 format!("stage {target} on {node}"),
@@ -742,9 +842,10 @@ pub async fn plan(
     // sync state doesn't matter (review of #458). This node is upgraded
     // on its own; the peer is upgraded by running it there.
     if doc.as_ref().is_some_and(|d| d.cluster.hold) {
-        check_target(&target, allow, &node, None).await?;
+        let digest = check_target(&target, allow, &node, None).await?;
         return Ok(Planned::Run {
             target: target.clone(),
+            digest,
             peer: None,
             steps: vec![
                 format!("the pair is held (cluster.hold): upgrade {node} alone, with no handover"),
@@ -773,9 +874,10 @@ pub async fn plan(
     // Only where this node runs it: a backup forwards to the master above,
     // which compares with its own version (they may differ mid-upgrade),
     // and asks the backup whether it's ready, before either is touched.
-    check_target(&target, allow, &node, Some((&peer, link))).await?;
+    let digest = check_target(&target, allow, &node, Some((&peer, link))).await?;
     Ok(Planned::Run {
         target: target.clone(),
+        digest,
         peer: Some(link),
         steps: vec![
             format!("download {target} on {node}, without applying it"),
@@ -806,6 +908,7 @@ pub async fn start(
     match plan(core, events, pair, channel.clone(), image.clone(), allow).await? {
         Planned::Run {
             target,
+            digest,
             peer,
             steps,
         } => {
@@ -813,7 +916,7 @@ pub async fn start(
             let (core, events, pair) = (core.clone(), events.clone(), pair.clone());
             tokio::spawn(async move {
                 let _running = running;
-                run(core, events, target, peer, pair).await;
+                run(core, events, target, digest, peer, pair).await;
             });
             Ok(steps)
         }
@@ -946,6 +1049,7 @@ pub async fn run(
     core: Core,
     events: broadcast::Sender<Value>,
     target: String,
+    digest: Option<String>,
     peer: Option<Link>,
     pair: Pair,
 ) {
@@ -968,7 +1072,29 @@ pub async fn run(
             .unwrap_or_default(),
         role: pair.lock().unwrap_or_else(|p| p.into_inner()).role.clone(),
     };
-    let _ = run_with(&host, peer.as_ref(), &local, &target, &events, &TIMING).await;
+    let image = Image {
+        target: &target,
+        digest: digest.as_deref(),
+    };
+    let _ = run_with(&host, peer.as_ref(), &local, image, &events, &TIMING).await;
+}
+
+/// What a run deploys: an image, and its digest if only that one will do
+/// (a scheduled run: the image its rules passed, wherever the tag moves).
+#[derive(Debug, Clone, Copy)]
+pub struct Image<'a> {
+    pub target: &'a str,
+    pub digest: Option<&'a str>,
+}
+
+/// Refuse a `deployed` image other than the one that was checked.
+pub fn as_checked(deployed: &str, digest: Option<&str>) -> Result<(), String> {
+    match digest {
+        Some(d) if digest_of(deployed) != d => Err(format!(
+            "{deployed} isn't the image that was checked ({d}): its tag moved meanwhile"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The upgrade, against any host and peer. `local` reads this node's
@@ -980,16 +1106,29 @@ pub async fn run_with<P: UpgradePeer>(
     host: &Arc<dyn UpgradeHost>,
     peer: Option<&P>,
     local: &(dyn Fn() -> Local + Sync),
-    target: &str,
+    image: Image<'_>,
     events: &broadcast::Sender<Value>,
     t: &Timing,
 ) -> Result<(), String> {
+    let Image { target, digest } = image;
     let mut handed_over = false;
     let r = async {
         let Some(p) = peer else {
             event(events, "stage", format!("staging {target} on this node"));
-            let image = target.to_string();
-            if blocking(host, move |h| h.stage(&image)).await?.is_none() {
+            // What isn't as checked must not be left for the next reboot,
+            // so then it's only downloaded first.
+            let staged = if digest.is_some() {
+                let d = download(host, target, t).await?;
+                if let Some(d) = &d {
+                    as_checked(d, digest)?;
+                    blocking(host, |h| h.apply_downloaded()).await?;
+                }
+                d
+            } else {
+                let image = target.to_string();
+                blocking(host, move |h| h.stage(&image)).await?
+            };
+            if staged.is_none() {
                 event(events, "done", "already running the newest image");
                 return Ok(());
             }
@@ -1005,6 +1144,9 @@ pub async fn run_with<P: UpgradePeer>(
             format!("downloading {target} on this node, without applying it"),
         );
         let ours_new = download(host, target, t).await?;
+        if let Some(d) = &ours_new {
+            as_checked(d, digest)?;
+        }
         if ours_new.is_none() {
             // Nothing new here: if the peer runs the same image, so is
             // there. References may differ (a channel, a build tag); the
@@ -1039,7 +1181,7 @@ pub async fn run_with<P: UpgradePeer>(
             );
             peer_gate(p, None, local, t).await?;
         } else {
-            upgrade_peer(p, first, local, target, events, t).await?;
+            upgrade_peer(p, first, local, image, events, t).await?;
         }
         let Some(downloaded) = ours_new else {
             // Already on the target (a run that stopped after the
@@ -1112,7 +1254,7 @@ async fn upgrade_peer<P: UpgradePeer>(
     peer: &P,
     before: Option<HelloReply>,
     local: &(dyn Fn() -> Local + Sync),
-    target: &str,
+    Image { target, digest }: Image<'_>,
     events: &broadcast::Sender<Value>,
     t: &Timing,
 ) -> Result<(), String> {
@@ -1139,11 +1281,17 @@ async fn upgrade_peer<P: UpgradePeer>(
         "stage-peer",
         format!("staging {target} on {}", before.node),
     );
-    peer.upgrade(target)
+    peer.upgrade(target, digest)
         .await
         .map_err(|e| format!("{} rejected the upgrade: {e}", before.node))?;
     tokio::time::sleep(t.peer_settle).await;
     peer_gate(peer, before.image.as_deref(), local, t).await?;
+    // A peer from before #619 stages whatever the tag points at.
+    if digest.is_some()
+        && let Some(now) = peer.hello().await?.image
+    {
+        as_checked(&now, digest)?;
+    }
     event(
         events,
         "peer-ready",
@@ -1466,6 +1614,10 @@ mod tests {
         assert_eq!(one("0.15.0", None, None), None);
         assert!(one("0.15.0", None, Some("0.16.1")).is_some());
 
+        // Nor can a node that hasn't said show that it stays within one.
+        let s = step_first(&remote(Some("0.17.0"), None), &[("fw2", None)]).unwrap();
+        assert!(s.unsaid && s.first.is_none(), "{s:?}");
+
         // In a pair both have to qualify, and one that hasn't said doesn't.
         let r = remote(Some("1.0.0"), Some("0.16.1"));
         let pair = |a, b| step_first(&r, &[("fw1", a), ("fw2", b)]).map(|s| s.why);
@@ -1475,6 +1627,9 @@ mod tests {
             both.ends_with("and fw1 runs 0.15.0, and fw2 hasn't said which version it runs"),
             "{both}"
         );
+        let s = step_first(&r, &[("fw1", Some("0.16.1")), ("fw2", None)]).unwrap();
+        assert_eq!((s.unsaid, s.first.as_deref()), (true, None));
+        assert!(s.why.ends_with(": fw2 hasn't said which version it runs"));
         // The refusal gives the command, and the flag skips it.
         let r = Ok(r);
         let nodes = [("fw1", Some("0.16.1")), ("fw2", Some("0.15.0"))];
@@ -1494,6 +1649,82 @@ mod tests {
         );
         assert_eq!(crosses_major("0.16.1", Some("1.0.0-rc1")), Some(true));
         assert_eq!(crosses_major("0.16.1", None), None);
+    }
+
+    /// #619: a window never starts a new major version for either node, nor
+    /// one it can't rule out, nor an image reached through another.
+    #[test]
+    fn a_window_stays_within_the_major_version() {
+        let why = |nodes: &[(&str, Option<&str>)], version: Option<&str>, from: Option<&str>| {
+            let r = Remote {
+                version: version.map(String::from),
+                upgrade_from: from.map(String::from),
+                ..Remote::default()
+            };
+            schedule_refusal(&r, nodes).unwrap_or_default()
+        };
+        let one = [("fw1", Some("0.16.1"))];
+        assert_eq!(why(&one, Some("0.16.2"), Some("0.13.0")), "");
+        assert_eq!(why(&one, Some("0.17.0"), None), "");
+        // Even for a node that may make the move by hand.
+        assert!(why(&one, Some("1.0.0"), Some("0.16.1")).contains("new major version for fw1"));
+        assert!(why(&one, None, None).contains("doesn't say its version"));
+        assert!(why(&one, Some("0.17.0"), Some("0.16.2")).contains("fw1 runs 0.16.1"));
+        // A pair an upgrade left half done: 1.0.1 is the standby's first 1.x.
+        let half = [("fw1", Some("1.0.0")), ("fw2", Some("0.16.1"))];
+        let w = why(&half, Some("1.0.1"), Some("0.16.1"));
+        assert!(w.contains("new major version for fw2 (0.16.1)"), "{w}");
+        let unsaid = [("fw1", Some("1.0.0")), ("fw2", None)];
+        assert!(why(&unsaid, Some("1.0.1"), None).contains("fw2 hasn't said"));
+        let both = [("fw1", Some("1.0.0")), ("fw2", Some("1.0.0"))];
+        assert_eq!(why(&both, Some("1.0.1"), Some("0.16.1")), "");
+    }
+
+    /// #619: the channel moves between a scheduled run's check and its
+    /// download: nothing but the image checked is deployed, on either node.
+    #[tokio::test]
+    async fn a_scheduled_run_deploys_only_what_was_checked() {
+        let local = || Local {
+            desired: "cfg".into(),
+            role: Some("MASTER".into()),
+        };
+        let none: Option<&FakePeer> = None;
+        let to = |d| upgrade_to(FakeHost::default(), none, &local, Some(d));
+        let (r, log) = to("sha256:new").await;
+        assert_eq!(r, Ok(()));
+        assert_eq!(log, ["download reg/sw:next", "apply downloaded", "reboot"]);
+        let (r, log) = to("sha256:checked").await;
+        assert!(r.unwrap_err().contains("its tag moved"));
+        assert_eq!(log, ["download reg/sw:next"], "a reboot discards it");
+
+        // A pair: stopped before the peer is told anything.
+        let old = || hello("reg/sw:next@sha256:old", "ok", "cfg", "BACKUP");
+        let new = |role| hello("reg/sw:next@sha256:new", "ok", "cfg", role);
+        let p = peer(vec![old()], Ok(()));
+        let host = FakeHost::default();
+        let (r, log) = upgrade_to(host, Some(&p), &local, Some("sha256:checked")).await;
+        assert!(r.unwrap_err().contains("its tag moved"));
+        assert_eq!(log, ["download reg/sw:next"]);
+        assert!(p.log.lock().unwrap().is_empty());
+        // The peer is told which image it has to be.
+        let p = peer(
+            vec![old(), new("BACKUP"), new("BACKUP"), new("MASTER")],
+            Ok(()),
+        );
+        let host = FakeHost::default();
+        let (r, _) = upgrade_to(host, Some(&p), &local, Some("sha256:new")).await;
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            *p.log.lock().unwrap(),
+            ["upgrade reg/sw:next only sha256:new"]
+        );
+        // An older one takes the tag's: caught before the handover.
+        let moved = || hello("reg/sw:next@sha256:moved", "ok", "cfg", "BACKUP");
+        let p = peer(vec![old(), moved()], Ok(()));
+        let host = FakeHost::default();
+        let (r, log) = upgrade_to(host, Some(&p), &local, Some("sha256:new")).await;
+        assert!(r.unwrap_err().contains("its tag moved"));
+        assert_eq!(log, ["download reg/sw:next"], "no handover");
     }
 
     #[test]
@@ -1740,8 +1971,12 @@ mod tests {
             *n += 1;
             Ok(h)
         }
-        async fn upgrade(&self, image: &str) -> Result<(), String> {
-            self.log.lock().unwrap().push(format!("upgrade {image}"));
+        async fn upgrade(&self, image: &str, digest: Option<&str>) -> Result<(), String> {
+            let only = digest.map(|d| format!(" only {d}")).unwrap_or_default();
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("upgrade {image}{only}"));
             self.upgrade.clone()
         }
     }
@@ -1780,10 +2015,23 @@ mod tests {
         p: Option<&FakePeer>,
         local: &(dyn Fn() -> Local + Sync),
     ) -> (Result<(), String>, Vec<String>) {
+        upgrade_to(host, p, local, None).await
+    }
+
+    async fn upgrade_to(
+        host: FakeHost,
+        p: Option<&FakePeer>,
+        local: &(dyn Fn() -> Local + Sync),
+        digest: Option<&str>,
+    ) -> (Result<(), String>, Vec<String>) {
         let host = Arc::new(host);
         let h: Arc<dyn UpgradeHost> = host.clone();
         let (tx, _) = broadcast::channel(64);
-        let r = run_with(&h, p, local, "reg/sw:next", &tx, &FAST).await;
+        let image = Image {
+            target: "reg/sw:next",
+            digest,
+        };
+        let r = run_with(&h, p, local, image, &tx, &FAST).await;
         let log = host.log.lock().unwrap().clone();
         (r, log)
     }

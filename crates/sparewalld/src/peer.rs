@@ -371,7 +371,11 @@ impl PeerInterface {
         })
     }
 
-    async fn upgrade(&mut self, image: String) -> Result<UpgradeReply, PeerError> {
+    async fn upgrade(
+        &mut self,
+        image: String,
+        digest: Option<String>,
+    ) -> Result<UpgradeReply, PeerError> {
         use sparewall_core::host::{HostUpgrade, UpgradeHost};
         // Only the standby, known to be: never reboot the node holding the
         // gateway addresses, or one whose role isn't known yet, on the
@@ -406,12 +410,24 @@ impl PeerInterface {
         if let Some(message) = refusal {
             return Err(PeerError::Rejected { message });
         }
-        let staged = tokio::task::spawn_blocking(move || HostUpgrade.stage(&image))
-            .await
-            .map_err(|e| PeerError::Rejected {
-                message: e.to_string(),
-            })?
-            .map_err(|message| PeerError::Rejected { message })?;
+        let staged = tokio::task::spawn_blocking(move || {
+            if digest.is_none() {
+                return HostUpgrade.stage(&image);
+            }
+            // Only downloaded until it's known to be the one: the next
+            // reboot discards any other.
+            let got = HostUpgrade.download(&image)?;
+            if let Some(got) = &got {
+                crate::upgrade::as_checked(got, digest.as_deref())?;
+                HostUpgrade.apply_downloaded()?;
+            }
+            Ok(got)
+        })
+        .await
+        .map_err(|e| PeerError::Rejected {
+            message: e.to_string(),
+        })?
+        .map_err(|message| PeerError::Rejected { message })?;
         let Some(staged) = staged else {
             return Err(PeerError::Rejected {
                 message: "already running the newest image".into(),
@@ -477,6 +493,7 @@ impl PeerInterface {
                 crate::upgrade::Allow {
                     downgrade: allow_downgrade.unwrap_or(false),
                     skip: allow_skip.unwrap_or(false),
+                    scheduled: false,
                 },
                 false,
             )

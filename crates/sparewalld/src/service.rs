@@ -1091,8 +1091,12 @@ where
         image: Option<String>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<UpgradeCheckReply, FirewallError> {
-        let updates = with_core(&fw.core, &fw.events, |c| {
-            Ok(c.active_document()?.and_then(|d| d.updates))
+        let (held, updates) = with_core(&fw.core, &fw.events, |c| {
+            let d = c.active_document()?;
+            Ok((
+                d.as_ref().is_some_and(|d| d.cluster.hold),
+                d.and_then(|d| d.updates),
+            ))
         })
         .await?;
         let doc_channel = updates.as_ref().and_then(|u| u.channel.clone());
@@ -1143,14 +1147,8 @@ where
         let unready = crate::upgrade::verity_refusal(&target, &remote, &[("this node", own)]);
         // Nor one that this node, or its peer as it last said, has to
         // reach through another release (#619).
-        let peer = {
-            let p = fw.pair.lock().unwrap_or_else(|p| p.into_inner());
-            p.peer.clone().zip(p.peer_version.clone())
-        };
-        let mut nodes = vec![("this node", Some(sparewall_core::VERSION))];
-        if let Some((name, version)) = &peer {
-            nodes.push((name, Some(version)));
-        }
+        let peer = crate::upgrade::pair_peer(&fw.pair, held);
+        let nodes = crate::upgrade::both(sparewall_core::VERSION, peer.as_ref());
         let step = remote
             .as_ref()
             .ok()
@@ -1208,6 +1206,7 @@ where
             crate::upgrade::Allow {
                 downgrade: allow_downgrade.unwrap_or(false),
                 skip: allow_skip.unwrap_or(false),
+                scheduled: false,
             },
             true,
         )

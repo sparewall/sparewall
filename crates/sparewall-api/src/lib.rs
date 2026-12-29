@@ -813,8 +813,14 @@ pub struct UpgradeReply {
 
 #[zlink::proxy("org.sparewall.Peer")]
 pub trait PeerUpgradeProxy {
-    /// Stage `image` with bootc (signature enforced) and reboot into it.
-    async fn upgrade(&mut self, image: &str) -> zlink::Result<Result<UpgradeReply, PeerError>>;
+    /// Stage `image` with bootc (signature enforced) and reboot into it;
+    /// with `digest`, only if that is the image's (#619). Older nodes
+    /// ignore `digest`.
+    async fn upgrade(
+        &mut self,
+        image: &str,
+        digest: Option<&str>,
+    ) -> zlink::Result<Result<UpgradeReply, PeerError>>;
     /// Run a rolling upgrade on the callee, the master, for a caller that
     /// is the backup (`sparewall upgrade` run there). The first event is
     /// `{"type": "upgrade", "step": "plan", "plan": [...]}`, or a `failed`

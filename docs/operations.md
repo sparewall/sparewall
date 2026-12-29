@@ -1908,9 +1908,11 @@ there, starts the upgrade. It skips the window, and records why, unless:
   service's answer, the peer's fault seen from here, or, for SELinux
   denials, a condition the upgrade may be what fixes. A failed check
   always does;
-- the channel's image is of the same major version: a new one is recorded
-  as skipped, for someone to start. So is an image that doesn't say its
-  version, and one that either node has to reach through another release;
+- the channel's image is of the same major version as both nodes: a new
+  one is recorded as skipped, for someone to start. So is an image that
+  doesn't say its version, and one that either node has to reach through
+  another release. Only the image that was checked is installed: if the
+  channel moves meanwhile, the run stops;
 - no change waits for confirmation, and the pair is not held
   (`cluster.hold`);
 - in a pair, the two are in sync;

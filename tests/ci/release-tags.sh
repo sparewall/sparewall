@@ -227,6 +227,7 @@ done
 [ "$(from 0.3.2 0.3.0)" = "0.3.1 0.3.0" ] || fail "upgrade-from.sh 0.3.2 0.3.0: $(from 0.3.2 0.3.0), not 0.3.1 0.3.0"
 [ "$(from 0.3.2 0.2.0)" = "0.3.1 0.2.0" ] || fail "upgrade-from.sh 0.3.2 0.2.0: $(from 0.3.2 0.2.0)"
 [ -z "$(from 0.3.2 0.10.0)" ] || fail "upgrade-from.sh 0.3.2 0.10.0: $(from 0.3.2 0.10.0), not nothing"
+if from 0.3.2 0.2.9 2>/dev/null; then fail "upgrade-from.sh took an oldest release that doesn't exist"; fi
 # Also the oldest itself, the first of the candidate's major version, and
 # for a 1.x the newest 0.14.x, whose nodes don't read the label (#619).
 from1() {

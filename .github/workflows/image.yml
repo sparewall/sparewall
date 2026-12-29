@@ -128,7 +128,7 @@ jobs:
             oldest=$(sed -n 's/^LABEL org\.sparewall\.upgrade-from=//p' image/Containerfile)
             [[ $oldest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::image/Containerfile's org.sparewall.upgrade-from is '$oldest'"; exit 1; }
             from=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
-              --limit 100 --json tagName --jq '.[].tagName' | .github/upgrade-from.sh "$v" "$oldest")
+              --limit 1000 --json tagName --jq '.[].tagName' | .github/upgrade-from.sh "$v" "$oldest")
             # A rebuild also upgrades from its own release's media (#187).
             [ -z "$REBUILD" ] || from=$(printf '%s\n%s\n' "${v%%+*}" "$from" | sed '/^$/d')
             # Only from a release whose disk image is still published (one

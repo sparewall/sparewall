@@ -41,4 +41,8 @@ while read -r tag; do
     if [ -z "$latest" ] || below "$latest" "$r"; then latest=$r; fi
     if [ "${r%.*}" != "$series" ] && { [ -z "$minor" ] || below "$minor" "$r"; }; then minor=$r; fi
 done
+# A list cut short, or a wrong label: not a test to leave out unseen.
+if [ -n "$oldest" ] && [ -z "$named" ] && below "$oldest" "$core"; then
+    echo "$oldest, the oldest release to upgrade from, isn't among the releases" >&2; exit 1
+fi
 printf '%s\n' "$latest" "$minor" "$first" "$named" "$unread" | awk 'NF && !seen[$0]++'
