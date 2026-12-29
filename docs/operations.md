@@ -1649,12 +1649,16 @@ backup:
 A snapshot is kept if any rule keeps it, so the default keeps two days at
 full resolution and two years at monthly resolution. Rules that keep
 nothing are refused; `retention: {enabled: false}` keeps every snapshot,
-for a repository pruned elsewhere. In a pair, the master (or a standalone
+for a repository pruned elsewhere. **Set that for an append-only
+repository too:** it refuses deletions on purpose, so the clean-up would
+work until the first snapshot is due to go, about two days in with the
+default and hourly backups, and fail from then on. In a pair, the master (or a standalone
 node) also prunes (`--prune`), which removes the data no snapshot refers
 to; the standby only forgets. Both wait up to ten minutes for the other's
 repository lock (`--retry-lock`) instead of failing. A retention that
 fails leaves the backup itself successful: the `backup-retention` check
-turns **degraded**, and
+turns **degraded**, which holds back neither a failover to the node nor
+its scheduled upgrades (#593), and
 `sparewall_backup_retention_last_success_timestamp_seconds` stops moving.
 `retention` is schema revision 3.
 
@@ -1876,7 +1880,7 @@ there, starts the upgrade. It skips the window, and records why, unless:
 
 - health is `ok`, counting only the checks that bear on the node's
   fitness (#452). A degraded `blocklists`, `crypto-policy`, `dns-filters`, `devices`,
-  `tls`, `ddns`, `backup`, `upgrade`, `selinux`, `services` (degraded
+  `tls`, `ddns`, `backup`, `backup-retention`, `upgrade`, `verified-boot`, `selinux`, `services` (degraded
   only for the web UI and metrics units), `reach`, `ntp-nts`, `schedules`, `shaping`,
   `log-forwarding` or `seed` doesn't skip a window: an outside
   service's answer, the peer's fault seen from here, or, for SELinux
