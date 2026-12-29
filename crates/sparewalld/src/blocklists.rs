@@ -130,6 +130,16 @@ pub fn copy_for_peer(
     have_age: Option<i64>,
 ) -> sparewall_api::BlocklistCopyReply {
     let path = cached(&state_dir.join(CACHE_DIR), url);
+    // The list's old URL's (#627): not a copy of this one.
+    if carried_path(&path).exists() {
+        return sparewall_api::BlocklistCopyReply {
+            fetched: None,
+            age: None,
+            entries: None,
+            retry_in: retry_in(&path),
+            confirmed: None,
+        };
+    }
     let fetched = fetched_at(&path);
     let own = crate::kept::age_secs(&path);
     let newer = match (own, have_age, fetched, have) {
@@ -143,6 +153,7 @@ pub fn copy_for_peer(
         age: own,
         entries: newer.then(|| std::fs::read_to_string(&path).ok()).flatten(),
         retry_in: retry_in(&path),
+        confirmed: fetched.map(|_| true),
     }
 }
 
@@ -186,19 +197,38 @@ async fn from_master(
     path: &Path,
 ) -> Result<FromMaster, String> {
     use sparewall_api::PeerBlocklistProxy;
-    let have = fetched_at(path);
-    let have_age = crate::kept::age_secs(path);
+    // A copy carried over from the list's old URL isn't one of this URL's
+    // (#627): any the peer has is newer.
+    let own = !carried_path(path).exists();
+    let have = fetched_at(path).filter(|_| own);
+    let have_age = crate::kept::age_secs(path).filter(|_| own);
     let mut conn = crate::peer::connect(link).await?;
     let r = tokio::time::timeout(Duration::from_secs(60), conn.blocklist(url, have, have_age))
         .await
         .map_err(|_| "the peer did not answer in 60 s".to_string())?
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
+    take(path, r)
+}
+
+/// Keep the copy the peer sent, if it sent one.
+///
+/// An older peer can't say whether its copy is still the list's old URL's
+/// (#627). Over a carried copy it's worth nothing, so it's left. Without
+/// any copy it's better than none, but marked like a carried one, so the
+/// list is still fetched from its own URL.
+fn take(path: &Path, r: sparewall_api::BlocklistCopyReply) -> Result<FromMaster, String> {
+    let sure = r.confirmed == Some(true);
+    let carried = carried_path(path);
+    let none = FromMaster {
+        held: false,
+        retry_in: r.retry_in,
+    };
+    if !sure && carried.exists() {
+        return Ok(none);
+    }
     let Some(fetched) = r.fetched else {
-        return Ok(FromMaster {
-            held: false,
-            retry_in: r.retry_in,
-        });
+        return Ok(none);
     };
     if let Some(entries) = r.entries {
         // Its age by the peer's clock, as a time by this node's (#449);
@@ -207,8 +237,15 @@ async fn from_master(
             Some(a) => crate::kept::fetched_ago(a, SystemTime::now()),
             None => SystemTime::UNIX_EPOCH + Duration::from_secs(fetched.max(0) as u64),
         };
-        crate::kept::keep(path, entries.as_bytes(), when)
-            .map_err(|e| format!("cannot keep it: {e}"))?;
+        let fail = |e: std::io::Error| format!("cannot keep it: {e}");
+        if !sure && !path.exists() {
+            std::fs::create_dir_all(path.parent().expect("absolute path")).map_err(fail)?;
+            std::fs::write(&carried, "").map_err(fail)?;
+        }
+        crate::kept::keep(path, entries.as_bytes(), when).map_err(fail)?;
+        if sure {
+            let _ = std::fs::remove_file(&carried);
+        }
     }
     Ok(FromMaster {
         held: true,
@@ -989,6 +1026,56 @@ mod tests {
         // Nothing to carry: no mark is left.
         let (none, to) = (cached(dir.path(), "c"), cached(dir.path(), "d"));
         assert!(carry(&none, &to).is_err() && !carried_path(&to).exists());
+    }
+
+    /// #627, in a pair: a copy carried over from the old URL never passes
+    /// for one of the new URL's, whichever node holds it.
+    #[test]
+    fn a_carried_copy_is_not_the_peers_new_one() {
+        let (master, backup) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ago = |s| SystemTime::now() - Duration::from_secs(s);
+        let at = |d: &tempfile::TempDir, u| cached(&d.path().join(CACHE_DIR), u);
+        for d in [&master, &backup] {
+            crate::kept::keep(&at(d, "a"), b"198.51.100.1\n", ago(10)).unwrap();
+            carry(&at(d, "a"), &at(d, "b")).unwrap();
+        }
+        let b = at(&backup, "b");
+        let day = Duration::from_secs(86400);
+        // The master hasn't fetched the new URL, and backs off: it has no
+        // copy to give, only its wait.
+        let f = crate::filters::Failure {
+            why: "429".into(),
+            count: 1,
+            next: Instant::now() + Duration::from_secs(900),
+        };
+        save_retry(&at(&master, "b"), &f, b"key");
+        let r = copy_for_peer(master.path(), "b", None, None);
+        assert!(r.fetched.is_none() && r.entries.is_none() && r.retry_in.is_some());
+        // Nor to a node with no copy at all.
+        let empty = tempfile::tempdir().unwrap();
+        let to = at(&empty, "b");
+        assert!(!take(&to, r).unwrap().held && !to.exists());
+        // It fetches it, seconds after the old URL's: the backup, which
+        // says it has none, gets it, and it's no longer due there.
+        let m = at(&master, "b");
+        crate::kept::keep(&m, b"203.0.113.9\n", ago(0)).unwrap();
+        std::fs::remove_file(carried_path(&m)).unwrap();
+        let r = copy_for_peer(master.path(), "b", None, None);
+        assert!(due(&b, day, true));
+        assert!(take(&b, r).unwrap().held);
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "203.0.113.9\n");
+        assert!(!due(&b, day, true));
+        // An older peer doesn't say whose copy it is: left, over a carried
+        // one; taken into an empty cache, and the list still due.
+        let older = || sparewall_api::BlocklistCopyReply {
+            confirmed: None,
+            ..copy_for_peer(master.path(), "b", None, None)
+        };
+        carry(&at(&backup, "a"), &b).unwrap();
+        assert!(!take(&b, older()).unwrap().held);
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "198.51.100.1\n");
+        assert!(take(&to, older()).unwrap().held);
+        assert!(to.exists() && due(&to, day, true));
     }
 
     /// #410: one node of a pair fetches.

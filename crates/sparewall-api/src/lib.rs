@@ -669,6 +669,11 @@ pub struct BlocklistCopyReply {
     /// The kept copy, one entry per line: only when newer than the
     /// caller's (`have`).
     pub entries: Option<String>,
+    /// The copy came from `url` itself (#627). A callee whose copy is
+    /// still its list's old URL's says that it has none; an older callee
+    /// can't tell, and leaves this out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<bool>,
 }
 
 #[zlink::proxy("org.sparewall.Peer")]
