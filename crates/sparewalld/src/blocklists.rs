@@ -374,6 +374,42 @@ struct State {
     /// The list came back empty once after having entries: kept the last
     /// copy; a second empty answer is taken (#447).
     empty_held: bool,
+    /// The inside networks the list covers, which it never drops (#603).
+    covers: Vec<String>,
+    /// An entry so wide that the list is almost surely a mistake.
+    wide: Option<String>,
+}
+
+/// The inside networks `p` holds an address of, by name.
+fn covered(doc: &Document, p: &Parsed) -> Vec<String> {
+    use ipnet::Ipv4Net;
+    use sparewall_config::caps::is_inside;
+    let overlap = |a: &Ipv4Net, b: &Ipv4Net| a.contains(b) || b.contains(a);
+    doc.networks
+        .iter()
+        .filter(|(_, n)| is_inside(n.role))
+        .filter(|(_, n)| {
+            let v6 = n.ipv6.as_ref();
+            n.addresses
+                .values()
+                .chain(&n.vip)
+                .chain(&n.extra_vips)
+                .any(|a| p.v4.iter().any(|e| overlap(&a.0.trunc(), e)))
+                || v6
+                    .into_iter()
+                    .flat_map(|v| v.addresses.values().chain(&v.vip))
+                    .any(|a| p.v6.iter().any(|e| e.contains(a)))
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// An entry of `p` that covers half of a family's addresses or more.
+fn too_wide(p: &Parsed) -> Option<String> {
+    let v4 = p.v4.iter().find(|e| e.prefix_len() <= 1);
+    let v6 = p.v6.iter().find(|e| e.prefix_len() <= 1);
+    v4.map(ToString::to_string)
+        .or_else(|| v6.map(ToString::to_string))
 }
 
 /// How long a copy no list names any more is kept, so a change rolled
@@ -483,12 +519,23 @@ fn assess(
                 a.as_secs() / 3600
             )),
             Some(a) => fine.push(format!(
-                "{name}: {n} entries, fetched {} min ago{}",
+                "{name}: {n} entries, fetched {} min ago{}{}",
                 a.as_secs() / 60,
                 s.and_then(|s| s.from.as_deref())
                     .map(|p| format!(" by {p}"))
+                    .unwrap_or_default(),
+                s.filter(|s| !s.covers.is_empty())
+                    .map(|s| format!(
+                        " (it covers {}, which stay reachable from inside)",
+                        s.covers.join(", ")
+                    ))
                     .unwrap_or_default()
             )),
+        }
+        if let Some(w) = s.and_then(|s| s.wide.as_ref()) {
+            bad.push(format!(
+                "{name}: it holds {w}, which covers half of all addresses or more"
+            ));
         }
         if let Some(s) = s
             && s.load_failures.0 > 1
@@ -828,6 +875,8 @@ pub async fn blocklist_loop(
                 }
             }
             let st = state.entry(name.clone()).or_default();
+            st.covers = doc.as_ref().map(|d| covered(d, &p)).unwrap_or_default();
+            st.wide = too_wide(&p);
             st.load_failures = match load_error {
                 Some(e) => (st.load_failures.0 + 1, e),
                 None => (0, String::new()),
@@ -1207,6 +1256,59 @@ mod tests {
             load_script("bl_x_6", &[]),
             "flush set inet sparewall bl_x_6\n"
         );
+    }
+
+    /// #603: a list that covers an inside network says so, and one as
+    /// wide as a default route is degraded.
+    #[test]
+    fn a_list_that_covers_the_inside_says_so() {
+        let text = include_str!("../../../examples/standalone.yaml");
+        let doc = sparewall_config::parse(text, sparewall_config::Format::Yaml).unwrap();
+        let p = blocklists::parse("10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n192.0.2.0/24\n");
+        let inside = covered(&doc, &p);
+        assert!(
+            !inside.is_empty() && !inside.contains(&"wan".to_string()),
+            "{inside:?}"
+        );
+        assert_eq!(too_wide(&p), None);
+        assert!(covered(&doc, &blocklists::parse("203.0.113.77\n")).is_empty());
+        assert_eq!(
+            too_wide(&blocklists::parse("0.0.0.0/0\n")).as_deref(),
+            Some("0.0.0.0/0")
+        );
+        assert_eq!(
+            too_wide(&blocklists::parse("::/0\n")).as_deref(),
+            Some("::/0")
+        );
+        assert_eq!(too_wide(&blocklists::parse("224.0.0.0/3\n")), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://a.example/l".to_string();
+        std::fs::write(cached(dir.path(), &url), "10.0.0.0/8\n").unwrap();
+        let lists = [("a".to_string(), (url, 3600))].into();
+        let counts = [("a".to_string(), 1)].into();
+        let check = |s: State| {
+            assess(
+                &lists,
+                dir.path(),
+                &[("a".to_string(), s)].into(),
+                &counts,
+                true,
+            )
+            .remove(0)
+        };
+        let c = check(State {
+            covers: vec!["users".into()],
+            ..State::default()
+        });
+        assert_eq!(c.level, Level::Ok, "{}", c.message);
+        assert!(c.message.contains("it covers users"), "{}", c.message);
+        let c = check(State {
+            wide: Some("0.0.0.0/0".into()),
+            ..State::default()
+        });
+        assert_eq!(c.level, Level::Degraded);
+        assert!(c.message.contains("0.0.0.0/0"), "{}", c.message);
     }
 
     #[test]
