@@ -544,14 +544,13 @@ mod tests {
         async move {
             let root = {
                 let f = f.clone();
-                varlink::serve(root, move || f.clone())
+                varlink::serve(root, usize::MAX, move || f.clone())
             };
-            let api = varlink::serve(api, move || {
+            let api = varlink::serve(api, usize::MAX, move || {
                 let s = Session::default();
                 Guard::new(f.restricted(s.clone()), s, state.clone())
             });
-            let r = tokio::try_join!(root, api);
-            panic!("a server ended: {r:?}");
+            tokio::join!(root, api);
         }
     }
 

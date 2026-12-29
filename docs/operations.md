@@ -925,6 +925,7 @@ blocklists:
   - what a WAN learns its addresses and routes with, whoever sends it: DHCP and DHCPv6 replies, VRRP, and link-local IPv6 (router advertisements, neighbour discovery), so a list can't take a DHCP-learned gateway away;
   - the endpoints of VPN peers and VPN providers given as addresses;
   - each remote-access VPN's own ports on the firewall (`listen_port`, and over IPv4 `extra_ports`), from anywhere, so a laptop or phone on a listed network, such as a hotel's or a shared mobile address, still brings its tunnel up. WireGuard answers only its peers' keys, so a listed address gains nothing there. A UDP port forward from the WAN on the same port keeps the port under the lists;
+  - with `outbound`, what the inside networks and VPN clients send to the firewall itself (SSH, the web UI, DNS, DHCP), to each other, and as broadcast or multicast, so a list that holds the private ranges, as some widely used ones do, can't lock you out (#603). This goes by the address the packet is sent to, before port forwarding: an inside client that uses a forward by the firewall's own address isn't held up by a list that names the server behind it. A network reached over a VPN that carries a default route isn't covered, nor is one behind a VPN provider: list those in `allow`;
   - each list's own `allow` entries.
 
   `outbound` applies to traffic from the inside networks only: not to the node's own, or a pair's sync link.
@@ -933,7 +934,7 @@ blocklists:
 - **Size:** at most 250,000 entries a list, each about a third of a kilobyte of kernel memory (so about 85 MiB at the limit, on each node of a pair). A list is loaded in one step, so it's never half there. Health says when a list is cut short.
 - **Visibility:**
   - **Counters:** packets and bytes dropped per list and direction are on `/metrics`, as `sparewall_rule_packets_total{rule="blocklist:<name>:<direction>"}`, and each set's size as well.
-  - **Health:** the `blocklists` check lists each list's entries and when it was fetched. It's degraded for a list never fetched once a fetch failed, one not fetched for three times its `refresh`, or one cut at the limit.
+  - **Health:** the `blocklists` check lists each list's entries and when it was fetched. It's degraded for a list never fetched once a fetch failed, one not fetched for three times its `refresh`, one cut at the limit, or one with an entry that covers half of all addresses or more (`0.0.0.0/0`), which is almost surely a mistake. It says when a list covers an inside network.
 
 ### CrowdSec's blocklists
 
@@ -1269,6 +1270,7 @@ running system, each repeated on every health request:
 | `replication` | Every replication-only interface (the sync network, and a port carrying nothing else) exists and is up. Losing one is **degraded**, never failed: traffic still flows, so the gateway addresses stay where they are while the pair stops replicating | |
 | `services` | Every provider unit the generation needs (Kea, Unbound, keepalived, conntrackd, ulogd, journal-upload or rsyslog, Prometheus, Rosenpass) is active in systemd. A management service down (the web UI, Prometheus, Rosenpass) is degraded, not failed | That a daemon still runs the files installed for it; those passed the daemon's own config test before they were installed |
 | `pair`, `tls`, `backup` | Sync tunnel and peer state, certificate validity, the last backup | |
+| `vrrp` | In a pair, there only when something is wrong: both nodes have been master, or neither has, for more than 30 seconds (for neither, at least four times `cluster.vrrp.advert_interval_cs`, since an election takes three). With two masters, both hold the gateway addresses, which means VRRP (IP protocol 112) isn't passing between them: look for a switch that filters it, or multicast. Degraded, never failed, and it holds back a scheduled upgrade. A held pair (`cluster.hold`) has no master on purpose | Roles while the peer doesn't answer over the sync tunnel |
 | `sync-pq` | In a pair (unless `cluster.sync_post_quantum` is false), the sync tunnel holds a post-quantum preshared key from Rosenpass, exchanged with the peer in the last 10 minutes; it says how long ago. Degraded, never failed: without a fresh key the tunnel keeps the last one, or WireGuard's own key exchange before the first ([pairing.md](pairing.md#the-sync-tunnels-post-quantum-key)) | |
 | `tunnels` | On the node that holds them (standalone, or the master), every site-to-site peer with a `keepalive`, and every VPN client, has had a handshake in the last three minutes. Degraded, never failed | Peers without a keepalive, whose idle tunnels have no handshakes |
 | `ipv6` | Once a network has IPv6: each WAN with IPv6 has an IPv6 default route, and a `dhcpv6` WAN has a delegated prefix for the `delegated` networks. Degraded, never failed: IPv4 still flows | That hosts on the inside networks have taken addresses |
@@ -1647,12 +1649,16 @@ backup:
 A snapshot is kept if any rule keeps it, so the default keeps two days at
 full resolution and two years at monthly resolution. Rules that keep
 nothing are refused; `retention: {enabled: false}` keeps every snapshot,
-for a repository pruned elsewhere. In a pair, the master (or a standalone
+for a repository pruned elsewhere. **Set that for an append-only
+repository too:** it refuses deletions on purpose, so the clean-up would
+work until the first snapshot is due to go, about two days in with the
+default and hourly backups, and fail from then on. In a pair, the master (or a standalone
 node) also prunes (`--prune`), which removes the data no snapshot refers
 to; the standby only forgets. Both wait up to ten minutes for the other's
 repository lock (`--retry-lock`) instead of failing. A retention that
 fails leaves the backup itself successful: the `backup-retention` check
-turns **degraded**, and
+turns **degraded**, which holds back neither a failover to the node nor
+its scheduled upgrades (#593), and
 `sparewall_backup_retention_last_success_timestamp_seconds` stops moving.
 `retention` is schema revision 3.
 
@@ -1874,7 +1880,7 @@ there, starts the upgrade. It skips the window, and records why, unless:
 
 - health is `ok`, counting only the checks that bear on the node's
   fitness (#452). A degraded `blocklists`, `crypto-policy`, `dns-filters`, `devices`,
-  `tls`, `ddns`, `backup`, `upgrade`, `selinux`, `services` (degraded
+  `tls`, `ddns`, `backup`, `backup-retention`, `upgrade`, `verified-boot`, `selinux`, `services` (degraded
   only for the web UI and metrics units), `reach`, `ntp-nts`, `schedules`, `shaping`,
   `log-forwarding` or `seed` doesn't skip a window: an outside
   service's answer, the peer's fault seen from here, or, for SELinux

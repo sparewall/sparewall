@@ -594,9 +594,9 @@ at fw1 'sudo nft list set inet sparewall bl_test_6' | grep -q '2001:db8:dead::/4
 if ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null 2>&1; then
     fail "the client reached 198.18.0.1, which the blocklist names (outbound)"
 fi
-bl_count() { # direction: packets the rule dropped
+bl_count() { # direction [list]: packets the rule dropped
     at fw1 'sudo nft list chain inet sparewall blocklists' \
-        | awk -v c="blocklist:test:$1" 'index($0, c) && /ip saddr|ip daddr/ { for (i = 1; i < NF; i++) if ($i == "packets") n += $(i + 1) } END { print n + 0 }'
+        | awk -v c="blocklist:${2:-test}:$1" 'index($0, c) && /ip saddr|ip daddr/ { for (i = 1; i < NF; i++) if ($i == "packets") n += $(i + 1) } END { print n + 0 }'
 }
 [ "$(bl_count outbound)" -gt 0 ] || fail "the outbound rule counted nothing"
 in0=$(bl_count inbound)
@@ -663,6 +663,40 @@ fi
 kill "$whoami" 2>/dev/null || true
 jq -n '{forwards: {"bl-fwd": null}}' | at fw1 'cat > /tmp/bl.json'
 at fw1 'sudo sparewall merge -f /tmp/bl.json --confirm 0' >/dev/null
+# A list that holds the private ranges, broadcast and multicast, then
+# everything: the admin and the client still reach the firewall (#603).
+# The admin's address is in management.sources, which doesn't help: the
+# destination here is the firewall's own.
+printf '198.18.0.1\n0.0.0.0/8\n10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n224.0.0.0/3\nfc00::/7\nfe80::/10\nff00::/8\n' > "$bl/private.txt"
+printf '0.0.0.0/0\n::/0\n' > "$bl/all.txt"
+for l in private all; do
+    jq -n --arg l "$l" --arg u "http://198.18.0.1:8088/$l.txt" '{blocklists: {test: null, private: null, all: null}} | .blocklists[$l] = {url: $u, direction: ["inbound", "outbound"]}' \
+        | at fw1 'cat > /tmp/bl.json'
+    at fw1 'sudo sparewall merge -f /tmp/bl.json --confirm 0' >/dev/null
+    case $l in private) has=192.168.0.0/16 ;; all) has=0.0.0.0/0 ;; esac
+    bl_wide() { at fw1 'sudo nft list set inet sparewall bl_'"$l"'_4' | grep -qF "$has"; }
+    wait_for 90 "fw1 to load $l.txt, over the admin's SSH" bl_wide
+    out3=$(bl_count outbound $l)
+    ns tadmin timeout 5 bash -c 'exec 3<>/dev/tcp/192.168.1.2/443' \
+        || fail "with $l.txt, the admin can't reach the node's HTTPS"
+    ns tclient ping -c 2 -W 2 192.168.1.2 >/dev/null || fail "with $l.txt, the client can't ping the node"
+    ns tclient python3 -c 'import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+s.sendto(b"x", ("255.255.255.255", 67))
+s.sendto(b"x", ("224.0.0.251", 5353))'
+    sleep 1
+    [ "$(bl_count outbound $l)" = "$out3" ] || fail "with $l.txt, what the client sent to the firewall, or as broadcast or multicast, was dropped"
+    if ns tclient python3 "$HERE/echo.py" ask 198.18.0.1 7002 >/dev/null 2>&1; then
+        fail "with $l.txt, the client reached the listed 198.18.0.1"
+    fi
+    [ "$(bl_count outbound $l)" -gt "$out3" ] || fail "with $l.txt, the client's connection out wasn't counted"
+done
+bl_says() { status fw1 | jq -e '.health.checks[] | select(.name == "blocklists") | .level == "degraded" and (.message | contains("0.0.0.0/0"))'; }
+wait_for 60 "health to say that the list covers everything" bl_says
+jq -n '{blocklists: {all: null, test: {url: "http://198.18.0.1:8088/list.txt", refresh: "15m", direction: ["outbound"]}}}' | at fw1 'cat > /tmp/bl.json'
+at fw1 'sudo sparewall merge -f /tmp/bl.json --confirm 0' >/dev/null
+wait_for 90 "fw1 to load the first list again" bl_holds
 # The kept copy: with the server gone and the set emptied, a restarted
 # coordinator loads the list it kept.
 kill "$(cat "$bl/http.pid")" 2>/dev/null || true

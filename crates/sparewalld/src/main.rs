@@ -227,6 +227,13 @@ fn root_only(socket: &Path) -> Result<std::os::unix::net::UnixListener, String> 
         .map_err(|e| format!("{}: {e}", socket.display()))
 }
 
+/// Connections served at once on the restricted socket, which every local
+/// user can open (#622). `sparewall-httpd` takes one for each API request.
+/// With HTTPS's own limit (`http::Limits`, two descriptors for each
+/// connection it passes to httpd), about 200 of the usual 1024 are left
+/// for the rest of the daemon.
+const API_CONNECTIONS: usize = 256;
+
 /// Bind the restricted socket: open to every local user, since each call
 /// on it needs a token (SELinux decides which domains may connect).
 fn api_listener(socket: &Path) -> std::io::Result<tokio::net::UnixListener> {
@@ -430,7 +437,7 @@ fn run(args: Args) -> Result<(), String> {
             wake.clone(),
             changes.clone(),
         );
-        let server = varlink::serve(l, {
+        let server = varlink::serve(l, usize::MAX, {
             let f = firewall.clone();
             move || f.clone()
         });
@@ -440,6 +447,7 @@ fn run(args: Args) -> Result<(), String> {
         let health_server = varlink::serve(
             tokio::net::UnixListener::from_std(root_only(&health_socket)?)
                 .map_err(|e| e.to_string())?,
+            usize::MAX,
             {
                 let f = firewall.clone();
                 move || f.clone()
@@ -455,7 +463,7 @@ fn run(args: Args) -> Result<(), String> {
                 }
             };
             let state = args.state.clone();
-            varlink::serve(l, move || {
+            varlink::serve(l, API_CONNECTIONS, move || {
                 let session = access::Session::default();
                 access::Guard::new(firewall.restricted(session.clone()), session, state.clone())
             })
@@ -464,10 +472,10 @@ fn run(args: Args) -> Result<(), String> {
         // The peer service, reached only through the sync-tunnel listener.
         let peer_socket = args.socket.with_file_name("org.sparewall.Peer");
         let peer_server = zlink::Server::new(
-            zlink::tokio::unix::Listener::from(
+            varlink::Retrying(zlink::tokio::unix::Listener::from(
                 tokio::net::UnixListener::from_std(root_only(&peer_socket)?)
                     .map_err(|e| e.to_string())?,
-            ),
+            )),
             peer::PeerService::new(core.clone(), tx.clone(), wake.clone(), pair.clone(), changes),
         );
         let fifo = if args.fake_system {
@@ -516,7 +524,7 @@ fn run(args: Args) -> Result<(), String> {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .map_err(|e| e.to_string())?;
         tokio::select! {
-            r = server => r.map_err(|e| format!("varlink server: {e}")),
+            never = server => match never {},
             () = ticker(core.clone(), tx.clone()) => Ok(()),
             () = async {
                 if args.fake_system {
@@ -541,8 +549,8 @@ fn run(args: Args) -> Result<(), String> {
             () = dhcp_ha::takeover_loop(core.clone(), tx.clone(), pair.clone()) => Ok(()),
             () = https => Ok(()),
             r = peer_server.run() => r.map_err(|e| format!("peer server: {e}")),
-            r = health_server => r.map_err(|e| format!("health server: {e}")),
-            r = api_server => r.map_err(|e| format!("restricted socket: {e}")),
+            never = health_server => match never {},
+            never = api_server => match never {},
             () = peer::listener(
                 core.clone(),
                 tx.clone(),
