@@ -43,6 +43,7 @@ impl Level {
 /// new one, gates.
 pub const ADVISORY: &[&str] = &[
     "backup",
+    "backup-retention",
     "blocklists",
     "crypto-policy",
     "ddns",
@@ -125,6 +126,92 @@ impl Health {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    /// Checks that hold a node back on purpose while degraded: they bear on
+    /// carrying traffic, or on the pair's or the configuration's state.
+    const GATING: &[&str] = &[
+        "applied",
+        "bonds",
+        "clock",
+        "confirm",
+        "dhcp",
+        "dns-listen",
+        "dns-tls",
+        "generation",
+        "held",
+        "ipv6",
+        "links",
+        "nft",
+        "pair",
+        "peer-generation",
+        "replication",
+        "resolved",
+        "sync-pq",
+        "tunnels",
+        "vpn",
+        "vrrp",
+    ];
+
+    /// The names given to `Check::new` in the crates' sources, tests left
+    /// out: a literal, or a `CHECK` constant of the same file (or the one
+    /// in this file).
+    fn names_in_the_sources() -> std::collections::BTreeSet<String> {
+        fn sources(dir: &std::path::Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    sources(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    out.push(text.split("#[cfg(test)]").next().unwrap().to_string());
+                }
+            }
+        }
+        let mut files = Vec::new();
+        for c in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).unwrap() {
+            let src = c.unwrap().path().join("src");
+            if src.is_dir() {
+                sources(&src, &mut files);
+            }
+        }
+        let literal = |s: &str| Some(s.strip_prefix('"')?.split_once('"')?.0.to_string());
+        let mut names = std::collections::BTreeSet::new();
+        for text in &files {
+            for call in text.split("Check::new(").skip(1) {
+                let arg = call.split(',').next().unwrap().trim();
+                let name = if arg == "CLOCK_CHECK" {
+                    Some(CLOCK_CHECK.to_string())
+                } else {
+                    literal(arg).or_else(|| {
+                        let def = format!("const {arg}: &str = ");
+                        literal(text.split_once(&def)?.1)
+                    })
+                };
+                names.insert(name.unwrap_or_else(|| panic!("which check is {arg:?}?")));
+            }
+        }
+        names
+    }
+
+    /// #593: a new check is put in one list or the other, on purpose: in
+    /// neither, it would hold back failover and scheduled upgrades unseen.
+    #[test]
+    fn every_check_is_advisory_or_gates_on_purpose() {
+        let names = names_in_the_sources();
+        assert!(
+            names.len() > 25 && names.contains("backup-retention"),
+            "{names:?}"
+        );
+        for n in &names {
+            let n = n.as_str();
+            assert!(
+                ADVISORY.contains(&n) != GATING.contains(&n),
+                "{n}: put it in ADVISORY if a node with it degraded can still take the \
+                 gateway addresses and be upgraded, or else in GATING (and in \
+                 docs/operations.md, \"Scheduled upgrades\")"
+            );
+        }
+    }
 
     /// #452: the gates' level leaves out degraded advisory checks only.
     #[test]
