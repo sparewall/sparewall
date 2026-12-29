@@ -622,6 +622,16 @@ udp_from_listed 51999
 [ "$(bl_count inbound)" -gt "$in1" ] || fail "datagrams from the listed 203.0.113.3 to port 51999 weren't dropped by the blocklist"
 jq -e '.health.checks[] | select(.name == "blocklists") | .level == "ok" and (.message | contains("test: 4 entries"))' \
     <<<"$(status fw1)" >/dev/null || fail "the blocklists check: $(status fw1 | jq -c '.health.checks[] | select(.name == "blocklists")')"
+# A new URL is fetched at once, though the old one's copy is fresh (#627).
+sed 's/^203\.0\.113\.3 /203.0.113.4 /' "$bl/list.txt" > "$bl/moved.txt"
+bl_url() { # file entry: move the list to the file, and wait for the entry
+    jq -n --arg u "http://198.18.0.1:8088/$1" '{blocklists: {test: {url: $u}}}' | at fw1 'cat > /tmp/bl.json'
+    at fw1 'sudo sparewall merge -f /tmp/bl.json --confirm 0' >/dev/null
+    bl_moved() { at fw1 'sudo nft list set inet sparewall bl_test_4' | grep -qwF "$2"; }
+    wait_for 90 "fw1 to load $1, the list's new URL" bl_moved "$1" "$2"
+}
+bl_url moved.txt 203.0.113.4
+bl_url list.txt 203.0.113.3
 # Each direction is about who starts a connection (#392). With inbound
 # only, the LAN client still reaches the listed 198.18.0.1, and gets its
 # replies; nothing is counted.

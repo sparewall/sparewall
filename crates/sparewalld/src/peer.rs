@@ -542,6 +542,7 @@ impl PeerInterface {
                     age: None,
                     entries: None,
                     retry_in: None,
+                    confirmed: None,
                 });
             }
             Ok(crate::blocklists::copy_for_peer(
