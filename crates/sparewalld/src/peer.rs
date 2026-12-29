@@ -877,6 +877,12 @@ pub enum Misfit {
 /// this node's view of the peer's role, take less.
 const MISFIT_AFTER: Duration = Duration::from_secs(30);
 
+/// The same for no master, with adverts every `advert`: both nodes start
+/// as backups, and the first election waits just over three intervals.
+fn no_master_after(advert: Duration) -> Duration {
+    MISFIT_AFTER.max(advert * 4)
+}
+
 /// Whether the two nodes' roles fit together. A role that isn't known (the
 /// peer doesn't answer, or keepalived hasn't said) proves nothing.
 fn misfit(own: Option<&str>, peer: Option<&str>) -> Option<Misfit> {
@@ -898,10 +904,15 @@ fn since(
         .or_else(|| Some((now, std::time::Instant::now())))
 }
 
-/// The `vrrp` check: degraded once the roles haven't fitted for
-/// [`MISFIT_AFTER`]. Not failed, which would move the addresses.
-fn role_check(misfit: Misfit, for_: Duration, peer: &str) -> Option<Check> {
-    if for_ < MISFIT_AFTER {
+/// The `vrrp` check: degraded once the roles haven't fitted for longer
+/// than a handover or an election takes. Not failed, which would move the
+/// addresses.
+fn role_check(misfit: Misfit, for_: Duration, advert: Duration, peer: &str) -> Option<Check> {
+    let after = match misfit {
+        Misfit::BothMaster => MISFIT_AFTER,
+        Misfit::NoMaster => no_master_after(advert),
+    };
+    if for_ < after {
         return None;
     }
     let msg = match misfit {
@@ -1139,6 +1150,11 @@ async fn sync_once(
     let mut checks = set_checks(&status);
     // A held pair has no master, on purpose (`held` says so).
     let hold = doc.as_ref().is_some_and(|d| d.cluster.hold);
+    let advert = doc
+        .as_ref()
+        .and_then(|d| d.cluster.vrrp.as_ref()?.advert_interval_cs)
+        .unwrap_or(100);
+    let advert = Duration::from_millis(u64::from(advert) * 10);
     {
         // The role belongs to the keepalived reader, which may have moved
         // it while this pass was talking to the peer: keep its value.
@@ -1150,7 +1166,7 @@ async fn sync_once(
         );
         if let Some((m, at)) = status.misfit {
             let peer = status.peer.as_deref().unwrap_or("the peer");
-            checks.extend(role_check(m, at.elapsed(), peer));
+            checks.extend(role_check(m, at.elapsed(), advert, peer));
         }
         status.reach = std::mem::take(&mut p.reach);
         status.delegated = std::mem::take(&mut p.delegated);
@@ -1622,6 +1638,7 @@ mod tests {
         for (own, peer) in [(m, b), (b, m), (f, m), (m, None), (None, m), (b, None)] {
             assert_eq!(misfit(own, peer), None, "{own:?} {peer:?}");
         }
+        let s1 = Duration::from_secs(1);
         // The time runs from when it began, and starts again when it ends
         // or turns into the other.
         let t0 = std::time::Instant::now() - Duration::from_secs(60);
@@ -1632,14 +1649,19 @@ mod tests {
         assert!(m == Misfit::NoMaster && at > t0);
 
         assert_eq!(
-            role_check(Misfit::BothMaster, Duration::from_secs(29), "fw2"),
+            role_check(Misfit::BothMaster, Duration::from_secs(29), s1, "fw2"),
             None
         );
-        let c = role_check(Misfit::BothMaster, MISFIT_AFTER, "fw2").unwrap();
+        let c = role_check(Misfit::BothMaster, MISFIT_AFTER, s1, "fw2").unwrap();
         assert_eq!((c.name.as_str(), c.level), ("vrrp", Level::Degraded));
         assert!(c.message.contains("fw2 are both master"), "{}", c.message);
-        let c = role_check(Misfit::NoMaster, MISFIT_AFTER, "fw2").unwrap();
+        let c = role_check(Misfit::NoMaster, MISFIT_AFTER, s1, "fw2").unwrap();
         assert!(c.message.starts_with("neither"), "{}", c.message);
+        // With long intervals, the first election takes longer.
+        let slow = Duration::from_secs(15);
+        let at = |m, s| role_check(m, Duration::from_secs(s), slow, "fw2").is_some();
+        assert!(!at(Misfit::NoMaster, 59) && at(Misfit::NoMaster, 60));
+        assert!(at(Misfit::BothMaster, 30));
     }
 
     /// #419: a call the peer never answers ends, as unreachable.
