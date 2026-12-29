@@ -1912,7 +1912,10 @@ there, starts the upgrade. It skips the window, and records why, unless:
   one is recorded as skipped, for someone to start. So is an image that
   doesn't say its version, and one that either node has to reach through
   another release. Only the image that was checked is installed: if the
-  channel moves meanwhile, the run stops;
+  channel moves during the run, it stops, which counts as a failure (below).
+  The next try may then find the other image already staged: reboot, or
+  remove it with `ostree admin undeploy 0`. A window never moves either
+  node to an older release;
 - no change waits for confirmation, and the pair is not held
   (`cluster.hold`);
 - in a pair, the two are in sync;

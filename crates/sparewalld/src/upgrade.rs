@@ -422,7 +422,8 @@ pub const NOT_SCHEDULED: &str = "not in a window: ";
 
 /// Why a scheduled upgrade doesn't move to this image (#619): a new major
 /// version for one of the nodes, or one that can't be ruled out, since it's
-/// someone's to start; or one a node has to reach through another release.
+/// someone's to start; one older than a node runs; or one a node has to
+/// reach through another release.
 pub fn schedule_refusal(remote: &Remote, nodes: &[(&str, Option<&str>)]) -> Option<String> {
     let by_hand = "start it with sparewall upgrade";
     let Some(version) = remote
@@ -436,6 +437,15 @@ pub fn schedule_refusal(remote: &Remote, nodes: &[(&str, Option<&str>)]) -> Opti
     };
     for (name, runs) in nodes {
         match runs.and_then(|r| crosses_major(r, Some(version))) {
+            // Nor backwards, for either: a pair left half upgraded by hand.
+            Some(false)
+                if compare_versions(runs.unwrap_or_default(), Some(version)) == Compared::Older =>
+            {
+                return Some(format!(
+                    "{name} runs {}, newer than {version}: a window doesn't move a node back",
+                    runs.unwrap_or_default()
+                ));
+            }
             Some(false) => {}
             Some(true) => {
                 return Some(format!(
@@ -526,6 +536,39 @@ pub struct Allow {
     pub scheduled: bool,
 }
 
+/// Whether the versions of `nodes`, this one first, let them move to
+/// `target`, and the digest a scheduled run may deploy. The tag may have
+/// moved since the window looked at it, and the peer's version is asked
+/// now, so a scheduled run's rules are checked here again, and a refusal is
+/// a skip as it was there, not a failure that blocks the next windows.
+fn version_rules(
+    target: &str,
+    remote: &Result<Remote, String>,
+    allow: Allow,
+    nodes: &[(&str, Option<&str>)],
+) -> Result<Option<String>, String> {
+    if allow.scheduled {
+        let digest = match remote {
+            Err(e) => Err(format!("cannot check the channel: {e}")),
+            Ok(r) => match schedule_refusal(r, nodes) {
+                Some(why) => Err(why),
+                None => r
+                    .digest
+                    .clone()
+                    .ok_or_else(|| format!("the registry gave no digest for {target}")),
+            },
+        };
+        return digest.map(Some).map_err(|e| format!("{NOT_SCHEDULED}{e}"));
+    }
+    let running = nodes[0].1.unwrap_or_default();
+    match older_refusal(running, target, remote, allow.downgrade)
+        .or_else(|| step_refusal(target, remote, nodes, allow.skip))
+    {
+        Some(why) => Err(why),
+        None => Ok(None),
+    }
+}
+
 /// The checks of the target before anything is touched: never backwards,
 /// and never past a release it has to go through, unless asked; and never
 /// an image that requires fs-verity on a node that isn't ready. `peer`:
@@ -544,20 +587,10 @@ async fn check_target(
         .await
         .map_err(|e| e.to_string())?;
     let running = sparewall_core::VERSION;
-    if let Some(why) = older_refusal(running, target, &remote, allow.downgrade) {
-        return Err(why);
-    }
     // This node first: the peer needn't be asked for its refusal.
-    if let Some(why) = step_refusal(target, &remote, &[(node, Some(running))], allow.skip) {
-        return Err(why);
-    }
-    let r = match &remote {
-        Ok(r) => r,
-        Err(e) if allow.scheduled => {
-            return Err(format!("{NOT_SCHEDULED}cannot check the channel: {e}"));
-        }
-        Err(_) => return Ok(None),
-    };
+    let own = (node, Some(running));
+    let mut digest = version_rules(target, &remote, allow, &[own])?;
+    let Ok(r) = &remote else { return Ok(None) };
     let theirs = match peer {
         Some((name, link))
             if r.requires_verity || r.upgrade_from.is_some() || r.version.is_some() =>
@@ -568,32 +601,21 @@ async fn check_target(
             }
             .hello()
             .await
-            .map_err(|e| format!("{name} can't be asked whether it can move to {target}: {e}"))?;
+            .map_err(|e| {
+                let why = format!("{name} can't be asked whether it can move to {target}: {e}");
+                match allow.scheduled {
+                    true => format!("{NOT_SCHEDULED}{why}"),
+                    false => why,
+                }
+            })?;
             Some((name, hello))
         }
         _ => None,
     };
-    if let Some((name, h)) = &theirs
-        && let Some(why) =
-            step_refusal(target, &remote, &[(name, h.version.as_deref())], allow.skip)
-    {
-        return Err(why);
+    if let Some((name, h)) = &theirs {
+        let nodes = [own, (*name, h.version.as_deref())];
+        digest = version_rules(target, &remote, allow, &nodes)?;
     }
-    // The tag may have moved since the window looked at it, and the peer's
-    // version is asked now: the rules again, on what will be deployed.
-    let digest =
-        if allow.scheduled {
-            let mut nodes = vec![(node, Some(running))];
-            nodes.extend(theirs.iter().map(|(n, h)| (*n, h.version.as_deref())));
-            if let Some(why) = schedule_refusal(r, &nodes) {
-                return Err(format!("{NOT_SCHEDULED}{why}"));
-            }
-            Some(r.digest.clone().ok_or_else(|| {
-                format!("{NOT_SCHEDULED}the registry gave no digest for {target}")
-            })?)
-        } else {
-            None
-        };
     if !r.requires_verity {
         return Ok(digest);
     }
@@ -1091,7 +1113,8 @@ pub struct Image<'a> {
 pub fn as_checked(deployed: &str, digest: Option<&str>) -> Result<(), String> {
     match digest {
         Some(d) if digest_of(deployed) != d => Err(format!(
-            "{deployed} isn't the image that was checked ({d}): its tag moved meanwhile"
+            "{deployed} isn't the image that was checked ({d}): its tag moved meanwhile, so it wasn't applied. \
+             If a retry finds it already staged, reboot, or remove it with ostree admin undeploy 0"
         )),
         _ => Ok(()),
     }
@@ -1674,10 +1697,57 @@ mod tests {
         let half = [("fw1", Some("1.0.0")), ("fw2", Some("0.16.1"))];
         let w = why(&half, Some("1.0.1"), Some("0.16.1"));
         assert!(w.contains("new major version for fw2 (0.16.1)"), "{w}");
+        // The other way round: the standby must not go back to 0.16.
+        let ahead = [("fw1", Some("0.16.1")), ("fw2", Some("1.0.0"))];
+        let w = why(&ahead, Some("0.16.2"), Some("0.13.0"));
+        assert!(w.contains("fw2 runs 1.0.0, newer than 0.16.2"), "{w}");
+        let ahead = [("fw1", Some("0.16.1")), ("fw2", Some("0.16.3"))];
+        assert!(why(&ahead, Some("0.16.2"), None).contains("fw2 runs 0.16.3"));
         let unsaid = [("fw1", Some("1.0.0")), ("fw2", None)];
         assert!(why(&unsaid, Some("1.0.1"), None).contains("fw2 hasn't said"));
         let both = [("fw1", Some("1.0.0")), ("fw2", Some("1.0.0"))];
         assert_eq!(why(&both, Some("1.0.1"), Some("0.16.1")), "");
+    }
+
+    /// #619: what the start's own check refuses is a skip in a window, so
+    /// the next one tries again, and a plain refusal for a person.
+    #[test]
+    fn a_windows_second_check_skips() {
+        let window = Allow {
+            scheduled: true,
+            ..Default::default()
+        };
+        let image = |version: &str, from: &str| {
+            Ok(Remote {
+                version: Some(version.into()),
+                upgrade_from: Some(from.into()),
+                digest: Some("sha256:b".into()),
+                ..Remote::default()
+            })
+        };
+        let rules = |r: &Result<Remote, String>, allow, peer| {
+            let nodes = [("fw1", Some("0.16.1")), ("fw2", peer)];
+            version_rules("reg/sw:stable", r, allow, &nodes)
+        };
+        let same = Some("0.16.1");
+        let fine = image("0.16.2", "0.13.0");
+        assert_eq!(rules(&fine, window, same), Ok(Some("sha256:b".into())));
+        assert_eq!(rules(&fine, Allow::default(), same), Ok(None));
+        for (r, peer) in [
+            // The tag moved: to a gated release, a new major, or back.
+            (image("0.17.0", "0.16.2"), same),
+            (image("1.0.0", "0.16.1"), same),
+            (image("0.16.0", "0.13.0"), same),
+            (Err("timed out".into()), same),
+            // The peer: unknown, or past the target.
+            (image("0.16.2", "0.13.0"), None),
+            (image("0.16.2", "0.13.0"), Some("1.0.0")),
+        ] {
+            let e = rules(&r, window, peer).unwrap_err();
+            assert!(e.starts_with(NOT_SCHEDULED), "{e}");
+        }
+        let e = rules(&image("0.17.0", "0.16.2"), Allow::default(), same).unwrap_err();
+        assert!(!e.starts_with(NOT_SCHEDULED), "{e}");
     }
 
     /// #619: the channel moves between a scheduled run's check and its
