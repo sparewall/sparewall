@@ -312,11 +312,11 @@ sparewall set management.web=true
 
 They share the HTTPS port with the health endpoints, so they are
 reached where those are, on the management network, with the same
-certificate (the `mgmt` one from `tls.certificates`, or the node's
-self-signed one). The coordinator keeps the port and passes every
-other path to `sparewall-httpd`, a sandboxed service that runs only
-while `management.web` is on and holds no authority of its own: each
-call is made with the caller's token or session, under that role.
+certificates (see [Certificates](#certificates)). The coordinator keeps
+the port and passes every other path to `sparewall-httpd`, a sandboxed
+service that runs only while `management.web` is on and holds no
+authority of its own: each call is made with the caller's token or
+session, under that role.
 
 The port is for management, not a public web server. It serves at most
 256 connections at once. Past that, 16 more are kept for the health
@@ -1527,9 +1527,19 @@ Changing the provider stops the one no longer used.
 
 ## Certificates
 
-Each node serves a self-signed certificate on the management network
-until a certificate under `tls.certificates` is issued (by preference the
-one named `mgmt`). ACME orders use the DNS-01 challenge. In a pair only
+On the management network, a node serves the certificate that matches the
+hostname the client asks for:
+
+1. A certificate under `tls.certificates` that is for that name, or else
+   one with a wildcard that covers it.
+2. Otherwise the one named `mgmt`, if there is one.
+3. Otherwise the node's own self-signed certificate.
+
+A connection by IP address asks for no name, so it gets the `mgmt`
+certificate or the self-signed one. A certificate counts once it's issued
+and until it expires.
+
+ACME orders use the DNS-01 challenge. In a pair only
 the master orders; the certificate reaches the peer as a cluster secret.
 Renewal starts at two-thirds of the lifetime, and the `tls` health check
 degrades when an order fails or a certificate is within a week of
