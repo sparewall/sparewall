@@ -267,8 +267,8 @@ with the console password.
 
 - **Where it's reachable:** only on the management network, on the same
   port and certificate as the health endpoints. Until `tls.certificates`
-  has a `mgmt` certificate, the browser warns about the node's
-  self-signed one.
+  has a certificate for the hostname you open, the browser warns about
+  the node's self-signed one.
 - **Roles:** `viewer`, `operator` or `admin`. Each page offers only
   what the user's role allows. A `monitor` user is for health checks
   and metrics, and can't sign in to the UI.

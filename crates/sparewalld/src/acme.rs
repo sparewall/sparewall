@@ -27,7 +27,7 @@ use sparewall_core::secrets::SecretClass;
 use sparewall_core::{Check, Level};
 use tokio::sync::broadcast;
 
-use crate::http::Tls;
+use crate::http::{Served, Tls};
 use crate::peer::Pair;
 use crate::service::{Core, with_core_raw};
 
@@ -681,7 +681,7 @@ async fn once(
         _ => return vec![],
     };
     let Some(t) = &doc.tls else {
-        tls.use_self_signed();
+        tls.serve(vec![]);
         return vec![];
     };
     let active = !doc.is_pair()
@@ -813,28 +813,21 @@ async fn once(
             problems.push(format!("{name}: waiting for the peer to issue it"));
         }
     }
-    // Serve the management certificate when there is a valid one.
-    let mgmt = t
-        .certificates
-        .keys()
-        .find(|k| *k == MGMT_CERT)
-        .or(t.certificates.keys().next());
-    match mgmt {
-        Some(m) => match pending
-            .get(m.as_str())
-            .map(|(_, i)| i.clone())
-            .or(stored(core, events, m).await)
-            .filter(|i| i.not_after > now)
-        {
-            Some(i) => {
-                if let Err(e) = tls.use_pem(&i.chain_pem, &i.key_pem) {
-                    problems.push(format!("{m}: cannot load: {e}"));
-                }
-            }
-            None => tls.use_self_signed(),
-        },
-        None => tls.use_self_signed(),
+    // Every certificate the document names; each connection gets the one
+    // for its hostname (#633).
+    let mut served = Vec::new();
+    for name in t.certificates.keys() {
+        let have = match pending.get(name) {
+            Some((_, i)) => Some(i.clone()),
+            None => stored(core, events, name).await,
+        };
+        match have.map(|i| Served::new(name, &i)) {
+            Some(Ok(s)) => served.push(s),
+            Some(Err(e)) => problems.push(format!("{name}: cannot load: {e}")),
+            None => {}
+        }
     }
+    tls.serve(served);
     if problems.is_empty() {
         vec![Check::new("tls", Level::Ok, "certificates valid")]
     } else {
@@ -1011,14 +1004,10 @@ mod tests {
         .unwrap()
     }
 
-    fn servable(dir: &std::path::Path, issued: &Issued) {
+    fn servable(issued: &Issued) {
         assert!(issued.chain_pem.contains("BEGIN CERTIFICATE"));
         assert!(issued.not_after > issued.not_before);
-        let ss = crate::http::self_signed(&dir.join("tls"), "fw1").unwrap();
-        crate::http::Tls::new(&ss)
-            .unwrap()
-            .use_pem(&issued.chain_pem, &issued.key_pem)
-            .unwrap();
+        Served::new("mgmt", issued).unwrap();
     }
 
     /// Issue a real certificate from Pebble, with challenges published to
@@ -1035,7 +1024,7 @@ mod tests {
             serde_json::json!({"server": std::env::var("ACME_DNS").unwrap(), "zone": "example.test"}),
         );
         let issued = issue(&core, &events, "mgmt", &cert).await.unwrap();
-        servable(dir.path(), &issued);
+        servable(&issued);
         // A second order reuses the stored account.
         issue(&core, &events, "mgmt", &cert).await.unwrap();
     }
@@ -1074,7 +1063,7 @@ mod tests {
             }),
         );
         let issued = issue(&core, &events, "mgmt", &cert).await.unwrap();
-        servable(dir.path(), &issued);
+        servable(&issued);
         // A renewal reuses lego's account.
         let again = issue(&core, &events, "mgmt", &cert).await.unwrap();
         assert_ne!(again.chain_pem, issued.chain_pem);
