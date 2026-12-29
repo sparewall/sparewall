@@ -487,7 +487,7 @@ start_rest_server() {
     local sum=${REST_SHA256:-4c9c95bc079a0334e81fad379b19dc5c3353c71c2c88d652cafce2081c2b1c66}
     if ! command -v rest-server >/dev/null; then
         local f=rest-server_${v}_linux_amd64.tar.gz
-        curl -fsSLO "https://github.com/restic/rest-server/releases/download/v$v/$f"
+        curl --retry 5 --retry-all-errors --connect-timeout 20 -fsSLO "https://github.com/restic/rest-server/releases/download/v$v/$f"
         echo "$sum  $f" | sha256sum -c -
         tar -xzf "$f" --strip-components=1 "rest-server_${v}_linux_amd64/rest-server"
         # The release archive ships it without the execute bit.

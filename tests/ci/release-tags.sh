@@ -108,11 +108,36 @@ expect() { # exit-status tag message [commit being built]
     rm -rf "$t/ci"
     git clone -q --depth 1 --branch "$2" "file://$t/origin.git" "$t/ci" 2>/dev/null
     (cd "$t/ci" && env -u GNUPGHOME GITHUB_SHA="$sha" GITHUB_REPOSITORY=sparewall/test \
-        PATH="$t/bin:$PATH" KEYS_URL="file://$t/github" "$check" "$2") >"$t/out" 2>&1 || got=$?
+        PATH="$t/bin:$PATH" KEYS_URL="${keys_url:-file://$t/github}" "$check" "$2") >"$t/out" 2>&1 || got=$?
     [ "$got" = "$1" ] || fail "check-tag.sh $2: exit $got, want $1: $(cat "$t/out")"
     grep -q -- "$3" "$t/out" || fail "check-tag.sh $2: no '$3' in: $(cat "$t/out")"
 }
 expect 0 v1.0.0 'Good signature'                       # signed by a maintainer
+# GitHub's first answer cut off partway: the retry's is used alone.
+cat > "$t/cut.py" <<'EOF'
+import http.server, sys
+body = open(sys.argv[1], "rb").read()
+class Cut(http.server.BaseHTTPRequestHandler):
+    tries = 0
+    def do_GET(self):
+        Cut.tries += 1
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body if Cut.tries > 1 else body[: len(body) // 2])
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 0), Cut)
+print(server.server_port, flush=True)
+server.handle_request()
+server.handle_request()
+EOF
+exec 3< <(timeout 60 python3 "$t/cut.py" "$t/github/maintainer.gpg")
+read -r port <&3
+keys_url=http://127.0.0.1:$port
+expect 0 v1.0.0 'Good signature'
+keys_url=
+exec 3<&-
 expect 1 v1.0.1 'stranger, who is not a maintainer'    # by someone without the role
 expect 1 v1.0.2 'not signed by a GPG key of maintainer' # annotated, unsigned
 expect 1 v1.0.4 'not signed by a GPG key of maintainer' # another's email, the signer's own key

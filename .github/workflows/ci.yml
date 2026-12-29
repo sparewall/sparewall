@@ -151,7 +151,7 @@ jobs:
           SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
         run: |
           f=cargo-deny-$VERSION-x86_64-unknown-linux-musl.tar.gz
-          curl -fsSLO https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$f
+          curl --retry 5 --retry-all-errors --connect-timeout 20 -fsSLO https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$f
           echo "$SHA256  $f" | sha256sum -c -
           tar -xzf $f --strip-components=1 -C ~/.cargo/bin cargo-deny-$VERSION-x86_64-unknown-linux-musl/cargo-deny
       - run: cargo deny --locked check licenses advisories bans sources
