@@ -429,7 +429,7 @@ mod tests {
             }
             Ok(h.clone())
         }
-        async fn upgrade(&self, _: &str) -> Result<(), String> {
+        async fn upgrade(&self, _: &str, _: Option<&str>) -> Result<(), String> {
             unreachable!()
         }
     }

@@ -24,6 +24,16 @@ describe('updateNotice', () => {
     ).toBeUndefined();
   });
 
+  it("says why a release can't be reached straight from here, and what comes first", () => {
+    const u = { ...base, available: 'newer', version: '1.0.0', blocked: 'why' } as const;
+    expect(updateNotice({ ...u, first: 'r/sw:0.16.1' })).toMatchObject({
+      title: '1.0.0 is available',
+      blocked: 'why',
+      first: 'r/sw:0.16.1',
+    });
+    expect(updateNotice(u)?.first).toBeUndefined();
+  });
+
   it('names a rebuild as one', () => {
     expect(updateNotice({ ...base, available: 'rebuild', version: '0.4.0' })).toEqual({
       kind: 'rebuild',

@@ -10,10 +10,19 @@ export interface UpdateNotice {
   running: string;
   /** The release notes of what is offered, when it is a release. */
   notes?: string;
+  /** Why the node can't move straight to it. */
+  blocked?: string;
+  /** The image to upgrade to first, then, if the offer names one. */
+  first?: string;
 }
 
 /** The notice for an update on offer, or nothing (none, not checked yet, off, an older node). */
 export function updateNotice(u: UpdateState | null | undefined): UpdateNotice | undefined {
+  const n = offered(u);
+  return n && u?.blocked ? { ...n, blocked: u.blocked, first: u.first } : n;
+}
+
+function offered(u: UpdateState | null | undefined): UpdateNotice | undefined {
   if (!u?.enabled) return undefined;
   const running = u.running;
   switch (u.available) {

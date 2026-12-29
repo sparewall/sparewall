@@ -1725,6 +1725,33 @@ read](#a-generation-the-node-cannot-read)). Images from before 0.3.2 carry
 no version, so they are compared as before, by digest only, and
 `--check` says so.
 
+**Major versions, one gate at a time.** Within a major version, a node can
+always go straight to the latest release. A new major version may need a
+check or a step that the last release before it carries, so its image
+says which release it upgrades from, in the label
+`org.sparewall.upgrade-from` (0.15.0 and later nodes read it):
+
+```text
+1.0.0 upgrades from 0.16.1 or later, and fw1 runs 0.15.2: upgrade to 0.16.1 first:
+sparewall upgrade --image ghcr.io/sparewall/sparewall:0.16.1. …
+```
+
+- **What is refused:** an image whose label names a later release than the
+  node's, and a new major version whose image has no such label. A
+  rebuild (`0.16.1+r3`) counts as its release.
+- **In a pair** both nodes have to qualify, and the master asks before
+  either is touched.
+- **`--check`, the status line and the web UI** say that the new release
+  is there, and what to upgrade to first. The web UI's button starts that
+  upgrade.
+- **`--image` doesn't skip the check.** `--allow-skip` does. The node may
+  then miss a check or a step it needed, so read the release notes. It
+  doesn't override the check for [verified boot](#verified-boot).
+- **Not covered:** `bootc upgrade` and `bootc switch` don't check. A node
+  on 0.14.x or older doesn't either, and goes to whatever its channel
+  offers. An image that says neither its version nor the label (a mirror
+  that drops labels) goes ahead, as before.
+
 **Never onto a disk that can't boot it.** An image that requires
 [verified boot](#verified-boot) carries the label
 `org.sparewall.verified-boot=required`. A node whose disk isn't ready
@@ -1795,10 +1822,11 @@ carry a valid signature; to upgrade from a mirror, add it to
 node and a pair from the newest earlier release to it, and a pair from
 the newest release of the previous minor series too (for 0.3.2: from
 0.3.1, and from 0.2.0), each installed from that release's own disk
-image, then rolls one node back with `bootc rollback`. Upgrade from one of
-those; from anything older, upgrade through them in turn. An image
-that requires verified boot is only tested from 0.13.0 and later: an
-older node has to run 0.13.x first, and be ready.
+image, then rolls one node back with `bootc rollback`. From 0.15.0 on, it
+also upgrades a pair from the oldest release that the image says it
+upgrades from (0.13.0 for now), and from the first release of its own
+major version. An older node has to go through one of those first: 0.13.x
+is also what makes a node ready for verified boot.
 
 **Checking in the background.** Each node, both nodes of a pair, asks
 the registry what its channel offers a few minutes after it starts and
@@ -1834,7 +1862,7 @@ page reboots, the page says so, reconnects, and shows how the node came
 back. On a pair's standby, which the master upgrades first, the page
 then follows the master's part from status until both nodes run the new
 image, in sync. Any other dropped connection, or a failed step, is shown
-as an error. `--image` and `--allow-downgrade` stay in the CLI. A node
+as an error. `--image`, `--allow-downgrade` and `--allow-skip` stay in the CLI. A node
 runs one upgrade at a time: a second start, from the CLI, the web UI or a
 schedule, is refused while one runs. In a pair, each node reports its own image; if the two run
 different images, status and the banner say that too ("images: …"),
@@ -1886,6 +1914,14 @@ there, starts the upgrade. It skips the window, and records why, unless:
   service's answer, the peer's fault seen from here, or, for SELinux
   denials, a condition the upgrade may be what fixes. A failed check
   always does;
+- the channel's image is of the same major version as both nodes: a new
+  one is recorded as skipped, for someone to start. So is an image that
+  doesn't say its version, and one that either node has to reach through
+  another release. Only the image that was checked is installed: if the
+  channel moves during the run, it stops, which counts as a failure (below).
+  The next try may then find the other image already staged: reboot, or
+  remove it with `ostree admin undeploy 0`. A window never moves either
+  node to an older release;
 - no change waits for confirmation, and the pair is not held
   (`cluster.hold`);
 - in a pair, the two are in sync;

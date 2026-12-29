@@ -550,6 +550,10 @@ enum Cmd {
         /// configuration: roll that back to a generation it reads first.
         #[arg(long)]
         allow_downgrade: bool,
+        /// Go straight to an image that says to go through another release
+        /// first, which may carry a check or a step this node then misses.
+        #[arg(long)]
+        allow_skip: bool,
     },
 }
 
@@ -2518,6 +2522,7 @@ impl App {
                 image,
                 check,
                 allow_downgrade,
+                allow_skip,
             } => {
                 let r = self
                     .conn()
@@ -2566,6 +2571,8 @@ impl App {
                         // Only when asked: a node from before 0.3.2 does
                         // not take it.
                         allow_downgrade.then_some(true),
+                        // Nor does one from before 0.15.0 take this.
+                        allow_skip.then_some(true),
                     )
                     .await??;
                 for (i, step) in plan.plan.iter().enumerate() {

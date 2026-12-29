@@ -1091,8 +1091,12 @@ where
         image: Option<String>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<UpgradeCheckReply, FirewallError> {
-        let updates = with_core(&fw.core, &fw.events, |c| {
-            Ok(c.active_document()?.and_then(|d| d.updates))
+        let (held, updates) = with_core(&fw.core, &fw.events, |c| {
+            let d = c.active_document()?;
+            Ok((
+                d.as_ref().is_some_and(|d| d.cluster.hold),
+                d.and_then(|d| d.updates),
+            ))
         })
         .await?;
         let doc_channel = updates.as_ref().and_then(|u| u.channel.clone());
@@ -1141,7 +1145,17 @@ where
         // An image this node can't boot yet isn't offered (#530): say why.
         let own = crate::verity::local().map(|s| crate::verity::name(s.state));
         let unready = crate::upgrade::verity_refusal(&target, &remote, &[("this node", own)]);
-        let available = if unready.is_some() {
+        // Nor one that this node, or its peer as it last said, has to
+        // reach through another release (#619).
+        let peer = crate::upgrade::pair_peer(&fw.pair, held);
+        let nodes = crate::upgrade::both(sparewall_core::VERSION, peer.as_ref());
+        let step = remote
+            .as_ref()
+            .ok()
+            .and_then(|r| crate::upgrade::step_first(r, &nodes));
+        let first = step.as_ref().and_then(|s| s.image(&target));
+        let step = step.map(|s| format!("{}: {}", s.why, s.advice(&target)));
+        let available = if unready.is_some() || step.is_some() {
             false
         } else if let Some(a) = offer.available {
             a
@@ -1165,7 +1179,8 @@ where
             available,
             version: remote.ok().and_then(|r| r.version),
             running: Some(sparewall_core::VERSION.to_string()),
-            note: unready.or(offer.note),
+            note: step.or(unready).or(offer.note),
+            first,
             next_window,
         })
     }
@@ -1178,6 +1193,7 @@ where
         channel: Option<String>,
         image: Option<String>,
         allow_downgrade: Option<bool>,
+        allow_skip: Option<bool>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<UpgradeStartReply, FirewallError> {
         let _change = fw.changes.lock().await;
@@ -1187,7 +1203,11 @@ where
             &fw.pair,
             channel,
             image,
-            allow_downgrade.unwrap_or(false),
+            crate::upgrade::Allow {
+                downgrade: allow_downgrade.unwrap_or(false),
+                skip: allow_skip.unwrap_or(false),
+                scheduled: false,
+            },
             true,
         )
         .await

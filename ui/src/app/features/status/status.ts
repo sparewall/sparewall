@@ -167,6 +167,11 @@ export class Status {
     }
   }
   protected readonly notice = computed(() => updateNotice(this.update()));
+  /** Whether there's an upgrade to start: the offer, the one before it, or one to finish. */
+  protected readonly upgradable = computed(() => {
+    const n = this.notice();
+    return (!!n && (!n.blocked || !!n.first)) || !!this.mixed();
+  });
   protected readonly checkProblem = computed(() => checkProblem(this.update()));
   protected readonly mixed = computed(() => mixedImages(this.sync()));
   protected readonly upgradeDocs =

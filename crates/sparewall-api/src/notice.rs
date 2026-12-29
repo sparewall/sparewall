@@ -23,7 +23,14 @@ pub fn update(s: &StatusReply) -> Option<String> {
         ),
         _ => return None,
     };
-    Some(format!("{what}; sparewall upgrade"))
+    // An image this node has to reach through another release (#619).
+    Some(match (u["blocked"].as_str(), u["first"].as_str()) {
+        (Some(_), Some(first)) => {
+            format!("{what}, but not straight from here; first: sparewall upgrade --image {first}")
+        }
+        (Some(why), None) => format!("{what}, but not straight from here: {why}"),
+        _ => format!("{what}; sparewall upgrade"),
+    })
 }
 
 /// A pair whose nodes run different images: usually an upgrade that
@@ -101,6 +108,23 @@ mod tests {
                  whose version cannot be read (running 0.4.0); sparewall upgrade"
                     .into()
             )
+        );
+        // Not straight from here (#619).
+        let blocked = |first: Value| {
+            line(
+                json!({"enabled": true, "running": "0.15.0", "available": "newer",
+                        "version": "1.0.0", "blocked": "why", "first": first}),
+            )
+        };
+        assert_eq!(
+            blocked(json!("r/sw:0.16.1")).unwrap(),
+            "1.0.0 is available (running 0.15.0), but not straight from here; \
+             first: sparewall upgrade --image r/sw:0.16.1"
+        );
+        assert!(
+            blocked(Value::Null)
+                .unwrap()
+                .ends_with("not straight from here: why")
         );
         // Nothing to offer, not checked yet, the check off, an older node.
         assert_eq!(

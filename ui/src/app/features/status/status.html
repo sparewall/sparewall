@@ -97,6 +97,9 @@
             @if (n.kind === 'rebuild') {
               <p>The same release, rebuilt with newer base packages.</p>
             }
+            @if (n.blocked) {
+              <p>This node can't move straight to it: {{ n.blocked }}.</p>
+            }
             @if (n.notes) {
               <p><a [href]="n.notes" target="_blank" rel="noopener">Release notes</a></p>
             }
@@ -104,11 +107,12 @@
               <a [href]="upgradeDocs" target="_blank" rel="noopener">How upgrades work</a>
             </p>
           }
-          @if (notice() || mixed()) {
+          @if (upgradable()) {
             <app-upgrade-panel
               [node]="s.node"
               [paired]="!!sync()?.peer"
               [offer]="notice()?.title ?? ''"
+              [first]="notice()?.first"
             />
           }
           @if (checkProblem(); as p) {

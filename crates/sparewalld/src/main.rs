@@ -537,7 +537,7 @@ fn run(args: Args) -> Result<(), String> {
                 if args.fake_system {
                     std::future::pending::<()>().await
                 }
-                update::check_loop(core.clone(), tx.clone()).await
+                update::check_loop(core.clone(), tx.clone(), pair.clone()).await
             } => Ok(()),
             () = async {
                 // A fake system has no systemd to read windows with.

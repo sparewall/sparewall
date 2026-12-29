@@ -73,6 +73,12 @@ pub struct State {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    /// Why this node can't move straight to it, and the image to move to
+    /// first, if it says (#619).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<String>,
     /// When the last check ran, and when the last one succeeded (RFC 3339).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<String>,
@@ -188,13 +194,16 @@ pub enum Change {
 }
 
 /// The state after a check of `target` at `now`, and what changed.
+/// `nodes`: this node, then its peer, each with its version
+/// (`upgrade::both`).
 pub fn record(
     prev: &State,
-    running: &str,
+    nodes: &[(&str, Option<&str>)],
     target: &str,
     result: Result<(Kind, Remote), String>,
     now: &str,
 ) -> (State, Option<Change>) {
+    let running = nodes[0].1.unwrap_or_default();
     let mut next = prev.clone();
     next.checked = Some(now.to_string());
     match result {
@@ -204,6 +213,11 @@ pub fn record(
             (next, change)
         }
         Ok((kind, remote)) => {
+            let step = (kind == Kind::Newer || kind == Kind::Different)
+                .then(|| crate::upgrade::step_first(&remote, nodes))
+                .flatten();
+            next.first = step.as_ref().and_then(|s| s.image(target));
+            next.blocked = step.map(|s| s.why);
             next.target = Some(target.to_string());
             next.available = Some(kind);
             next.version = remote.version;
@@ -237,13 +251,19 @@ pub fn record(
 fn message(s: &State, running: &str) -> String {
     let target = s.target.as_deref().unwrap_or_default();
     let version = s.version.as_deref().unwrap_or("?");
-    match s.available {
+    let what = match s.available {
         Some(Kind::Newer) => format!("{version} is available on {target} (running {running})"),
         Some(Kind::Rebuild) => format!("a rebuild of {running} is available on {target}"),
         Some(Kind::Different) => format!(
             "a different image is available on {target}, whose version cannot be read (running {running})"
         ),
         _ => String::new(),
+    };
+    // Not straight away (#619).
+    match (&s.blocked, &s.first) {
+        (Some(_), Some(first)) => format!("{what}; upgrade to {first} first"),
+        (Some(why), None) => format!("{what}: {why}"),
+        _ => what,
     }
 }
 
@@ -317,7 +337,7 @@ fn announce(events: &broadcast::Sender<Value>, s: &State, change: &Change, retry
 
 /// Check every few hours while `updates.check` is on, and at once (nearly)
 /// when the channel changes.
-pub async fn check_loop(core: Core, events: broadcast::Sender<Value>) {
+pub async fn check_loop(core: Core, events: broadcast::Sender<Value>, pair: crate::peer::Pair) {
     let path = Path::new(STATE_FILE);
     let mut state = load(path);
     let mut next = Instant::now() + between(FIRST);
@@ -327,14 +347,17 @@ pub async fn check_loop(core: Core, events: broadcast::Sender<Value>) {
     let mut asked = false;
     loop {
         let want = with_core_raw(&core, &events, |c| {
-            let u = c.active_document()?.and_then(|d| d.updates);
+            let d = c.active_document()?;
+            let held = d.as_ref().is_some_and(|d| d.cluster.hold);
+            let u = d.and_then(|d| d.updates);
             Ok((
+                held,
                 u.as_ref().is_none_or(|u| u.check),
                 u.and_then(|u| u.channel),
             ))
         })
         .await;
-        let Ok((on, channel)) = want else {
+        let Ok((held, on, channel)) = want else {
             tokio::time::sleep(POLL).await;
             continue;
         };
@@ -389,7 +412,9 @@ pub async fn check_loop(core: Core, events: broadcast::Sender<Value>) {
                 };
                 let failed = result.is_err();
                 let now = jiff::Timestamp::now().to_string();
-                let (s, change) = record(&state, sparewall_core::VERSION, &target, result, &now);
+                let peer = crate::upgrade::pair_peer(&pair, held);
+                let nodes = crate::upgrade::both(sparewall_core::VERSION, peer.as_ref());
+                let (s, change) = record(&state, &nodes, &target, result, &now);
                 let wait = jitter(if failed { RETRY } else { INTERVAL });
                 if let Some(c) = &change {
                     announce(&events, &s, c, wait);
@@ -450,6 +475,10 @@ mod tests {
         );
     }
 
+    fn at(version: &str) -> [(&str, Option<&str>); 1] {
+        [("this node", Some(version))]
+    }
+
     const T: &str = "ghcr.io/sparewall/sparewall:stable";
 
     fn ok(kind: Kind, v: &str, d: &str) -> Result<(Kind, Remote), String> {
@@ -460,25 +489,55 @@ mod tests {
     fn logs_only_changes() {
         let s0 = State::default();
         // Nothing to offer at first: nothing to say.
-        let (s1, c) = record(&s0, "0.3.2", T, ok(Kind::None, "0.3.2", "sha256:a"), "t1");
+        let (s1, c) = record(
+            &s0,
+            &at("0.3.2"),
+            T,
+            ok(Kind::None, "0.3.2", "sha256:a"),
+            "t1",
+        );
         assert_eq!(c, None);
         assert_eq!(s1.available, Some(Kind::None));
         assert_eq!(s1.succeeded.as_deref(), Some("t1"));
         // A newer version appears: said once.
-        let (s2, c) = record(&s1, "0.3.2", T, ok(Kind::Newer, "0.3.3", "sha256:b"), "t2");
+        let (s2, c) = record(
+            &s1,
+            &at("0.3.2"),
+            T,
+            ok(Kind::Newer, "0.3.3", "sha256:b"),
+            "t2",
+        );
         assert_eq!(
             c,
             Some(Change::Available(format!(
                 "0.3.3 is available on {T} (running 0.3.2)"
             )))
         );
-        let (s3, c) = record(&s2, "0.3.2", T, ok(Kind::Newer, "0.3.3", "sha256:b"), "t3");
+        let (s3, c) = record(
+            &s2,
+            &at("0.3.2"),
+            T,
+            ok(Kind::Newer, "0.3.3", "sha256:b"),
+            "t3",
+        );
         assert_eq!(c, None);
         // A rebuild of it replaces it: said again.
-        let (s4, c) = record(&s3, "0.3.2", T, ok(Kind::Newer, "0.3.3", "sha256:c"), "t4");
+        let (s4, c) = record(
+            &s3,
+            &at("0.3.2"),
+            T,
+            ok(Kind::Newer, "0.3.3", "sha256:c"),
+            "t4",
+        );
         assert!(matches!(c, Some(Change::Available(_))));
         // Withdrawn.
-        let (_, c) = record(&s4, "0.3.2", T, ok(Kind::None, "0.3.2", "sha256:a"), "t5");
+        let (_, c) = record(
+            &s4,
+            &at("0.3.2"),
+            T,
+            ok(Kind::None, "0.3.2", "sha256:a"),
+            "t5",
+        );
         assert_eq!(
             c,
             Some(Change::Available(
@@ -488,7 +547,7 @@ mod tests {
         // A rebuild of the running version.
         let (_, c) = record(
             &s1,
-            "0.3.2",
+            &at("0.3.2"),
             T,
             ok(Kind::Rebuild, "0.3.2", "sha256:z"),
             "t6",
@@ -501,34 +560,90 @@ mod tests {
         );
     }
 
+    /// #619: an image this node can't move straight to is still said to be
+    /// available, with what to move to first.
+    #[test]
+    fn a_step_on_the_way_is_said_too() {
+        let r = Remote {
+            upgrade_from: Some("0.16.1".into()),
+            ..remote(Some("1.0.0"), Some("sha256:b"))
+        };
+        let (s, c) = record(
+            &State::default(),
+            &at("0.15.0"),
+            T,
+            Ok((Kind::Newer, r)),
+            "t1",
+        );
+        assert_eq!(s.available, Some(Kind::Newer));
+        let first = "ghcr.io/sparewall/sparewall:0.16.1";
+        assert_eq!(s.first.as_deref(), Some(first));
+        assert_eq!(
+            c,
+            Some(Change::Available(format!(
+                "1.0.0 is available on {T} (running 0.15.0); upgrade to {first} first"
+            )))
+        );
+        // Only the standby needs it: said here too.
+        let r = Remote {
+            upgrade_from: Some("0.16.1".into()),
+            ..remote(Some("1.0.0"), Some("sha256:b"))
+        };
+        let pair = [("this node", Some("0.16.1")), ("fw2", Some("0.15.0"))];
+        let (p, _) = record(&State::default(), &pair, T, Ok((Kind::Newer, r)), "t1");
+        assert_eq!(p.first.as_deref(), Some(first));
+        assert!(p.blocked.unwrap().ends_with("and fw2 runs 0.15.0"));
+        // Gone with the next answer.
+        let (s, _) = record(
+            &s,
+            &at("0.15.0"),
+            T,
+            ok(Kind::Newer, "0.16.1", "sha256:c"),
+            "t2",
+        );
+        assert_eq!((s.first, s.blocked), (None, None));
+    }
+
     #[test]
     fn a_failure_is_said_once_and_keeps_the_last_answer() {
         let (s1, _) = record(
             &State::default(),
-            "0.3.2",
+            &at("0.3.2"),
             T,
             ok(Kind::Newer, "0.3.3", "sha256:b"),
             "t1",
         );
-        let (s2, c) = record(&s1, "0.3.2", T, Err("no route to host".into()), "t2");
+        let (s2, c) = record(&s1, &at("0.3.2"), T, Err("no route to host".into()), "t2");
         assert_eq!(c, Some(Change::Failed("no route to host".into())));
         assert_eq!(s2.available, Some(Kind::Newer));
         assert_eq!(s2.version.as_deref(), Some("0.3.3"));
         assert_eq!(s2.checked.as_deref(), Some("t2"));
         assert_eq!(s2.succeeded.as_deref(), Some("t1"));
         assert_eq!(s2.error.as_deref(), Some("no route to host"));
-        let (s3, c) = record(&s2, "0.3.2", T, Err("timed out".into()), "t3");
+        let (s3, c) = record(&s2, &at("0.3.2"), T, Err("timed out".into()), "t3");
         assert_eq!(c, None);
         // Success again, with the same answer: recovered, nothing new.
-        let (s4, c) = record(&s3, "0.3.2", T, ok(Kind::Newer, "0.3.3", "sha256:b"), "t4");
+        let (s4, c) = record(
+            &s3,
+            &at("0.3.2"),
+            T,
+            ok(Kind::Newer, "0.3.3", "sha256:b"),
+            "t4",
+        );
         assert_eq!(c, Some(Change::Recovered));
         assert_eq!(s4.error, None);
         // Success again with a new answer: the answer is what is said.
-        let (s5, _) = record(&s4, "0.3.2", T, Err("timed out".into()), "t5");
-        let (_, c) = record(&s5, "0.3.2", T, ok(Kind::Newer, "0.4.0", "sha256:d"), "t6");
+        let (s5, _) = record(&s4, &at("0.3.2"), T, Err("timed out".into()), "t5");
+        let (_, c) = record(
+            &s5,
+            &at("0.3.2"),
+            T,
+            ok(Kind::Newer, "0.4.0", "sha256:d"),
+            "t6",
+        );
         assert!(matches!(c, Some(Change::Available(m)) if m.starts_with("0.4.0 is available")));
         // The first check failing is said too.
-        let (_, c) = record(&State::default(), "0.3.2", T, Err("x".into()), "t1");
+        let (_, c) = record(&State::default(), &at("0.3.2"), T, Err("x".into()), "t1");
         assert_eq!(c, Some(Change::Failed("x".into())));
     }
 
@@ -537,7 +652,7 @@ mod tests {
         assert_eq!(metrics_of(&State::default()), "");
         let (s, _) = record(
             &State::default(),
-            "0.3.2",
+            &at("0.3.2"),
             T,
             ok(Kind::Rebuild, "0.3.2", "sha256:b"),
             "2026-11-01T00:00:00Z",
@@ -553,7 +668,7 @@ mod tests {
         );
         let (s, _) = record(
             &s,
-            "0.3.2",
+            &at("0.3.2"),
             T,
             ok(Kind::None, "0.3.2", "sha256:a"),
             "2026-11-01T06:00:00Z",

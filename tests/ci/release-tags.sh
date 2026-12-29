@@ -249,7 +249,21 @@ for c in "0.3.2:0.3.1 0.2.0" "0.3.2-dev.4+gabcdef123456:0.3.1 0.2.0" "0.4.0:0.3.
     [ "$(from "${c%%:*}")" = "${c#*:}" ] || fail "upgrade-from.sh ${c%%:*}: $(from "${c%%:*}"), not ${c#*:}"
 done
 # None from before the oldest one the candidate supports.
-[ "$(from 0.3.2 0.3.0)" = 0.3.1 ] || fail "upgrade-from.sh 0.3.2 0.3.0: $(from 0.3.2 0.3.0), not 0.3.1"
+[ "$(from 0.3.2 0.3.0)" = "0.3.1 0.3.0" ] || fail "upgrade-from.sh 0.3.2 0.3.0: $(from 0.3.2 0.3.0), not 0.3.1 0.3.0"
 [ "$(from 0.3.2 0.2.0)" = "0.3.1 0.2.0" ] || fail "upgrade-from.sh 0.3.2 0.2.0: $(from 0.3.2 0.2.0)"
 [ -z "$(from 0.3.2 0.10.0)" ] || fail "upgrade-from.sh 0.3.2 0.10.0: $(from 0.3.2 0.10.0), not nothing"
+if from 0.3.2 0.2.9 2>/dev/null; then fail "upgrade-from.sh took an oldest release that doesn't exist"; fi
+# Also the oldest itself, the first of the candidate's major version, and
+# for a 1.x the newest 0.14.x, whose nodes don't read the label (#619).
+from1() {
+    printf '%s\n' v0.13.0 v0.14.0 v0.14.2 v0.15.0 v0.16.0 v0.16.1 v1.0.0 v1.0.1 v1.1.0 v1.2.0 v2.0.0 \
+        | "$repo/.github/upgrade-from.sh" "$@" | paste -sd' '
+}
+for c in "0.15.0 0.13.0:0.14.2 0.13.0" "1.0.0 0.16.1:0.16.1 0.14.2" "1.0.0-rc1 0.16.1:0.16.1 0.14.2" \
+    "1.0.1 0.16.1:1.0.0 0.16.1 0.14.2" "1.3.0 0.16.1:1.2.0 1.0.0 0.16.1 0.14.2" \
+    "2.0.1 1.2.0:2.0.0 1.2.0"; do
+    # shellcheck disable=SC2086
+    got=$(from1 ${c%%:*})
+    [ "$got" = "${c#*:}" ] || fail "upgrade-from.sh ${c%%:*}: $got, not ${c#*:}"
+done
 echo "release tag checks: ok"

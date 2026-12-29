@@ -818,8 +818,14 @@ pub struct UpgradeReply {
 
 #[zlink::proxy("org.sparewall.Peer")]
 pub trait PeerUpgradeProxy {
-    /// Stage `image` with bootc (signature enforced) and reboot into it.
-    async fn upgrade(&mut self, image: &str) -> zlink::Result<Result<UpgradeReply, PeerError>>;
+    /// Stage `image` with bootc (signature enforced) and reboot into it;
+    /// with `digest`, only if that is the image's (#619). Older nodes
+    /// ignore `digest`.
+    async fn upgrade(
+        &mut self,
+        image: &str,
+        digest: Option<&str>,
+    ) -> zlink::Result<Result<UpgradeReply, PeerError>>;
     /// Run a rolling upgrade on the callee, the master, for a caller that
     /// is the backup (`sparewall upgrade` run there). The first event is
     /// `{"type": "upgrade", "step": "plan", "plan": [...]}`, or a `failed`
@@ -830,6 +836,8 @@ pub trait PeerUpgradeProxy {
         channel: Option<&str>,
         image: Option<&str>,
         allow_downgrade: Option<bool>,
+        // Past the release the target says to go through (#619).
+        allow_skip: Option<bool>,
     ) -> zlink::Result<impl futures_util::Stream<Item = zlink::Result<Result<EventReply, PeerError>>>>;
 }
 
@@ -886,6 +894,10 @@ pub struct UpgradeCheckReply {
     /// older than this node, the same version, or no version to compare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The image to upgrade to first, when the target can't be reached
+    /// straight from this node's release or its peer's (#619).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<String>,
     /// When the next maintenance window opens (RFC 3339, UTC), with
     /// `updates.mode: windowed` (#84). Absent otherwise, and from nodes
     /// older than 0.4.0.
@@ -915,6 +927,8 @@ pub trait UpgradeProxy {
         channel: Option<&str>,
         image: Option<&str>,
         allow_downgrade: Option<bool>,
+        // Past the release the target says to go through (#619).
+        allow_skip: Option<bool>,
     ) -> zlink::Result<Result<UpgradeStartReply, FirewallError>>;
 }
 

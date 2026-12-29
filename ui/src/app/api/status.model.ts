@@ -29,6 +29,9 @@ export interface UpdateState {
   available?: 'none' | 'newer' | 'rebuild' | 'different';
   version?: string;
   digest?: string;
+  /** Why the node can't move straight to it, and the image to move to first. */
+  blocked?: string;
+  first?: string;
   checked?: string;
   succeeded?: string;
   error?: string;

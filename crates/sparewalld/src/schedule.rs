@@ -512,6 +512,14 @@ async fn tick(
         }
         Ok((t, _, r)) => (t, r),
     };
+    // A new major version is someone's to start (#619). The start checks
+    // again, with what the peer says then and the image as it is then.
+    let peer = crate::upgrade::pair_peer(pair, facts.held);
+    let nodes = crate::upgrade::both(sparewall_core::VERSION, peer.as_ref());
+    if let Some(why) = crate::upgrade::schedule_refusal(&remote, &nodes) {
+        record(core, events, skipped(why)).await;
+        return Ok(());
+    }
     // The check may have taken a while (skopeo waits up to two minutes):
     // never start after the window has closed.
     let closes = opened + jiff::SignedDuration::from_mins(i64::from(minutes));
@@ -549,7 +557,11 @@ async fn tick(
     let from_image = Some(from_image);
     // Follow this run's events from before it starts.
     let mut rx = events.subscribe();
-    let plan = crate::upgrade::start(core, events, pair, None, None, false, false).await;
+    let allow = crate::upgrade::Allow {
+        scheduled: true,
+        ..Default::default()
+    };
+    let plan = crate::upgrade::start(core, events, pair, None, None, allow, false).await;
     match plan {
         // Claimed by another run between the check above and this start.
         Err(e) if e == crate::upgrade::ALREADY_RUNNING => {
@@ -559,6 +571,12 @@ async fn tick(
                 skipped("an upgrade is already running".into()),
             )
             .await;
+            return Ok(());
+        }
+        // What the check above would have skipped, had it been so then.
+        Err(e) if e.starts_with(crate::upgrade::NOT_SCHEDULED) => {
+            let why = e[crate::upgrade::NOT_SCHEDULED.len()..].to_string();
+            record(core, events, skipped(why)).await;
             return Ok(());
         }
         Err(e) => {

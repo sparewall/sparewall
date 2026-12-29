@@ -54,6 +54,16 @@ describe('UpgradePanel', () => {
     t.http.expectNone('/call/org.sparewall.Upgrade.Start');
   });
 
+  it('starts the release to go through first, when the offer names one', async () => {
+    const t = setup();
+    t.fixture.componentRef.setInput('offer', '1.0.0 is available');
+    t.fixture.componentRef.setInput('first', 'mirror:5000/sparewall:0.16.1');
+    expect(t.text()).toContain('Upgrade to 0.16.1 first…');
+    await t.click();
+    const r = t.http.expectOne('/call/org.sparewall.Upgrade.Start');
+    expect(r.request.body).toEqual({ image: 'mirror:5000/sparewall:0.16.1' });
+  });
+
   it('follows a standalone node through its reboot and reconnects', async () => {
     const t = setup();
     await t.click();
