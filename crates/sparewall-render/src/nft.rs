@@ -2238,13 +2238,19 @@ fn device_chains(doc: &Document, sc: &mut Script) {
     );
 }
 
-/// The interfaces of the inside networks and the remote-access VPNs. Not a
+/// The interfaces of the inside networks, with a pair's IPv6 gateway links,
+/// which hold the networks' IPv6 routes, and the remote-access VPNs. Not a
 /// VPN with a peer that takes a default route: what goes there is on its
 /// way to the Internet.
 fn inside_ifaces(doc: &Document) -> Vec<String> {
     let mut v: Vec<String> = sparewall_config::caps::inside_networks(doc)
         .iter()
-        .filter_map(|n| doc.network_iface(n).map(str::to_string))
+        .flat_map(|n| {
+            doc.network_iface(n)
+                .map(str::to_string)
+                .into_iter()
+                .chain(doc.ipv6_gateway_iface(n))
+        })
         .chain(
             doc.vpn
                 .iter()

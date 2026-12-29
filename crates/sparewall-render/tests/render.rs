@@ -3006,6 +3006,31 @@ fn blocklists_over_ipv6() {
     assert_nft_ok(&r);
 }
 
+/// #603: a pair's inside IPv6 routes are on the networks' gateway links,
+/// so these count as inside too.
+#[test]
+fn blocklists_spare_a_pairs_inside_ipv6() {
+    let r = pair_v6(serde_json::json!({
+        "networks": {
+            "wan": {"dhcp_client": true, "vip": null, "extra_vips": [], "gateway": null,
+                "ipv6": {"mode": "dhcpv6", "prefix_length": 56}},
+            "users": {"ipv6": {"mode": "delegated", "subnet_id": 1}},
+        },
+        "blocklists": {"x": {"url": "https://lists.example/x.txt", "direction": ["outbound"]}},
+    }));
+    let script = &r.files[&format!("nftables/{}", nft::SCRIPT)];
+    let to = script
+        .lines()
+        .find(|l| l.contains("fib daddr oifname") && l.contains("exempt-inside"))
+        .unwrap();
+    let (_, to) = to.split_once("fib daddr oifname").unwrap();
+    assert!(
+        to.contains("\"users\"") && to.contains("\"swgw20\""),
+        "{to}"
+    );
+    assert_nft_ok(&r);
+}
+
 /// #379: in a pair, the peer's WAN address and the gateway addresses are
 /// never dropped, and outbound is from inside only, not the sync link.
 #[test]
