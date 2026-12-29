@@ -152,8 +152,8 @@ mod gate_tests {
         "vrrp",
     ];
 
-    /// The names given to `Check::new` in the crates' sources, tests left
-    /// out: a literal, or a `CHECK` constant of the same file (or the one
+    /// The names given to `Check::new` in the crates' sources, up to each
+    /// file's test module: a literal, or a `CHECK` constant of the same file (or the one
     /// in this file).
     fn names_in_the_sources() -> std::collections::BTreeSet<String> {
         fn sources(dir: &std::path::Path, out: &mut Vec<String>) {
@@ -163,7 +163,7 @@ mod gate_tests {
                     sources(&p, out);
                 } else if p.extension().is_some_and(|x| x == "rs") {
                     let text = std::fs::read_to_string(&p).unwrap();
-                    out.push(text.split("#[cfg(test)]").next().unwrap().to_string());
+                    out.push(text.split("#[cfg(test)]\nmod ").next().unwrap().to_string());
                 }
             }
         }
@@ -227,6 +227,9 @@ mod gate_tests {
             Level::Ok
         );
         assert_eq!(h(vec![c("links", Level::Degraded)]), Level::Degraded);
+        // A backup's clean-up, like the backup itself (#593).
+        assert_eq!(h(vec![c("backup-retention", Level::Degraded)]), Level::Ok);
+        assert_eq!(h(vec![c("backup-retention", Level::Failed)]), Level::Failed);
         assert_eq!(
             h(vec![c("tls", Level::Failed)]),
             Level::Failed,
