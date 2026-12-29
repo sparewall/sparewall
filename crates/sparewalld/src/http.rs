@@ -83,73 +83,147 @@ pub fn self_signed(dir: &Path, node: &str) -> Result<SelfSigned, String> {
     Ok(out)
 }
 
-fn server_config(
-    chain: Vec<rustls::pki_types::CertificateDer<'static>>,
-    key: rustls::pki_types::PrivateKeyDer<'static>,
-) -> Result<Arc<rustls::ServerConfig>, String> {
-    let provider = Arc::new(crate::crypto_provider());
-    // TLS 1.2 stays, for scrapers and tools that lack 1.3. It costs the
-    // post-quantum key exchange nothing: a client that offers
-    // X25519MLKEM768 speaks 1.3, which can't be downgraded, and gets it.
-    let config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .map_err(|e| e.to_string())?;
-    Ok(Arc::new(config))
+/// A certificate the HTTPS port can serve.
+#[derive(Debug, Clone)]
+pub struct Served {
+    /// Its name in `tls.certificates`.
+    pub name: String,
+    /// The hostnames it's for, `*.example.org` among them.
+    pub hosts: Vec<String>,
+    /// Unix time.
+    pub not_after: i64,
+    pub key: Arc<rustls::sign::CertifiedKey>,
 }
 
-/// The certificate the HTTPS listener serves, swappable without
+impl Served {
+    pub fn new(name: &str, i: &crate::acme::Issued) -> Result<Served, String> {
+        use rustls::pki_types::pem::PemObject;
+        let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls::pki_types::CertificateDer::pem_slice_iter(i.chain_pem.as_bytes())
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?;
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(i.key_pem.as_bytes())
+            .map_err(|e| e.to_string())?;
+        Ok(Served {
+            name: name.to_string(),
+            hosts: i.names.clone(),
+            not_after: i.not_after,
+            key: certified(chain, key)?,
+        })
+    }
+}
+
+fn certified(
+    chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+    rustls::sign::CertifiedKey::from_der(chain, key, &crate::crypto_provider())
+        .map(Arc::new)
+        .map_err(|e| e.to_string())
+}
+
+/// Which of `served` a client that asks for `host` gets (#633): one for
+/// that very name, else a wildcard that covers it, else the one named
+/// `mgmt`; none is the self-signed one. `mgmt` goes first among several
+/// that match, then the first by name. Expired ones don't count. Without
+/// a name (a connection by address) only `mgmt` can match.
+fn pick<'a>(served: &'a [Served], host: Option<&str>, now: i64) -> Option<&'a Served> {
+    let is_mgmt = |s: &&Served| s.name == crate::acme::MGMT_CERT;
+    let matching = |hit: &dyn Fn(&str) -> bool| {
+        served
+            .iter()
+            .filter(|s| s.not_after > now && s.hosts.iter().any(|h| hit(h)))
+            .min_by_key(|s| (!is_mgmt(s), &s.name))
+    };
+    host.and_then(|host| {
+        matching(&|h| h.eq_ignore_ascii_case(host)).or_else(|| {
+            // A wildcard stands for one label.
+            let (_, parent) = host.split_once('.')?;
+            matching(&|h| {
+                h.strip_prefix("*.")
+                    .is_some_and(|h| h.eq_ignore_ascii_case(parent))
+            })
+        })
+    })
+    .or_else(|| served.iter().find(|s| is_mgmt(s) && s.not_after > now))
+}
+
+/// Chooses the certificate for each connection.
+#[derive(Debug)]
+struct Certificates {
+    self_signed: Arc<rustls::sign::CertifiedKey>,
+    served: std::sync::RwLock<Vec<Served>>,
+}
+
+impl rustls::server::ResolvesServerCert for Certificates {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let served = self.served.read().unwrap_or_else(|p| p.into_inner());
+        let now = jiff::Timestamp::now().as_second();
+        Some(match pick(&served, hello.server_name(), now) {
+            Some(s) => s.key.clone(),
+            None => self.self_signed.clone(),
+        })
+    }
+}
+
+/// The certificates the HTTPS listener serves, swappable without
 /// restarting it.
 pub struct Tls {
-    self_signed: Arc<rustls::ServerConfig>,
-    current: std::sync::Mutex<(Arc<rustls::ServerConfig>, Option<String>)>,
+    config: Arc<rustls::ServerConfig>,
+    certificates: Arc<Certificates>,
 }
 
 impl Tls {
     pub fn new(cert: &SelfSigned) -> Result<Tls, String> {
-        let ss = server_config(
-            vec![cert.cert_der.clone().into()],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_der.clone().into()),
-        )?;
+        let certificates = Arc::new(Certificates {
+            self_signed: certified(
+                vec![cert.cert_der.clone().into()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_der.clone().into()),
+            )?,
+            served: Default::default(),
+        });
+        let provider = Arc::new(crate::crypto_provider());
+        // TLS 1.2 stays, for scrapers and tools that lack 1.3. It costs the
+        // post-quantum key exchange nothing: a client that offers
+        // X25519MLKEM768 speaks 1.3, which can't be downgraded, and gets it.
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_no_client_auth()
+            .with_cert_resolver(certificates.clone());
         Ok(Tls {
-            current: std::sync::Mutex::new((ss.clone(), None)),
-            self_signed: ss,
+            config: Arc::new(config),
+            certificates,
         })
     }
 
     fn acceptor(&self) -> TlsAcceptor {
-        TlsAcceptor::from(
-            self.current
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .0
-                .clone(),
-        )
+        TlsAcceptor::from(self.config.clone())
     }
 
-    pub fn use_self_signed(&self) {
-        *self.current.lock().unwrap_or_else(|p| p.into_inner()) = (self.self_signed.clone(), None);
-    }
-
-    /// Serve a PEM chain and key (no-op when already serving them).
-    pub fn use_pem(&self, chain_pem: &str, key_pem: &str) -> Result<(), String> {
-        let id = hex::encode(Sha256::digest(chain_pem.as_bytes()));
-        let mut cur = self.current.lock().unwrap_or_else(|p| p.into_inner());
-        if cur.1.as_deref() == Some(id.as_str()) {
-            return Ok(());
+    /// Serve these beside the self-signed one, in place of those before.
+    pub fn serve(&self, served: Vec<Served>) {
+        let list = |s: &[Served]| -> Vec<(String, Vec<u8>)> {
+            s.iter()
+                .map(|s| {
+                    let leaf = s.key.cert.first().map(|c| c.to_vec());
+                    (s.name.clone(), leaf.unwrap_or_default())
+                })
+                .collect()
+        };
+        let mut now = self
+            .certificates
+            .served
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if list(&now) != list(&served) {
+            let names: Vec<_> = served.iter().map(|s| s.name.as_str()).collect();
+            tracing::info!(certificates = ?names, "the certificates HTTPS can serve changed");
         }
-        use rustls::pki_types::pem::PemObject;
-        let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
-            rustls::pki_types::CertificateDer::pem_slice_iter(chain_pem.as_bytes())
-                .collect::<Result<_, _>>()
-                .map_err(|e| e.to_string())?;
-        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
-            .map_err(|e| e.to_string())?;
-        *cur = (server_config(chain, key)?, Some(id));
-        tracing::info!("serving the ACME certificate");
-        Ok(())
+        *now = served;
     }
 }
 
@@ -676,6 +750,124 @@ mod tests {
         assert_eq!(
             handshake(&[X25519, secp256r1], &[&rustls::version::TLS12]).await,
             Ok((X25519, TLSv1_2))
+        );
+    }
+
+    /// A certificate for `hosts`, signed by itself, as the ACME client
+    /// stores one.
+    fn issued(hosts: &[&str], not_after: i64) -> crate::acme::Issued {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let hosts: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
+        let cert = rcgen::CertificateParams::new(hosts.clone())
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        crate::acme::Issued {
+            names: hosts,
+            chain_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+            not_before: 0,
+            not_after,
+        }
+    }
+
+    /// #633: the hostname decides, then `mgmt`, then self-signed.
+    #[test]
+    fn the_hostname_picks_the_certificate() {
+        let s = |name: &str, hosts: &[&str], not_after| {
+            Served::new(name, &issued(hosts, not_after)).unwrap()
+        };
+        let got = |served: &[Served], host: Option<&str>| {
+            pick(served, host, 100).map_or("self-signed".into(), |s| s.name.clone())
+        };
+        let mut served = vec![
+            s("blog", &["blog.example.com"], 200),
+            s("firewall", &["fw.example.com", "FW1.example.com"], 200),
+            s("old", &["old.example.com"], 100),
+            s("wild", &["*.example.com", "*.example.net"], 200),
+        ];
+        assert_eq!(got(&served, Some("fw.example.com")), "firewall");
+        assert_eq!(got(&served, Some("fw1.example.com")), "firewall");
+        assert_eq!(got(&served, Some("blog.example.com")), "blog");
+        // A wildcard covers one label, and an expired one nothing.
+        assert_eq!(got(&served, Some("other.example.com")), "wild");
+        assert_eq!(got(&served, Some("old.example.com")), "wild");
+        assert_eq!(got(&served, Some("a.b.example.com")), "self-signed");
+        assert_eq!(got(&served, Some("example.com")), "self-signed");
+        // By address, or by a name on none of them.
+        assert_eq!(got(&served, None), "self-signed");
+        assert_eq!(got(&served, Some("fw1")), "self-signed");
+        // mgmt is next, and first among equals, but not over a closer match.
+        served.push(s("mgmt", &["fw.example.com", "*.example.net"], 200));
+        assert_eq!(got(&served, None), "mgmt");
+        assert_eq!(got(&served, Some("fw1")), "mgmt");
+        assert_eq!(got(&served, Some("fw.example.com")), "mgmt");
+        assert_eq!(got(&served, Some("a.example.net")), "mgmt");
+        assert_eq!(got(&served, Some("blog.example.com")), "blog");
+        served.last_mut().unwrap().not_after = 100;
+        assert_eq!(got(&served, None), "self-signed");
+    }
+
+    /// The certificate a client gets that asks for `host`, a name or an
+    /// address.
+    async fn served_to(tls: &Tls, client: &Arc<rustls::ClientConfig>, host: &str) -> Vec<u8> {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let acceptor = tls.acceptor();
+        let server = tokio::spawn(async move { acceptor.accept(b).await.map(|_| ()) });
+        let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
+        let s = tokio_rustls::TlsConnector::from(client.clone())
+            .connect(name, a)
+            .await
+            .unwrap();
+        let leaf = s.get_ref().1.peer_certificates().unwrap()[0].to_vec();
+        drop(s);
+        let _ = server.await;
+        leaf
+    }
+
+    /// #633, over TLS: by hostname, by address, and after a renewal.
+    #[tokio::test]
+    async fn https_serves_the_certificate_for_the_hostname() {
+        let dir = tempfile::tempdir().unwrap();
+        let ss = self_signed(dir.path(), "fw1").unwrap();
+        let tls = Tls::new(&ss).unwrap();
+        let provider = Arc::new(crate::crypto_provider());
+        let client = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
+                .with_no_client_auth(),
+        );
+        assert_eq!(
+            served_to(&tls, &client, "fw.example.com").await,
+            ss.cert_der
+        );
+        let cert = |name: &str, host: &str| Served::new(name, &issued(&[host], i64::MAX)).unwrap();
+        let leaf = |s: &Served| s.key.cert[0].to_vec();
+        let (blog, fw) = (
+            cert("blog", "blog.example.com"),
+            cert("fw", "fw.example.com"),
+        );
+        tls.serve(vec![blog.clone(), fw.clone()]);
+        assert_eq!(served_to(&tls, &client, "fw.example.com").await, leaf(&fw));
+        assert_eq!(
+            served_to(&tls, &client, "blog.example.com").await,
+            leaf(&blog)
+        );
+        assert_eq!(served_to(&tls, &client, "192.0.2.1").await, ss.cert_der);
+        let renewed = cert("fw", "fw.example.com");
+        assert_ne!(leaf(&renewed), leaf(&fw));
+        tls.serve(vec![blog, renewed.clone()]);
+        assert_eq!(
+            served_to(&tls, &client, "fw.example.com").await,
+            leaf(&renewed)
+        );
+        tls.serve(vec![]);
+        assert_eq!(
+            served_to(&tls, &client, "fw.example.com").await,
+            ss.cert_der
         );
     }
 
