@@ -925,6 +925,7 @@ blocklists:
   - what a WAN learns its addresses and routes with, whoever sends it: DHCP and DHCPv6 replies, VRRP, and link-local IPv6 (router advertisements, neighbour discovery), so a list can't take a DHCP-learned gateway away;
   - the endpoints of VPN peers and VPN providers given as addresses;
   - each remote-access VPN's own ports on the firewall (`listen_port`, and over IPv4 `extra_ports`), from anywhere, so a laptop or phone on a listed network, such as a hotel's or a shared mobile address, still brings its tunnel up. WireGuard answers only its peers' keys, so a listed address gains nothing there. A UDP port forward from the WAN on the same port keeps the port under the lists;
+  - with `outbound`, what the inside networks and VPN clients send to the firewall itself (SSH, the web UI, DNS, DHCP), to each other, and as broadcast or multicast, so a list that holds the private ranges, as some widely used ones do, can't lock you out (#603). A network reached over a VPN that carries a default route isn't covered, nor is one behind a VPN provider: list those in `allow`;
   - each list's own `allow` entries.
 
   `outbound` applies to traffic from the inside networks only: not to the node's own, or a pair's sync link.
@@ -933,7 +934,7 @@ blocklists:
 - **Size:** at most 250,000 entries a list, each about a third of a kilobyte of kernel memory (so about 85 MiB at the limit, on each node of a pair). A list is loaded in one step, so it's never half there. Health says when a list is cut short.
 - **Visibility:**
   - **Counters:** packets and bytes dropped per list and direction are on `/metrics`, as `sparewall_rule_packets_total{rule="blocklist:<name>:<direction>"}`, and each set's size as well.
-  - **Health:** the `blocklists` check lists each list's entries and when it was fetched. It's degraded for a list never fetched once a fetch failed, one not fetched for three times its `refresh`, or one cut at the limit.
+  - **Health:** the `blocklists` check lists each list's entries and when it was fetched. It's degraded for a list never fetched once a fetch failed, one not fetched for three times its `refresh`, one cut at the limit, or one with an entry that covers half of all addresses or more (`0.0.0.0/0`), which is almost surely a mistake. It says when a list covers an inside network.
 
 ### CrowdSec's blocklists
 

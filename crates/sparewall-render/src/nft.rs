@@ -2063,6 +2063,32 @@ fn blocklist_chain(doc: &Document, v6: bool, out: &mut Rendered, sets: &mut Stri
     }
     not_inside.sort();
     not_inside.dedup();
+    // What inside starts to the firewall itself (an admin's SSH, DNS, a
+    // DHCP request's broadcast) or to another inside network is no list's
+    // business (#603): widely used lists hold the private ranges. By
+    // route, so a delegated prefix and a network behind an inside router
+    // count too.
+    if doc
+        .blocklists
+        .values()
+        .any(|b| b.directions().contains(&BlocklistDirection::Outbound))
+    {
+        let from = ifset(&not_inside);
+        writeln!(
+            chain,
+            "iifname != {from} fib daddr type {{ local, broadcast, multicast, anycast }} return comment \"blocklist:exempt-inside\""
+        )
+        .unwrap();
+        let inside = inside_ifaces(doc);
+        if !inside.is_empty() {
+            writeln!(
+                chain,
+                "iifname != {from} fib daddr oifname {} return comment \"blocklist:exempt-inside\"",
+                ifset(&inside)
+            )
+            .unwrap();
+        }
+    }
     for (name, b) in &doc.blocklists {
         let (s4, s6) = set_names(name);
         for (set, ty) in [(&s4, "ipv4_addr"), (&s6, "ipv6_addr")] {
@@ -2210,6 +2236,30 @@ fn device_chains(doc: &Document, sc: &mut Script) {
             vmap.join(", ")
         ),
     );
+}
+
+/// The interfaces of the inside networks and the remote-access VPNs. Not a
+/// VPN with a peer that takes a default route: what goes there is on its
+/// way to the Internet.
+fn inside_ifaces(doc: &Document) -> Vec<String> {
+    let mut v: Vec<String> = sparewall_config::caps::inside_networks(doc)
+        .iter()
+        .filter_map(|n| doc.network_iface(n).map(str::to_string))
+        .chain(
+            doc.vpn
+                .iter()
+                .filter(|(_, v)| {
+                    !v.peers
+                        .values()
+                        .flat_map(|p| &p.addresses)
+                        .any(|a| a.0.prefix_len() == 0)
+                })
+                .map(|(n, _)| n.clone()),
+        )
+        .collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// The interfaces WAN traffic reaches the node on: the WAN's own links,
