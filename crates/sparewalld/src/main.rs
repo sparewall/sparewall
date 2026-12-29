@@ -472,10 +472,10 @@ fn run(args: Args) -> Result<(), String> {
         // The peer service, reached only through the sync-tunnel listener.
         let peer_socket = args.socket.with_file_name("org.sparewall.Peer");
         let peer_server = zlink::Server::new(
-            zlink::tokio::unix::Listener::from(
+            varlink::Retrying(zlink::tokio::unix::Listener::from(
                 tokio::net::UnixListener::from_std(root_only(&peer_socket)?)
                     .map_err(|e| e.to_string())?,
-            ),
+            )),
             peer::PeerService::new(core.clone(), tx.clone(), wake.clone(), pair.clone(), changes),
         );
         let fifo = if args.fake_system {

@@ -68,6 +68,27 @@ where
     }
 }
 
+/// A listener for a `zlink::Server` of its own, which any failed accept
+/// would end: it's logged and tried again instead (#622), as in [`serve`].
+#[derive(Debug)]
+pub struct Retrying(pub zlink::tokio::unix::Listener);
+
+impl zlink::Listener for Retrying {
+    type Socket = Stream;
+
+    async fn accept(&mut self) -> zlink::Result<Option<zlink::Connection<Stream>>> {
+        loop {
+            match self.0.accept().await {
+                Ok(c) => return Ok(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot accept a peer service connection; trying again");
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde::{Deserialize, Serialize};
