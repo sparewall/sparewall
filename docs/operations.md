@@ -2058,8 +2058,8 @@ upgrading:
 
 `-o json` or `-o yaml` prints a command's answer in that format, on
 stdout. Notes and warnings go to stderr, one that a list was cut short
-included. `events` always prints one JSON object per line, and so do
-`logs` and `hits` with `--follow`. Commands that only have text, such as
+included. `events` always prints one JSON object per line; `logs` and
+`hits` with `--follow` do with either option. Commands that only have text, such as
 `ping`, `explain` and `upgrade` without `--check`, refuse `-o json` and
 `-o yaml`.
 

@@ -162,6 +162,14 @@ fn structured_output_is_never_ignored() {
     let t = json(&["token", "create", "ci", "--role", "viewer", "-o", "json"]);
     assert_eq!(t["info"]["name"], "ci");
     assert!(t["token"].as_str().is_some_and(|t| !t.is_empty()));
+    // A string stays one in YAML, and is bare without -o.
+    let host = "dhcp.users.reservations.printer.hostname";
+    ok(&d, &["set", &format!("{host}=true")]);
+    let y = ok(&d, &["get", host, "-o", "yaml"]);
+    let back = sparewall_config::parse_value(&y, sparewall_config::Format::Yaml).unwrap();
+    assert_eq!(back, serde_json::json!("true"), "{y}");
+    assert_eq!(ok(&d, &["get", host]), "true\n");
+    assert_eq!(ok(&d, &["health", "ack", "selinux", "-o", "json"]), "");
     let b = json(&["backup", "-o", "json"]);
     assert!(b["path"].as_str().is_some_and(|p| p.ends_with(".tar.gz")));
     for args in [&["ping", "192.0.2.1"][..], &["explain"], &["upgrade"]] {

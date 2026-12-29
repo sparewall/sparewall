@@ -1243,6 +1243,9 @@ fn text_only(cmd: &Cmd) -> Option<&'static str> {
 fn print_value(v: &Value, output: Option<Output>) {
     match output {
         Some(Output::Json) => print!("{}", sparewall_config::format_value(v, Format::Json)),
+        // Quoted where it has to be, so that the string "true" reads back
+        // as one; without -o, a value alone is printed as it is.
+        Some(Output::Yaml) => print!("{}", sparewall_config::format_value(v, Format::Yaml)),
         _ => match v {
             Value::String(s) => println!("{s}"),
             Value::Number(_) | Value::Bool(_) | Value::Null => println!("{v}"),
@@ -1808,7 +1811,7 @@ impl App {
                 ..
             } => {
                 self.conn().await?.ack_health(&check).await??;
-                println!("acknowledged {check}");
+                self.say(format!("Acknowledged {check}."));
             }
             Cmd::Health {
                 verbose,
