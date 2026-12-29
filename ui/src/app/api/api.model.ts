@@ -1179,7 +1179,7 @@ export interface Schemas {
   "Event.vrrp": {
     /** keepalived's name for what changed. */
     "source": string;
-    /** `MASTER`, `BACKUP` or `FAULT`. */
+    /** The new role, as keepalived says it, such as `MASTER`, `BACKUP` or `FAULT`. */
     "state": string;
     "type": "vrrp";
   };
@@ -1250,7 +1250,7 @@ export interface Schemas {
     /** Seconds left of the valid lifetime. Absent: forever. */
     "valid_seconds"?: number;
   };
-  /** Each network interface's state, by name, as the kernel has it (`up`, `down`, `unknown`). */
+  /** Each network interface's state, by name, as the kernel says it, such as `up`, `down` or `unknown`. */
   "Status.Links": Record<string, string>;
   /** Each schedule a rule uses, by name. Absent when no rule has one, and from nodes older than 0.11.0. */
   "Status.Schedules": Record<string, {
@@ -1337,7 +1337,7 @@ export interface Schemas {
   };
   /** The node's role in a pair. */
   "Status.Vrrp": {
-    /** `MASTER`, `BACKUP` or `FAULT`. Null on a standalone node, and before keepalived says. */
+    /** As keepalived says it, such as `MASTER`, `BACKUP` or `FAULT`. Null on a standalone node, and before keepalived says. */
     "role": string | null;
   };
   "org.sparewall.Auth.TokenInfo": {

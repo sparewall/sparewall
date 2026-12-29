@@ -171,7 +171,12 @@ fn events() -> Vec<(&'static str, Value)> {
                 "This node's role in the pair changed.",
                 &[
                     ("source", string("keepalived's name for what changed.")),
-                    ("state", string("`MASTER`, `BACKUP` or `FAULT`.")),
+                    (
+                        "state",
+                        string(
+                            "The new role, as keepalived says it, such as `MASTER`, `BACKUP` or `FAULT`.",
+                        ),
+                    ),
                 ],
                 &[],
             ),
@@ -439,8 +444,8 @@ fn status() -> Vec<(&'static str, Value)> {
             "Status.Links",
             map(
                 json!({"type": "string"}),
-                "Each network interface's state, by name, as the kernel has it (`up`, `down`, \
-                 `unknown`).",
+                "Each network interface's state, by name, as the kernel says it, such as `up`, \
+                 `down` or `unknown`.",
             ),
         ),
         (
@@ -450,7 +455,7 @@ fn status() -> Vec<(&'static str, Value)> {
                 &[(
                     "role",
                     or_null(string(
-                        "`MASTER`, `BACKUP` or `FAULT`. Null on a standalone node, and before \
+                        "As keepalived says it, such as `MASTER`, `BACKUP` or `FAULT`. Null on a standalone node, and before \
                          keepalived says.",
                     )),
                 )],
@@ -680,8 +685,14 @@ pub fn schemas() -> Value {
         any.push(reference(&name));
         out.insert(name, v);
     }
-    // A type this release doesn't have.
-    any.push(object("Any other.", &[("type", string("Its type."))], &[]));
+    // A type this release doesn't have, or one that may change.
+    let stable: Vec<&str> = event_types()
+        .into_iter()
+        .filter(|t| !DIAGNOSTIC.contains(t))
+        .collect();
+    let mut other = string("Its type.");
+    other["not"] = json!({"enum": stable});
+    any.push(object("Any other.", &[("type", other)], &[]));
     out.insert(
         "Event".into(),
         json!({

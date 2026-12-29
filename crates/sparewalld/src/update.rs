@@ -317,8 +317,9 @@ pub fn check(target: &str) -> Result<(Kind, Remote), String> {
 }
 
 /// Log a change to the journal (with its `MESSAGE_ID`) and send it as an
-/// event.
-fn announce(events: &broadcast::Sender<Value>, s: &State, change: &Change, retry: Duration) {
+/// event, as status shows it once this check is in.
+pub fn announce(events: &broadcast::Sender<Value>, s: &State, change: &Change, retry: Duration) {
+    let s = shown(Some(s.clone()));
     match change {
         Change::Available(m) => {
             tracing::info!(target: JOURNAL_TARGET, message_id = MESSAGE_AVAILABLE, "{m}");

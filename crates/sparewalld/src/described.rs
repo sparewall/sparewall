@@ -15,6 +15,23 @@ fn strays(schemas: &Value, schema: &Value, v: &Value, at: &str, out: &mut Vec<St
         assert!(schemas[name].is_object(), "no schema {name}");
         return strays(schemas, &schemas[name], v, at, out);
     }
+    // One of several: fine if any holds.
+    if let Some(any) = schema["anyOf"].as_array() {
+        let holds = |s| {
+            let mut out = vec![];
+            strays(schemas, s, v, at, &mut out);
+            out.is_empty()
+        };
+        if !any.iter().any(holds) {
+            out.push(format!("{at}: {v} is none of them"));
+        }
+        return;
+    }
+    if let Some(no) = schema["not"]["enum"].as_array()
+        && no.contains(v)
+    {
+        out.push(format!("{at}: {v} is described elsewhere"));
+    }
     if let Some(c) = schema.get("const") {
         if c != v {
             out.push(format!("{at}: {v} isn't {c}"));
@@ -105,6 +122,51 @@ fn strays_are_found() {
         assert_eq!(find(bad).len(), 1, "{field}");
     }
     assert_eq!(find(json!({"type": "applied"})).len(), 4);
+}
+
+/// Events in the description at large: one it knows has to be whole, one
+/// it doesn't is fine.
+#[test]
+fn an_unknown_event_is_fine_but_not_a_broken_one() {
+    let ok = |v: Value| {
+        let schemas = sparewall_api::described::schemas();
+        let mut out = vec![];
+        strays(&schemas, &json!({"$ref": "Event"}), &v, "e", &mut out);
+        out.is_empty()
+    };
+    assert!(ok(json!({"type": "confirmed", "id": 1})));
+    assert!(!ok(json!({"type": "confirmed"})));
+    assert!(!ok(json!({"type": "update"})));
+    assert!(!ok(
+        json!({"type": "update", "update": {"available": "newer"}})
+    ));
+    assert!(ok(json!({"type": "from-1.1"})));
+    // For diagnosis: its fields may change.
+    assert!(ok(json!({"type": "lease"})));
+    // The description leaves replies open, which `strays` doesn't.
+    let schemas = sparewall_api::described::schemas();
+    assert!(
+        !schemas
+            .to_string()
+            .contains("\"additionalProperties\":false")
+    );
+}
+
+/// Each announcement of the update check, as sent.
+#[test]
+fn update_events_hold() {
+    use crate::update::{Change, State, announce};
+    let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+    for c in [
+        Change::Available("m".into()),
+        Change::Failed("why".into()),
+        Change::Recovered,
+    ] {
+        announce(&tx, &State::default(), &c, std::time::Duration::ZERO);
+        let v = rx.try_recv().unwrap();
+        holds("Event.update", &v);
+        holds("Event", &v);
+    }
 }
 
 /// The parts a test node's status doesn't have.

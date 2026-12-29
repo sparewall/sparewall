@@ -3406,6 +3406,21 @@
             "properties": {
               "type": {
                 "description": "Its type.",
+                "not": {
+                  "enum": [
+                    "subscribed",
+                    "applied",
+                    "confirmed",
+                    "rolled-back",
+                    "apply-failed",
+                    "vrrp",
+                    "upgrade",
+                    "scheduled-upgrade",
+                    "update",
+                    "certificate",
+                    "ddns"
+                  ]
+                },
                 "type": "string"
               }
             },
@@ -3817,7 +3832,7 @@
             "type": "string"
           },
           "state": {
-            "description": "`MASTER`, `BACKUP` or `FAULT`.",
+            "description": "The new role, as keepalived says it, such as `MASTER`, `BACKUP` or `FAULT`.",
             "type": "string"
           },
           "type": {
@@ -4057,7 +4072,7 @@
         "additionalProperties": {
           "type": "string"
         },
-        "description": "Each network interface's state, by name, as the kernel has it (`up`, `down`, `unknown`).",
+        "description": "Each network interface's state, by name, as the kernel says it, such as `up`, `down` or `unknown`.",
         "type": "object"
       },
       "Status.Schedules": {
@@ -4323,7 +4338,7 @@
         "description": "The node's role in a pair.",
         "properties": {
           "role": {
-            "description": "`MASTER`, `BACKUP` or `FAULT`. Null on a standalone node, and before keepalived says.",
+            "description": "As keepalived says it, such as `MASTER`, `BACKUP` or `FAULT`. Null on a standalone node, and before keepalived says.",
             "type": [
               "string",
               "null"
