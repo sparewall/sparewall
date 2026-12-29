@@ -78,9 +78,12 @@ maintain=$(gh api "repos/$repo/collaborators/$signer/permission" --jq .user.perm
 GNUPGHOME=$(mktemp -d)
 export GNUPGHOME
 trap 'rm -rf "$GNUPGHOME"' EXIT
-keys=$(curl --retry 5 --retry-all-errors --connect-timeout 20 -fsSL "${KEYS_URL:-https://github.com}/$signer.gpg") || die "cannot fetch $signer's GPG keys"
+# To a file: into a variable, a try cut off partway would leave its part
+# before the next one's answer.
+keys=$GNUPGHOME/signer.gpg
+curl --retry 5 --retry-all-errors --connect-timeout 20 -fsSL -o "$keys" "${KEYS_URL:-https://github.com}/$signer.gpg" || die "cannot fetch $signer's GPG keys"
 # An account without keys gets an armored note, which gpg "imports".
-gpg --batch --with-colons --show-keys <<<"$keys" 2>/dev/null | grep -q '^pub:' \
+gpg --batch --with-colons --show-keys "$keys" 2>/dev/null | grep -q '^pub:' \
     || die "$signer has no GPG keys on GitHub"
-gpg -q --batch --import <<<"$keys"
+gpg -q --batch --import "$keys"
 git verify-tag "$tag" || die "not signed by a GPG key of $signer, its tagger"
