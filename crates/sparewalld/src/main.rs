@@ -9,6 +9,8 @@ mod capture;
 mod capture_check;
 mod crypto_policy;
 mod ddns;
+#[cfg(test)]
+mod described;
 mod dhcp_ha;
 mod discover;
 mod dns_listen;

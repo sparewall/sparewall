@@ -112,7 +112,11 @@ fn current() -> Option<State> {
 
 /// The `update` object of the status reply.
 pub fn status() -> Value {
-    match current() {
+    shown(current())
+}
+
+pub fn shown(s: Option<State>) -> Value {
+    match s {
         Some(s) => {
             let mut v = serde_json::to_value(&s).unwrap_or_default();
             v["enabled"] = json!(true);

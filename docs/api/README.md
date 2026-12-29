@@ -35,6 +35,25 @@ an RFC 7464 JSON text sequence (`application/json-seq`): each reply is
 a record (RS, JSON, LF), until the connection closes. Any other
 method refuses `?more=true` with a 400.
 
+## What a later release may add
+
+Within 1.x, a call keeps its parameters and its reply keeps its fields,
+but a release may add to both. So ignore a reply field you don't know;
+the description leaves replies open for that. Parameters are closed: a
+node refuses one it doesn't know.
+
+- **`Status`:** `Status.Sync`, `Status.Health` and the others describe
+  its parts.
+- **Events:** `Subscribe` sends objects with a `type`, described as
+  `Event.<type>`. Skip a type you don't know. The events said to be for
+  diagnosis may change in any release.
+- **Words:** a field that lists its values, such as a check's `level`,
+  may gain one. Messages, details and errors in words are for people, and
+  may change in any release.
+- **Health checks:** a check's `name` stays the same, here and as the
+  `check` label of `sparewall_health_check_level`, so an alert can match
+  on it.
+
 ## Errors
 
 An error keeps its Varlink name and parameters, with a message in words:

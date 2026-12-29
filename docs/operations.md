@@ -1259,7 +1259,10 @@ it was then.
 
 Readiness (`/readyz`, the VRRP health check, the applied hash the pair
 compares, `sparewall_config_applied`) reflects these checks of the
-running system, each repeated on every health request:
+running system, each repeated on every health request. A check's name
+stays the same from release to release, also as the `check` label of
+`sparewall_health_check_level`, so alerts can match on it; its message
+may change:
 
 | Check | Verifies | Does not verify |
 | --- | --- | --- |
