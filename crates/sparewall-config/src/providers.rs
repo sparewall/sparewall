@@ -1,8 +1,7 @@
 //! The service providers each role can use (design: "Service providers"),
 //! what each can do, and the state it keeps. Validation, the renderers and
-//! the coordinator all go by this table, so a provider is either built and
-//! described here or rejected as not built yet; none is accepted and then
-//! silently left out.
+//! the coordinator all go by this table, so a provider is either described
+//! here or refused; none is accepted and then silently left out.
 
 use crate::model::Document;
 
@@ -48,10 +47,6 @@ pub struct Provider {
     pub name: &'static str,
     /// The provider used when the document names none.
     pub default: bool,
-    /// Built into this release; otherwise rejected as not built yet.
-    pub built: bool,
-    /// Runs in an HA pair (both nodes serve, with failover).
-    pub ha: bool,
     pub state: Option<State>,
 }
 
@@ -64,8 +59,6 @@ pub const PROVIDERS: &[Provider] = &[
         role: Role::Dhcp,
         name: "kea",
         default: true,
-        built: true,
-        ha: true,
         state: Some(State {
             what: "Kea's lease database",
             path: Some(KEA_LEASES),
@@ -73,71 +66,45 @@ pub const PROVIDERS: &[Provider] = &[
         }),
     },
     Provider {
-        role: Role::Dhcp,
-        name: "networkd",
-        default: false,
-        built: false,
-        ha: false,
-        state: Some(State {
-            what: "networkd's DHCP server leases",
-            path: None,
-            moves_to: &["networkd"],
-        }),
-    },
-    Provider {
         role: Role::Dns,
         name: "unbound",
         default: true,
-        built: true,
-        ha: true,
         state: None,
     },
     Provider {
         role: Role::LogForwarding,
         name: "journal-upload",
         default: true,
-        built: true,
-        ha: true,
         state: None,
     },
     Provider {
         role: Role::LogForwarding,
         name: "syslog",
         default: false,
-        built: true,
-        ha: true,
         state: None,
     },
     Provider {
         role: Role::AcmeDns,
         name: "rfc2136",
         default: true,
-        built: true,
-        ha: true,
         state: None,
     },
     Provider {
         role: Role::DynamicDns,
         name: "dyndns2",
         default: false,
-        built: true,
-        ha: true,
         state: None,
     },
     Provider {
         role: Role::DynamicDns,
         name: "cloudflare",
         default: false,
-        built: true,
-        ha: true,
         state: None,
     },
     Provider {
         role: Role::DynamicDns,
         name: "duckdns",
         default: false,
-        built: true,
-        ha: true,
         state: None,
     },
 ];
@@ -147,11 +114,18 @@ pub fn find(role: Role, name: &str) -> Option<&'static Provider> {
     PROVIDERS.iter().find(|p| p.role == role && p.name == name)
 }
 
-/// The names of `role`'s providers, built ones first, for messages.
+/// Whether an earlier release's document could name this provider, though
+/// none ever had it: builds before 0.1.0 took `networkd` for DHCP, and
+/// served none (#10, #570). Activating it is refused like any unknown
+/// provider, but a node still reads, and runs, a generation that has it.
+pub fn once_accepted(role: Role, name: &str) -> bool {
+    role == Role::Dhcp && name == "networkd"
+}
+
+/// The names of `role`'s providers, for messages.
 pub fn names(role: Role) -> Vec<&'static str> {
-    let mut v: Vec<&Provider> = PROVIDERS.iter().filter(|p| p.role == role).collect();
-    v.sort_by_key(|p| !p.built);
-    v.into_iter().map(|p| p.name).collect()
+    let of_role = PROVIDERS.iter().filter(|p| p.role == role);
+    of_role.map(|p| p.name).collect()
 }
 
 /// The provider a role uses when the document names none.
@@ -205,7 +179,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_built_default_per_role() {
+    fn one_default_per_role() {
         // Dynamic DNS has none: each entry names its provider.
         for role in [Role::Dhcp, Role::Dns, Role::LogForwarding, Role::AcmeDns] {
             let defaults: Vec<_> = PROVIDERS
@@ -213,7 +187,6 @@ mod tests {
                 .filter(|p| p.role == role && p.default)
                 .collect();
             assert_eq!(defaults.len(), 1, "{role:?}");
-            assert!(defaults[0].built, "{role:?}");
         }
     }
 }

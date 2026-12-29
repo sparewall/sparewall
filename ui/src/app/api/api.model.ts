@@ -258,7 +258,7 @@ export interface Schemas {
      * restore, or when replacing another DHCP server). Default true; turn
      * it off on networks that filter ICMP echo. */
     "ping_check"?: boolean | null;
-    /** Implementation: `kea` (the default). `networkd` is not built yet. */
+    /** Implementation: `kea` (the default). */
     "provider"?: string | null;
     [key: string]: unknown;
   };

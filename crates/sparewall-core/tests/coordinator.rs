@@ -2095,6 +2095,8 @@ fn unbuilt_settings() -> Vec<(Value, &'static str)> {
             json!({"metrics": {"mode": "local", "retention": "two weeks"}}),
             "metrics.retention",
         ),
+        // Nor did DHCP with this provider serve anything (#570).
+        (json!({"dhcp": {"provider": "networkd"}}), "dhcp.provider"),
     ]
 }
 
@@ -2153,6 +2155,53 @@ fn stored_generations_are_checked_before_they_run() {
             );
             assert_eq!(running(&mut b), before, "{path}");
         }
+    }
+}
+
+/// A node running such a generation starts on it after an upgrade, and
+/// takes a change once the setting is gone (#570).
+#[test]
+fn a_running_legacy_generation_survives_a_restart() {
+    for (patch, path) in unbuilt_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || {
+            let store = Store::open(dir.path()).unwrap();
+            let mut c = Coordinator::new(store, Fake::default(), identity());
+            let id = c.boot(false).unwrap();
+            (c, id)
+        };
+        let (mut c, _) = start();
+        c.apply(pair_example(), &opts(0, None)).unwrap();
+        let (g, v) = legacy(1, 0, &patch);
+        let doc = sparewall_config::from_value(v.clone()).unwrap();
+        let rendered = sparewall_render::render(&doc, c.node()).unwrap();
+        // In place of the one this version stored.
+        for e in std::fs::read_dir(dir.path().join("generations")).unwrap() {
+            std::fs::remove_dir_all(e.unwrap().path()).unwrap();
+        }
+        c.store().save(&g, &doc, &rendered).unwrap();
+        drop(c);
+
+        let (mut c, id) = start();
+        assert_eq!(id, 1, "{path}");
+        let h = c.health().unwrap();
+        assert_eq!(h.check("generation").unwrap().level, Level::Ok, "{path}");
+        assert_eq!(c.generation(1).unwrap().hash, g.hash, "{path}");
+        let mut again = v;
+        again["networks"]["users"]["mtu"] = json!(1400);
+        let r = c.apply(again, &opts(1, None));
+        assert!(
+            matches!(&r, Err(Error::Validation(e)) if e.iter().any(|m| m.to_string().starts_with(path))),
+            "{path}: {r:?}"
+        );
+        assert_eq!(
+            c.apply(pair_example(), &opts(1, None))
+                .unwrap()
+                .generation
+                .id,
+            2,
+            "{path}"
+        );
     }
 }
 

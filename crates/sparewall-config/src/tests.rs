@@ -510,29 +510,28 @@ fn rejects_dhcp_mistakes() {
         json!({"dhcp": {"wan": {"pool": "1.1.1.1-1.1.1.2"}}}),
     );
     assert!(has_error(&d, "not served on WAN"));
-    let d = edit(PAIR, json!({"dhcp": {"provider": "networkd"}}));
-    assert!(has_error(&d, "cannot run in an HA pair"));
     let d = edit(STANDALONE, json!({"dhcp": {"provider": "dnsmasq"}}));
     assert!(has_error(&d, "unknown provider \"dnsmasq\"; use kea"));
 }
 
-/// #10: a provider the table lists but this release does not build is
-/// rejected (it used to validate and then render nothing), while stored
-/// history naming it stays readable.
+/// #10, #570: a provider this release doesn't have is refused. Builds
+/// before 0.1.0 took `networkd` for DHCP and then rendered nothing: it is
+/// refused alike, while stored history naming it stays readable.
 #[test]
-fn rejects_providers_not_built_yet() {
-    let path = "dhcp.provider";
-    let d = edit(STANDALONE, json!({"dhcp": {"provider": "networkd"}}));
-    let e = error_paths(&d);
-    assert!(
-        e.iter()
-            .any(|e| e.starts_with(path) && e.contains("not built yet")),
-        "{path}: {e:?}"
-    );
-    assert!(
-        crate::validate::errors(&crate::validate::validate_history(&d)).is_empty(),
-        "{path}: history stays readable"
-    );
+fn rejects_unknown_providers() {
+    for example in [STANDALONE, PAIR] {
+        let d = edit(example, json!({"dhcp": {"provider": "networkd"}}));
+        assert_eq!(
+            error_paths(&d),
+            ["dhcp.provider: unknown provider \"networkd\"; use kea"]
+        );
+        assert!(
+            crate::validate::errors(&crate::validate::validate_history(&d)).is_empty(),
+            "history stays readable"
+        );
+        let d = edit(example, json!({"dhcp": {"provider": "dnsmasq"}}));
+        assert!(!crate::validate::errors(&crate::validate::validate_history(&d)).is_empty());
+    }
     let d = edit(
         STANDALONE,
         json!({"logging": {"remote": {"provider": "fluentd", "destination": "x:1"}}}),
@@ -657,12 +656,6 @@ fn self_zone_is_reserved() {
 
 #[test]
 fn rejects_settings_not_built_yet() {
-    let d = edit(STANDALONE, json!({"dhcp": {"provider": "networkd"}}));
-    assert!(has_error(
-        &d,
-        "dhcp.provider: the networkd provider is not built yet"
-    ));
-    // What is built stays valid.
     for metrics in ["external", "local", "off"] {
         assert_valid(&edit(STANDALONE, json!({"metrics": {"mode": metrics}})));
     }
@@ -991,15 +984,16 @@ fn backup_retention() {
 fn provider_switch_warns_about_lost_state() {
     use crate::providers::switch_warnings;
     let old = load(STANDALONE);
-    let to_networkd = edit(STANDALONE, json!({"dhcp": {"provider": "networkd"}}));
-    let w = switch_warnings(&old, &to_networkd);
+    // DHCP has one provider: any other name stands for a second.
+    let to_other = edit(STANDALONE, json!({"dhcp": {"provider": "other"}}));
+    let w = switch_warnings(&old, &to_other);
     assert_eq!(
         w,
         [
-            "dhcp.provider: switching from kea to networkd does not carry over Kea's lease database; it starts empty"
+            "dhcp.provider: switching from kea to other does not carry over Kea's lease database; it starts empty"
         ]
     );
-    assert!(switch_warnings(&to_networkd, &to_networkd).is_empty());
+    assert!(switch_warnings(&to_other, &to_other).is_empty());
     let named = edit(STANDALONE, json!({"dhcp": {"provider": "kea"}}));
     assert!(
         switch_warnings(&old, &named).is_empty(),
