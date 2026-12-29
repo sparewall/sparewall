@@ -507,9 +507,16 @@ start_rest_server() {
 # Rebuild the node's policy without dontaudit rules, so that the report
 # below also sees denials the policy hides: hidden ones still fail once
 # sparewalld_t is enforcing. It persists across reboots.
-# $1 runs a command on a node.
+# $1 runs a command on a node. Often the first after a first boot, which
+# can still drop a connection, so it's tried again: waiting for the boot to
+# finish would hide the denials in the rest of it.
 full_audit() { # run-command node-name
-    $1 'sudo semodule -DB' || fail "$2: cannot disable dontaudit rules"
+    local n
+    for n in 1 2 3; do
+        $1 'sudo semodule -DB' && return
+        [ "$n" = 3 ] || sleep 5
+    done
+    fail "$2: cannot disable dontaudit rules"
 }
 
 # The root filesystem, as new installs make it (#525): ext4 with the
