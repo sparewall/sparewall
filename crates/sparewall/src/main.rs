@@ -1222,9 +1222,34 @@ fn parse_size(s: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("{s:?}: a size in bytes, or with K or M"))
 }
 
+fn structured(output: Option<Output>) -> bool {
+    matches!(output, Some(Output::Json | Output::Yaml))
+}
+
+/// The commands whose answer is text alone, which `-o json` and `-o yaml`
+/// are refused for: ignoring them would leave a script reading text that
+/// a later release could no longer change (#567).
+fn text_only(cmd: &Cmd) -> Option<&'static str> {
+    match cmd {
+        Cmd::Explain { .. } => Some("explain"),
+        Cmd::Ping { .. } => Some("ping"),
+        Cmd::Traceroute { .. } => Some("traceroute"),
+        Cmd::Lookup { .. } => Some("lookup"),
+        Cmd::Capture { .. } => Some("capture"),
+        Cmd::Completion { .. } => Some("completion"),
+        Cmd::Context(ContextCmd::List) => Some("context list"),
+        Cmd::Vpn(VpnCmd::ClientConfig { .. }) => Some("vpn client-config"),
+        Cmd::Upgrade { check: false, .. } => Some("upgrade (without --check)"),
+        _ => None,
+    }
+}
+
 fn print_value(v: &Value, output: Option<Output>) {
     match output {
         Some(Output::Json) => print!("{}", sparewall_config::format_value(v, Format::Json)),
+        // Quoted where it has to be, so that the string "true" reads back
+        // as one; without -o, a value alone is printed as it is.
+        Some(Output::Yaml) => print!("{}", sparewall_config::format_value(v, Format::Yaml)),
         _ => match v {
             Value::String(s) => println!("{s}"),
             Value::Number(_) | Value::Bool(_) | Value::Null => println!("{v}"),
@@ -1534,12 +1559,14 @@ impl App {
         }
     }
 
+    /// Whether the answer is asked for as JSON or YAML.
+    fn structured(&self) -> bool {
+        structured(self.output)
+    }
+
     async fn report(&self, r: &ApplyReply, c: &ChangeOpts) -> Result<(), Fail> {
-        if self.output == Some(Output::Json) {
-            print_value(
-                &serde_json::to_value(r).unwrap_or_default(),
-                Some(Output::Json),
-            );
+        if self.structured() {
+            print_value(&serde_json::to_value(r).unwrap_or_default(), self.output);
         }
         for w in &r.warnings {
             self.say(format!("warning: {w}"));
@@ -1551,7 +1578,7 @@ impl App {
             ));
             return Ok(());
         }
-        if self.output != Some(Output::Json) && !self.quiet {
+        if !self.structured() && !self.quiet {
             for line in &r.diff {
                 println!("{line}");
             }
@@ -1788,7 +1815,7 @@ impl App {
                 ..
             } => {
                 self.conn().await?.ack_health(&check).await??;
-                println!("acknowledged {check}");
+                self.say(format!("Acknowledged {check}."));
             }
             Cmd::Health {
                 verbose,
@@ -1902,8 +1929,13 @@ impl App {
             }
             Cmd::Backup { .. } => {
                 let r = self.conn().await?.backup().await??;
+                if self.structured() {
+                    print_value(&serde_json::to_value(&r).unwrap_or_default(), self.output);
+                }
                 if !self.quiet {
-                    println!("{} {}", r.digest, r.path);
+                    if !self.structured() {
+                        println!("{} {}", r.digest, r.path);
+                    }
                     if let Some(s) = &r.snapshot {
                         eprintln!("Sent to the backup repository as snapshot {s}.");
                     }
@@ -1963,12 +1995,11 @@ impl App {
                         &serde_json::to_value(&r.neighbours).unwrap_or_default(),
                         self.output,
                     ),
-                    _ => {
-                        print!("{}", neighbour_table(&r.neighbours));
-                        if r.cut {
-                            eprintln!("(more entries than one reply holds were left out)");
-                        }
-                    }
+                    _ => print!("{}", neighbour_table(&r.neighbours)),
+                }
+                // Whatever the format: a list cut short looks whole.
+                if r.cut {
+                    eprintln!("(more entries than one reply holds were left out)");
                 }
             }
             Cmd::Routes {
@@ -1992,12 +2023,11 @@ impl App {
                         &serde_json::to_value(&r.routes).unwrap_or_default(),
                         self.output,
                     ),
-                    _ => {
-                        print!("{}", route_table(&r.routes));
-                        if r.cut {
-                            eprintln!("(more routes than one reply holds were left out)");
-                        }
-                    }
+                    _ => print!("{}", route_table(&r.routes)),
+                }
+                // Whatever the format: a list cut short looks whole.
+                if r.cut {
+                    eprintln!("(more routes than one reply holds were left out)");
                 }
             }
             Cmd::Ping {
@@ -2318,7 +2348,11 @@ impl App {
                     .await?
                     .create_token(&name, &role, days)
                     .await??;
-                println!("{}", r.token);
+                if self.structured() {
+                    print_value(&serde_json::to_value(&r).unwrap_or_default(), self.output);
+                } else {
+                    println!("{}", r.token);
+                }
                 self.say(format!(
                     "Token {} ({}) created. It is shown only once.",
                     r.info.name, r.info.role
@@ -2529,6 +2563,12 @@ impl App {
                     .await?
                     .check(channel.as_deref(), image.as_deref())
                     .await??;
+                // Only with --check (text_only). When the node last checked
+                // on its own is in `status`.
+                if self.structured() {
+                    print_value(&serde_json::to_value(&r).unwrap_or_default(), self.output);
+                    return Ok(());
+                }
                 println!("booted:    {}", r.booted.as_deref().unwrap_or("unknown"));
                 println!("target:    {}", r.target);
                 if let Some(v) = &r.version {
@@ -2920,6 +2960,13 @@ fn node_only(cmd: &Cmd, linux: bool, remote: bool) -> Option<&'static str> {
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let result = (|| -> Result<(), Fail> {
+        if structured(cli.output)
+            && let Some(name) = text_only(&cli.cmd)
+        {
+            return Err(Fail::usage(format!(
+                "`sparewall {name}` prints text only: leave out -o"
+            )));
+        }
         let remote = cli.host.is_some()
             || match &cli.context {
                 Some(name) => Contexts::load()?
