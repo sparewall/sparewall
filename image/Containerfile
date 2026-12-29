@@ -76,14 +76,14 @@ RUN dnf -y install --setopt=install_weak_deps=False gcc make pkgconf-pkg-config 
         jansson-devel \
     && dnf clean all
 WORKDIR /src
-RUN curl -fsSLO https://netfilter.org/pub/libnetfilter_log/libnetfilter_log-${NFLOG_VERSION}.tar.bz2 \
+RUN curl --retry 5 --retry-all-errors --connect-timeout 20 -fsSLO https://netfilter.org/pub/libnetfilter_log/libnetfilter_log-${NFLOG_VERSION}.tar.bz2 \
     && echo "${NFLOG_SHA256}  libnetfilter_log-${NFLOG_VERSION}.tar.bz2" | sha256sum -c - \
     && tar -xf libnetfilter_log-${NFLOG_VERSION}.tar.bz2 \
     && cd libnetfilter_log-${NFLOG_VERSION} \
     && ./configure --prefix=/opt/nflog --disable-shared --enable-static --with-pic \
     && make -j"$(nproc)" && make install \
     && install -Dm644 COPYING /out/usr/share/licenses/libnetfilter_log/COPYING
-RUN curl -fsSLO https://netfilter.org/pub/ulogd/ulogd-${ULOGD_VERSION}.tar.xz \
+RUN curl --retry 5 --retry-all-errors --connect-timeout 20 -fsSLO https://netfilter.org/pub/ulogd/ulogd-${ULOGD_VERSION}.tar.xz \
     && echo "${ULOGD_SHA256}  ulogd-${ULOGD_VERSION}.tar.xz" | sha256sum -c - \
     && tar -xf ulogd-${ULOGD_VERSION}.tar.xz \
     && cd ulogd-${ULOGD_VERSION} \
