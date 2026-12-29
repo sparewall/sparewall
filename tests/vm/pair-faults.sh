@@ -160,6 +160,24 @@ moved=$(grep -E 'timed_out|FAULT' <<<"$journal" || true)
 [ -z "$moved" ] || fail "a slow check moved the gateway addresses: $moved"
 [ "$(at fw1 'sudo sparewall status -o json' | jq -r .role)" = MASTER ] || fail "fw1 is no longer the master"
 
+log "VRRP cut between the nodes, and nothing else: both are master, and health says so (#594)"
+for n in fw1 fw2; do
+    at "$n" 'printf "table inet cutvrrp {\n chain c {\n type filter hook prerouting priority -400;\n meta l4proto 112 drop\n }\n}\n" | sudo nft -f -' \
+        || fail "cannot cut VRRP on $n"
+done
+both_master() { is_master fw1 && is_master fw2; }
+wait_for 60 "both nodes to be master" both_master
+says_both() { status "$1" | jq -e '.health.checks[] | select(.name == "vrrp") | .level == "degraded" and (.message | contains("both master"))'; }
+for n in fw1 fw2; do
+    wait_for 90 "$n's health to say that both nodes are master" says_both "$n"
+    in_sync "$n" >/dev/null || fail "$n is not in sync while only VRRP is cut"
+done
+for n in fw1 fw2; do at "$n" 'sudo nft delete table inet cutvrrp' || fail "cannot restore VRRP on $n"; done
+wait_for 30 "fw2 to be the backup again" is_backup fw2
+roles_are MASTER BACKUP "after VRRP came back"
+vrrp_clear() { status "$1" | jq -e '[.health.checks[] | select(.name == "vrrp")] == []'; }
+for n in fw1 fw2; do wait_for 60 "$n's vrrp check to clear" vrrp_clear "$n"; done
+
 log "a connection through the pair"
 dhcp_script
 got_lease() { ns users busybox udhcpc -i eth0 -n -q -t 5 -T 3 -s "$WORK/udhcpc.sh" >/dev/null 2>&1; }
