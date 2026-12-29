@@ -296,8 +296,10 @@ if [ "$MODE" = pair ]; then
 fi
 
 log "each node notices a newer image on its channel (#188)"
-# A label-only image on another tag, which says it is a newer version.
-printf 'FROM %s\nLABEL org.sparewall.version=99.0.0\n' "$IMAGE" \
+# A label-only image on another tag, which says it is a newer version, of
+# the same major: a scheduled upgrade starts no other (#619).
+NEXT=${CANDIDATE%%.*}.99.0
+printf 'FROM %s\nLABEL org.sparewall.version=%s\n' "$IMAGE" "$NEXT" \
     | sudo podman build -q -t localhost/sparewall:newer -f - "$(mktemp -d)" >/dev/null
 # The tag is an index of two architectures (#577), the other one a stub.
 printf 'FROM scratch\nLABEL stub=1\n' \
@@ -310,23 +312,38 @@ sudo podman manifest push -q --all --tls-verify=false localhost/sparewall-newer-
 M=fw1
 [ "$MODE" = single ] || M=fw2
 at "$M" 'sudo sparewall set updates.channel=newer --confirm 0'
-sees_newer() { status "$1" | jq -e '.update.available == "newer" and .update.version == "99.0.0"' >/dev/null; }
+sees_newer() { status "$1" | jq -e '.update.available == "newer" and .update.version == "'"$NEXT"'"' >/dev/null; }
 for n in $NODES; do
-    wait_for 240 "$n sees 99.0.0" sees_newer "$n"
+    wait_for 240 "$n sees $NEXT" sees_newer "$n"
     logged=$(at "$n" "sudo journalctl -b -u sparewalld MESSAGE_ID=c8f95979678447529aa9b5914a38a3a0 -o cat --no-pager")
-    grep -qx "99.0.0 is available on 10.0.2.2:5000/sparewall:newer (running $CANDIDATE)" <<<"$logged" \
+    grep -qx "$NEXT is available on 10.0.2.2:5000/sparewall:newer (running $CANDIDATE)" <<<"$logged" \
         || fail "$n did not log the update with its MESSAGE_ID: $logged"
     healthy "$n" || fail "$n is not healthy with an update available: $(status "$n" | jq -c .health)"
     # The login banner and sparewall status say so too (#189).
-    wait_for 30 "$n's login banner names 99.0.0" at "$n" \
-        "grep -qF 'update      99.0.0 is available (running $CANDIDATE); sparewall upgrade' /run/motd.d/50-sparewall"
+    wait_for 30 "$n's login banner names $NEXT" at "$n" \
+        "grep -qF 'update      $NEXT is available (running $CANDIDATE); sparewall upgrade' /run/motd.d/50-sparewall"
     # Read whole before grep -q stops early: with pipefail, the SSH
     # session it cuts short would count as a failure.
     out=$(at "$n" 'sudo sparewall status')
-    grep -qxF "update:      99.0.0 is available (running $CANDIDATE); sparewall upgrade" <<<"$out" \
-        || fail "sparewall status on $n does not name 99.0.0: $out"
+    grep -qxF "update:      $NEXT is available (running $CANDIDATE); sparewall upgrade" <<<"$out" \
+        || fail "sparewall status on $n does not name $NEXT: $out"
 done
 [ "$MODE" = single ] || roles_are BACKUP MASTER "with an update available"
+
+log "the next major version is refused until the release it names (#619)"
+GATE=${CANDIDATE%%.*}.98.0
+MAJOR=$((${CANDIDATE%%.*} + 1)).0.0
+printf 'FROM %s\nLABEL org.sparewall.version=%s org.sparewall.upgrade-from=%s\n' "$IMAGE" "$MAJOR" "$GATE" \
+    | sudo podman build -q -t localhost/sparewall:major -f - "$(mktemp -d)" >/dev/null
+sudo podman push -q --tls-verify=false localhost/sparewall:major docker://127.0.0.1:5000/sparewall:major
+out=$(at "$M" 'sudo sparewall upgrade --image 10.0.2.2:5000/sparewall:major' 2>&1) \
+    && fail "$M started an upgrade past $GATE: $out"
+grep -qF "sparewall upgrade --image 10.0.2.2:5000/sparewall:$GATE" <<<"$out" \
+    || fail "$M refused $MAJOR without naming $GATE: $out"
+for n in $NODES; do
+    at "$n" 'sudo bootc status --format=json' | jq -e '.status.staged == null' >/dev/null \
+        || fail "$n has an image staged after the refusal"
+done
 
 log "a change on $CANDIDATE, confirmed"
 if [ "$MODE" = single ]; then V=stable; else V=1800; fi
@@ -416,7 +433,7 @@ if [ "$MODE" = single ]; then
     sleep 10
     wait_for 900 "fw1 back on $CANDIDATE" version_is fw1 "$CANDIDATE"
     wait_for 300 "fw1 healthy on $CANDIDATE" healthy fw1
-    # The 99.0.0 image from the update check's step is what is on offer.
+    # The $NEXT image from the update check's step is what is on offer.
     at fw1 'sudo sparewall set updates.channel=newer --confirm 0'
     # A window that opens a minute or two from now, on the node's clock
     # (UTC: no time zone is set).
@@ -432,17 +449,22 @@ if [ "$MODE" = single ]; then
     wait_for 300 "the window to be skipped for the pending change" skipped
     at fw1 'sudo sparewall confirm'
 
-    log "the next window upgrades the node to 99.0.0"
+    log "a window doesn't start the next major version (#619)"
+    at fw1 "sudo sparewall set updates.channel=major 'updates.window=$(soon)' --confirm 0"
+    no_major() { local a; a=$(attempts) && grep -q "^scheduled upgrade skipped: $MAJOR is a new major version" <<<"$a"; }
+    wait_for 300 "the window to be skipped for the new major version" no_major
+
+    log "the next window upgrades the node to $NEXT"
     want=$(sudo skopeo inspect --tls-verify=false --raw docker://127.0.0.1:5000/sparewall:newer \
         | jq -r '.manifests[] | select(.platform.architecture == "amd64").digest')
     [ -n "$want" ] || fail "the newer tag isn't an index with an amd64 image"
     boot_id=$(at fw1 'cat /proc/sys/kernel/random/boot_id')
-    at fw1 "sudo sparewall set 'updates.window=$(soon)' --confirm 0"
+    at fw1 "sudo sparewall set updates.channel=newer 'updates.window=$(soon)' --confirm 0"
     rebooted() { b=$(at fw1 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [ -n "$b" ] && [ "$b" != "$boot_id" ]; }
     wait_for 900 "fw1 to upgrade in the window and reboot" rebooted
     wait_for 300 "fw1 healthy after the scheduled upgrade" healthy fw1
     at fw1 'sudo bootc status --format=json' | jq -e --arg d "$want" '.status.booted.image.imageDigest == $d' >/dev/null \
-        || fail "fw1 does not run the 99.0.0 image after the scheduled upgrade"
+        || fail "fw1 does not run the $NEXT image after the scheduled upgrade"
     # The digest a check compares with the booted one's (#577).
     same_digest() { status fw1 | jq -e --arg d "$want" '.update.digest == $d' >/dev/null; }
     wait_for 600 "fw1's update check to give the digest bootc reports" same_digest
