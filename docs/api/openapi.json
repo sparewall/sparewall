@@ -7421,6 +7421,13 @@
                         "null"
                       ]
                     },
+                    "first": {
+                      "description": "The image to upgrade to first, when the target can't be reached straight from this node's release or its peer's (#619).",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "next_window": {
                       "description": "When the next maintenance window opens (RFC 3339, UTC), with `updates.mode: windowed` (#84). Absent otherwise, and from nodes older than 0.4.0.",
                       "type": [
@@ -7485,6 +7492,12 @@
                 "additionalProperties": false,
                 "properties": {
                   "allow_downgrade": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "allow_skip": {
                     "type": [
                       "boolean",
                       "null"

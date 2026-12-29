@@ -1852,6 +1852,8 @@ export interface Calls {
     reply: {
       "available": boolean;
       "booted"?: string | null;
+      /** The image to upgrade to first, when the target can't be reached straight from this node's release or its peer's (#619). */
+      "first"?: string | null;
       /** When the next maintenance window opens (RFC 3339, UTC), with `updates.mode: windowed` (#84). Absent otherwise, and from nodes older than 0.4.0. */
       "next_window"?: string | null;
       /** Why the target is or is not offered, when it is not plainly newer: older than this node, the same version, or no version to compare. */
@@ -1869,6 +1871,7 @@ export interface Calls {
   "org.sparewall.Upgrade.Start": {
     parameters: {
       "allow_downgrade"?: boolean | null;
+      "allow_skip"?: boolean | null;
       "channel"?: string | null;
       "image"?: string | null;
     };

@@ -73,6 +73,12 @@ pub struct State {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    /// Why this node can't move straight to it, and the image to move to
+    /// first, if it says (#619).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<String>,
     /// When the last check ran, and when the last one succeeded (RFC 3339).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<String>,
@@ -204,6 +210,11 @@ pub fn record(
             (next, change)
         }
         Ok((kind, remote)) => {
+            let step = (kind == Kind::Newer || kind == Kind::Different)
+                .then(|| crate::upgrade::step_first(&remote, &[("this node", Some(running))]))
+                .flatten();
+            next.first = step.as_ref().and_then(|s| s.image(target));
+            next.blocked = step.map(|s| s.why);
             next.target = Some(target.to_string());
             next.available = Some(kind);
             next.version = remote.version;
@@ -237,13 +248,19 @@ pub fn record(
 fn message(s: &State, running: &str) -> String {
     let target = s.target.as_deref().unwrap_or_default();
     let version = s.version.as_deref().unwrap_or("?");
-    match s.available {
+    let what = match s.available {
         Some(Kind::Newer) => format!("{version} is available on {target} (running {running})"),
         Some(Kind::Rebuild) => format!("a rebuild of {running} is available on {target}"),
         Some(Kind::Different) => format!(
             "a different image is available on {target}, whose version cannot be read (running {running})"
         ),
         _ => String::new(),
+    };
+    // Not straight away (#619).
+    match (&s.blocked, &s.first) {
+        (Some(_), Some(first)) => format!("{what}; upgrade to {first} first"),
+        (Some(why), None) => format!("{what}: {why}"),
+        _ => what,
     }
 }
 
@@ -499,6 +516,29 @@ mod tests {
                 "a rebuild of 0.3.2 is available on {T}"
             )))
         );
+    }
+
+    /// #619: an image this node can't move straight to is still said to be
+    /// available, with what to move to first.
+    #[test]
+    fn a_step_on_the_way_is_said_too() {
+        let r = Remote {
+            upgrade_from: Some("0.16.1".into()),
+            ..remote(Some("1.0.0"), Some("sha256:b"))
+        };
+        let (s, c) = record(&State::default(), "0.15.0", T, Ok((Kind::Newer, r)), "t1");
+        assert_eq!(s.available, Some(Kind::Newer));
+        let first = "ghcr.io/sparewall/sparewall:0.16.1";
+        assert_eq!(s.first.as_deref(), Some(first));
+        assert_eq!(
+            c,
+            Some(Change::Available(format!(
+                "1.0.0 is available on {T} (running 0.15.0); upgrade to {first} first"
+            )))
+        );
+        // Gone with the next answer.
+        let (s, _) = record(&s, "0.15.0", T, ok(Kind::Newer, "0.16.1", "sha256:c"), "t2");
+        assert_eq!((s.first, s.blocked), (None, None));
     }
 
     #[test]

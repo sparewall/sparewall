@@ -200,6 +200,33 @@ pub fn precondition(f: &Facts, blocking: Option<&Attempt>) -> Result<Option<Stri
     })
 }
 
+/// Why a scheduled upgrade doesn't move to this image: a new major
+/// version, one it can't rule out, or one this node or its peer has to
+/// reach through another release (#619).
+fn not_by_itself(
+    running: &str,
+    peer: Option<(&str, &str)>,
+    r: &crate::upgrade::Remote,
+) -> Option<String> {
+    let version = r.version.as_deref().unwrap_or_default();
+    match crate::upgrade::crosses_major(running, r.version.as_deref()) {
+        Some(true) => Some(format!(
+            "{version} is a new major version: read its release notes, then start it with \
+             sparewall upgrade"
+        )),
+        None => Some(
+            "the channel's image doesn't say its version, so it may be a new major one: start it \
+             with sparewall upgrade"
+                .into(),
+        ),
+        Some(false) => {
+            let mut nodes = vec![("this node", Some(running))];
+            nodes.extend(peer.map(|(name, v)| (name, Some(v))));
+            crate::upgrade::step_first(r, &nodes).map(|s| s.why)
+        }
+    }
+}
+
 /// Parse `systemd-analyze calendar` output: the next elapse, in UTC.
 pub fn parse_next(out: &str) -> Option<jiff::Timestamp> {
     let line = out
@@ -512,6 +539,16 @@ async fn tick(
         }
         Ok((t, _, r)) => (t, r),
     };
+    // A new major version is someone's to start (#619).
+    let peer = {
+        let p = pair.lock().unwrap_or_else(|p| p.into_inner());
+        p.peer.clone().zip(p.peer_version.clone())
+    };
+    let peer = peer.as_ref().map(|(n, v)| (n.as_str(), v.as_str()));
+    if let Some(why) = not_by_itself(sparewall_core::VERSION, peer, &remote) {
+        record(core, events, skipped(why)).await;
+        return Ok(());
+    }
     // The check may have taken a while (skopeo waits up to two minutes):
     // never start after the window has closed.
     let closes = opened + jiff::SignedDuration::from_mins(i64::from(minutes));
@@ -549,7 +586,8 @@ async fn tick(
     let from_image = Some(from_image);
     // Follow this run's events from before it starts.
     let mut rx = events.subscribe();
-    let plan = crate::upgrade::start(core, events, pair, None, None, false, false).await;
+    let plan =
+        crate::upgrade::start(core, events, pair, None, None, Default::default(), false).await;
     match plan {
         // Claimed by another run between the check above and this start.
         Err(e) if e == crate::upgrade::ALREADY_RUNNING => {
@@ -649,6 +687,30 @@ mod tests {
             detail: "x".into(),
             from_image: Some("reg/sw:stable@sha256:aaa".into()),
         }
+    }
+
+    /// #619: a window never starts a new major version, nor one it can't
+    /// rule out, nor an image either node has to reach through another.
+    #[test]
+    fn a_window_stays_within_the_major_version() {
+        let r = |version: Option<&str>, from: Option<&str>| crate::upgrade::Remote {
+            version: version.map(String::from),
+            upgrade_from: from.map(String::from),
+            ..Default::default()
+        };
+        let why = |v, f| not_by_itself("0.16.1", None, &r(v, f)).unwrap_or_default();
+        assert_eq!(why(Some("0.16.2"), Some("0.13.0")), "");
+        assert_eq!(why(Some("0.17.0"), None), "");
+        // Even for a node that may make the move by hand.
+        assert!(why(Some("1.0.0"), Some("0.16.1")).contains("new major version"));
+        assert!(why(None, None).contains("doesn't say its version"));
+        assert!(why(Some("0.17.0"), Some("0.16.2")).contains("this node runs 0.16.1"));
+        let peer = not_by_itself(
+            "0.16.2",
+            Some(("fw2", "0.16.1")),
+            &r(Some("0.17.0"), Some("0.16.2")),
+        );
+        assert!(peer.unwrap().ends_with("and fw2 runs 0.16.1"));
     }
 
     #[test]

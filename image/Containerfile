@@ -198,6 +198,11 @@ RUN mkdir -p /etc/yum.repos.d && cp /usr/share/dnf5/repos.d/*.repo /etc/yum.repo
 # initramfs with no rollback, so `sparewall upgrade` from 0.13.0 on reads
 # the label and refuses the image on such a node (#530).
 LABEL org.sparewall.verified-boot=required
+# The oldest release that may upgrade to this image (#619): `sparewall
+# upgrade` refuses an older one, and CI upgrades from this one (image.yml).
+# docs/releasing.md, "The oldest release to upgrade from", says when to
+# change it. 0.13.0 is the first that makes a node ready for verified boot.
+LABEL org.sparewall.upgrade-from=0.13.0
 RUN sed -i "s/^enabled = yes$/enabled = verity/" /usr/lib/ostree/prepare-root.conf \
     && grep -qx "enabled = verity" /usr/lib/ostree/prepare-root.conf \
     && test "$(ls /usr/lib/modules | wc -l)" = 1 \

@@ -292,6 +292,32 @@ The release job refuses an image or CLI that reports anything else. A
 local `cargo build` reports the `Cargo.toml` version, which is not bumped
 per release.
 
+## The oldest release to upgrade from
+
+`LABEL org.sparewall.upgrade-from` in `image/Containerfile` is the oldest
+release that may move to the image. Nodes on 0.15.0 or later refuse an
+image that names a later release than theirs, and CI upgrades from the one
+it names. It's the only place to set it.
+
+- **Within a major version, a node can always go straight to the latest
+  release.** So the label stays as it is from X.0.0 on. Raising it in a
+  minor release is for an emergency only.
+- **Gates go at major versions.** The gate (a check, or a step that
+  prepares the node) goes in the last release of major version *n*, and
+  the reason for it goes in *n*+1. A new major version is for a breaking
+  change, or for an upgrade that needs a gate.
+
+For a new major version, set the label to the release that carries the
+gate, or without one, to the oldest release whose upgrade you want to
+support and test. That release needs its disk image still published, since
+CI installs it. Then every release of the new series is tested from that
+one, from X.0.0, and from the two newest as before
+(`.github/upgrade-from.sh`). 1.x is also tested from the newest 0.14.x,
+whose nodes don't read the label and go straight to `stable`.
+
+Scheduled upgrades never start a new major version, so say in its release
+notes that someone has to, and which release to go through.
+
 ## Rebuilds
 
 A release's image is built once, from its tag, on whatever the floating

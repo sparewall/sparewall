@@ -27,7 +27,9 @@ const STOPPED_HALFWAY =
     } @else {
       @switch (progress()?.phase) {
         @case (undefined) {
-          <button matButton="filled" (click)="confirm()" [disabled]="busy()">Upgrade…</button>
+          <button matButton="filled" (click)="confirm()" [disabled]="busy()">
+            {{ first() ? 'Upgrade to ' + release(first()!) + ' first…' : 'Upgrade…' }}
+          </button>
           @if (problem(); as e) {
             <p class="problem" role="alert">{{ e }}</p>
           }
@@ -86,6 +88,8 @@ export class UpgradePanel {
   readonly paired = input(false);
   /** What the notice offers, for the confirmation. */
   readonly offer = input<string>('');
+  /** The image to upgrade to first, when the offer can't be reached straight from here. */
+  readonly first = input<string>();
 
   protected readonly session = inject(Session);
   private readonly api = inject(ApiClient);
@@ -144,22 +148,31 @@ export class UpgradePanel {
       ? 'The master downloads the new image, the standby is upgraded and rebooted, the ' +
         'master hands it the gateway addresses, then reboots.'
       : `${this.node()} stages the new image and reboots: one reboot of downtime.`;
+    const image = this.first();
+    const what = image
+      ? `This upgrades to ${this.release(image)}. Upgrade again from there.`
+      : this.offer() || 'Upgrade to the newest image on the channel.';
     const data: ConfirmData = {
       title: 'Upgrade?',
-      text: `${this.offer() || 'Upgrade to the newest image on the channel.'} ${steps}`,
+      text: `${what} ${steps}`,
       action: 'Upgrade',
     };
     const yes = await firstValueFrom(this.dialog.open(ConfirmDialog, { data }).afterClosed());
     if (yes !== true) return;
     this.busy.set(true);
     try {
-      const r = await this.api.call('org.sparewall.Upgrade.Start', {});
+      const r = await this.api.call('org.sparewall.Upgrade.Start', image ? { image } : {});
       this.progress.set(started(r.plan));
     } catch (e) {
       this.problem.set(e instanceof CallFailed ? e.message : String(e));
     } finally {
       this.busy.set(false);
     }
+  }
+
+  /** An image's release: its tag. */
+  protected release(image: string): string {
+    return image.slice(image.lastIndexOf(':') + 1);
   }
 
   /** Whether no run is followed here: none yet, or the last one ended. */

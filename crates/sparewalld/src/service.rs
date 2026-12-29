@@ -1141,7 +1141,23 @@ where
         // An image this node can't boot yet isn't offered (#530): say why.
         let own = crate::verity::local().map(|s| crate::verity::name(s.state));
         let unready = crate::upgrade::verity_refusal(&target, &remote, &[("this node", own)]);
-        let available = if unready.is_some() {
+        // Nor one that this node, or its peer as it last said, has to
+        // reach through another release (#619).
+        let peer = {
+            let p = fw.pair.lock().unwrap_or_else(|p| p.into_inner());
+            p.peer.clone().zip(p.peer_version.clone())
+        };
+        let mut nodes = vec![("this node", Some(sparewall_core::VERSION))];
+        if let Some((name, version)) = &peer {
+            nodes.push((name, Some(version)));
+        }
+        let step = remote
+            .as_ref()
+            .ok()
+            .and_then(|r| crate::upgrade::step_first(r, &nodes));
+        let first = step.as_ref().and_then(|s| s.image(&target));
+        let step = step.map(|s| format!("{}: {}", s.why, s.advice(&target)));
+        let available = if unready.is_some() || step.is_some() {
             false
         } else if let Some(a) = offer.available {
             a
@@ -1165,7 +1181,8 @@ where
             available,
             version: remote.ok().and_then(|r| r.version),
             running: Some(sparewall_core::VERSION.to_string()),
-            note: unready.or(offer.note),
+            note: step.or(unready).or(offer.note),
+            first,
             next_window,
         })
     }
@@ -1178,6 +1195,7 @@ where
         channel: Option<String>,
         image: Option<String>,
         allow_downgrade: Option<bool>,
+        allow_skip: Option<bool>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<UpgradeStartReply, FirewallError> {
         let _change = fw.changes.lock().await;
@@ -1187,7 +1205,10 @@ where
             &fw.pair,
             channel,
             image,
-            allow_downgrade.unwrap_or(false),
+            crate::upgrade::Allow {
+                downgrade: allow_downgrade.unwrap_or(false),
+                skip: allow_skip.unwrap_or(false),
+            },
             true,
         )
         .await

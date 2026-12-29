@@ -463,6 +463,7 @@ impl PeerInterface {
         channel: Option<String>,
         image: Option<String>,
         allow_downgrade: Option<bool>,
+        allow_skip: Option<bool>,
     ) -> impl Stream<Item = Reply<EventReply>> + Unpin + 'static {
         let rx = self.events.subscribe();
         let first = {
@@ -473,7 +474,10 @@ impl PeerInterface {
                 &self.pair,
                 channel,
                 image,
-                allow_downgrade.unwrap_or(false),
+                crate::upgrade::Allow {
+                    downgrade: allow_downgrade.unwrap_or(false),
+                    skip: allow_skip.unwrap_or(false),
+                },
                 false,
             )
             .await

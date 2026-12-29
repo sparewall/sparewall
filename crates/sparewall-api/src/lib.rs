@@ -825,6 +825,8 @@ pub trait PeerUpgradeProxy {
         channel: Option<&str>,
         image: Option<&str>,
         allow_downgrade: Option<bool>,
+        // Past the release the target says to go through (#619).
+        allow_skip: Option<bool>,
     ) -> zlink::Result<impl futures_util::Stream<Item = zlink::Result<Result<EventReply, PeerError>>>>;
 }
 
@@ -881,6 +883,10 @@ pub struct UpgradeCheckReply {
     /// older than this node, the same version, or no version to compare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The image to upgrade to first, when the target can't be reached
+    /// straight from this node's release or its peer's (#619).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<String>,
     /// When the next maintenance window opens (RFC 3339, UTC), with
     /// `updates.mode: windowed` (#84). Absent otherwise, and from nodes
     /// older than 0.4.0.
@@ -910,6 +916,8 @@ pub trait UpgradeProxy {
         channel: Option<&str>,
         image: Option<&str>,
         allow_downgrade: Option<bool>,
+        // Past the release the target says to go through (#619).
+        allow_skip: Option<bool>,
     ) -> zlink::Result<Result<UpgradeStartReply, FirewallError>>;
 }
 
