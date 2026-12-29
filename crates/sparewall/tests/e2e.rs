@@ -29,6 +29,11 @@ fn start() -> Option<Daemon> {
 
 /// Start a daemon whose state is `<dir>/state`.
 fn start_in(dir: tempfile::TempDir) -> Option<Daemon> {
+    start_with_files(dir, 1024)
+}
+
+/// The same, with at most `files` open files.
+fn start_with_files(dir: tempfile::TempDir, files: u32) -> Option<Daemon> {
     let Some(d) = bin("sparewalld") else {
         eprintln!("skipping: build sparewalld first (cargo test --workspace)");
         return None;
@@ -38,7 +43,9 @@ fn start_in(dir: tempfile::TempDir) -> Option<Daemon> {
         "node: fw1\nmanagement: { nic: \"52:54:00:aa:00:01\" }\n",
     )
     .unwrap();
-    let child = Command::new(d)
+    let child = Command::new("sh")
+        .args(["-c", &format!("ulimit -n {files} && exec \"$0\" \"$@\"")])
+        .arg(d)
         .arg("--state")
         .arg(dir.path().join("state"))
         .arg("--socket")
@@ -183,6 +190,52 @@ fn tokens_on_the_restricted_socket() {
     // The token commands themselves are an admin's.
     let o = as_token(&operator, &["token", "list"]);
     assert_eq!(o.status.code(), Some(6), "{o:?}");
+}
+
+/// #622: more connections to the restricted socket than are served at
+/// once, or than there are descriptors for, neither end the daemon nor
+/// keep it from answering for good.
+#[test]
+fn a_flood_on_the_restricted_socket() {
+    // The connection limit is reached first, then the descriptors.
+    for (files, root_answers) in [(1024, true), (100, false)] {
+        let Some(mut d) = start_with_files(tempfile::tempdir().unwrap(), files) else {
+            return;
+        };
+        let token = ok(&d, &["token", "create", "ro", "--role", "viewer", "-q"]);
+        let api = d.dir.path().join("api.sock");
+        let n = if root_answers { 300 } else { 150 };
+        let flood: Vec<_> = (0..n)
+            .map(|_| std::os::unix::net::UnixStream::connect(&api).unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            d.child.try_wait().unwrap().is_none(),
+            "the daemon ended ({files} files)"
+        );
+        if root_answers {
+            for socket in ["fw.sock", "org.sparewall.Health"] {
+                let o = Command::new("timeout")
+                    .args(["10", env!("CARGO_BIN_EXE_sparewall"), "status"])
+                    .env("SPAREWALL_SOCKET", d.dir.path().join(socket))
+                    .env("XDG_CONFIG_HOME", d.dir.path())
+                    .env_remove("SSH_CONNECTION")
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "{socket}: {o:?}");
+            }
+        }
+        drop(flood);
+        let o = Command::new("timeout")
+            .args(["10", env!("CARGO_BIN_EXE_sparewall"), "status"])
+            .env("SPAREWALL_SOCKET", &api)
+            .env("SPAREWALL_TOKEN", token.trim())
+            .env("XDG_CONFIG_HOME", d.dir.path())
+            .env_remove("SSH_CONNECTION")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{files} files, after the flood: {o:?}");
+    }
 }
 
 /// `sparewall user` adds, lists, changes and removes users.
