@@ -521,6 +521,7 @@ where
             Ok(x) => x,
             Err(e) => {
                 tracing::warn!(error = %e, "https accept failed");
+                tokio::time::sleep(crate::varlink::ACCEPT_RETRY).await;
                 continue;
             }
         };

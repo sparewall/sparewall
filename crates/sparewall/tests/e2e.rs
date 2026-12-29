@@ -29,6 +29,11 @@ fn start() -> Option<Daemon> {
 
 /// Start a daemon whose state is `<dir>/state`.
 fn start_in(dir: tempfile::TempDir) -> Option<Daemon> {
+    start_with_files(dir, 1024)
+}
+
+/// The same, with at most `files` open files. It logs to `<dir>/log`.
+fn start_with_files(dir: tempfile::TempDir, files: u32) -> Option<Daemon> {
     let Some(d) = bin("sparewalld") else {
         eprintln!("skipping: build sparewalld first (cargo test --workspace)");
         return None;
@@ -38,7 +43,9 @@ fn start_in(dir: tempfile::TempDir) -> Option<Daemon> {
         "node: fw1\nmanagement: { nic: \"52:54:00:aa:00:01\" }\n",
     )
     .unwrap();
-    let child = Command::new(d)
+    let child = Command::new("sh")
+        .args(["-c", &format!("ulimit -n {files} && exec \"$0\" \"$@\"")])
+        .arg(d)
         .arg("--state")
         .arg(dir.path().join("state"))
         .arg("--socket")
@@ -50,7 +57,9 @@ fn start_in(dir: tempfile::TempDir) -> Option<Daemon> {
         .arg("--fake-system")
         .arg("--motd")
         .arg(dir.path().join("motd"))
-        .stderr(std::process::Stdio::null())
+        .env("SPAREWALL_LOG", "info")
+        .env_remove("JOURNAL_STREAM")
+        .stderr(std::fs::File::create(dir.path().join("log")).unwrap())
         .spawn()
         .unwrap();
     let sock = dir.path().join("fw.sock");
@@ -183,6 +192,86 @@ fn tokens_on_the_restricted_socket() {
     // The token commands themselves are an admin's.
     let o = as_token(&operator, &["token", "list"]);
     assert_eq!(o.status.code(), Some(6), "{o:?}");
+}
+
+/// Open `n` connections to `path`. Connecting blocks once the listen
+/// backlog is full, so it's done on a thread, with a deadline.
+fn flood(path: &Path, n: usize) -> Vec<std::os::unix::net::UnixStream> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let conns: Vec<_> = (0..n)
+            .map(|_| std::os::unix::net::UnixStream::connect(&path).unwrap())
+            .collect();
+        let _ = tx.send(conns);
+    });
+    rx.recv_timeout(Duration::from_secs(20))
+        .expect("the connections could not be opened")
+}
+
+/// Wait for `text` in the daemon's log, while it runs.
+fn wait_for_log(d: &mut Daemon, text: &str) {
+    let t0 = Instant::now();
+    loop {
+        let log = std::fs::read_to_string(d.dir.path().join("log")).unwrap();
+        if log.contains(text) {
+            return;
+        }
+        let ended = d.child.try_wait().unwrap();
+        assert!(ended.is_none(), "the daemon ended:\n{log}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "no {text:?} in the log:\n{log}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `sparewall status` on `socket`, for 10 seconds at most.
+fn status_on(d: &Daemon, socket: &str, token: Option<&str>) {
+    let mut c = Command::new("timeout");
+    c.args(["10", env!("CARGO_BIN_EXE_sparewall"), "status"])
+        .env("SPAREWALL_SOCKET", d.dir.path().join(socket))
+        .env("XDG_CONFIG_HOME", d.dir.path())
+        .env_remove("SPAREWALL_TOKEN")
+        .env_remove("SSH_CONNECTION");
+    if let Some(t) = token {
+        c.env("SPAREWALL_TOKEN", t.trim());
+    }
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{socket}: {o:?}");
+}
+
+/// #622: with more connections to the restricted socket than it serves at
+/// once, the other sockets answer, and so does it once they close.
+#[test]
+fn a_flood_on_the_restricted_socket() {
+    let Some(d) = start() else { return };
+    let token = ok(&d, &["token", "create", "ro", "--role", "viewer", "-q"]);
+    let conns = flood(&d.dir.path().join("api.sock"), 300);
+    status_on(&d, "fw.sock", None);
+    status_on(&d, "org.sparewall.Health", None);
+    drop(conns);
+    status_on(&d, "api.sock", Some(&token));
+}
+
+/// #622: out of descriptors, no listener ends the daemon, and each goes on
+/// once there are some again.
+#[test]
+fn out_of_descriptors() {
+    let Some(mut d) = start_with_files(tempfile::tempdir().unwrap(), 100) else {
+        return;
+    };
+    let token = ok(&d, &["token", "create", "ro", "--role", "viewer", "-q"]);
+    let conns = flood(&d.dir.path().join("api.sock"), 150);
+    wait_for_log(&mut d, "cannot accept a Varlink connection");
+    // The peer service has a listener of another kind.
+    let peer = flood(&d.dir.path().join("org.sparewall.Peer"), 1);
+    wait_for_log(&mut d, "cannot accept a peer service connection");
+    drop((conns, peer));
+    status_on(&d, "api.sock", Some(&token));
+    status_on(&d, "fw.sock", None);
+    assert!(d.child.try_wait().unwrap().is_none(), "the daemon ended");
 }
 
 /// `sparewall user` adds, lists, changes and removes users.

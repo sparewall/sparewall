@@ -738,7 +738,14 @@ impl PeerListener {
             tokio::time::sleep(wait).await;
             return None;
         };
-        let (tcp, from) = tokio::time::timeout(wait, l.accept()).await.ok()?.ok()?;
+        let (tcp, from) = match tokio::time::timeout(wait, l.accept()).await.ok()? {
+            Ok(x) => x,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot accept a peer connection; trying again");
+                tokio::time::sleep(crate::varlink::ACCEPT_RETRY).await;
+                return None;
+            }
+        };
         if !from_peer_addr(link, from) {
             tracing::warn!(%from, expected = %link.peer, "refused a peer connection from another address");
             return None;
