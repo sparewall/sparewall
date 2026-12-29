@@ -146,6 +146,32 @@ fn structured_health_has_its_checks() {
     assert_eq!(text.lines().count(), 1, "{text}");
 }
 
+/// #567: `-o json` and `-o yaml` give the answer in that format, or are
+/// refused where there is only text, never ignored.
+#[test]
+fn structured_output_is_never_ignored() {
+    let Some(d) = start() else { return };
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = ok(&d, args);
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: {e}: {out}"))
+    };
+    let a = json(&["apply", "-f", &example(), "--confirm", "0", "-o", "json"]);
+    assert_eq!(a["generation"]["id"], 1);
+    let y = ok(&d, &["set", "networks.users.mtu=1400", "-o", "yaml"]);
+    assert!(y.contains("generation:") && !y.starts_with('+'), "{y}");
+    let t = json(&["token", "create", "ci", "--role", "viewer", "-o", "json"]);
+    assert_eq!(t["info"]["name"], "ci");
+    assert!(t["token"].as_str().is_some_and(|t| !t.is_empty()));
+    let b = json(&["backup", "-o", "json"]);
+    assert!(b["path"].as_str().is_some_and(|p| p.ends_with(".tar.gz")));
+    for args in [&["ping", "192.0.2.1"][..], &["explain"], &["upgrade"]] {
+        let o = sw(&d, &[args, &["-o", "json"]].concat());
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        assert!(o.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("prints text only"));
+    }
+}
+
 /// With `SPAREWALL_TOKEN`, the CLI works through the restricted socket
 /// with the token's role (#11).
 #[test]

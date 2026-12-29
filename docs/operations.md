@@ -2054,6 +2054,15 @@ upgrading:
 - History may keep such generations: a peer catching up stores them
   without running them, then runs the newest one, which must be valid.
 
+## Output for scripts
+
+`-o json` or `-o yaml` prints a command's answer in that format, on
+stdout. Notes and warnings go to stderr, one that a list was cut short
+included. `events` always prints one JSON object per line, and so do
+`logs` and `hits` with `--follow`. Commands that only have text, such as
+`ping`, `explain` and `upgrade` without `--check`, refuse `-o json` and
+`-o yaml`.
+
 ## Exit codes
 
 0 ok, 1 error, 2 usage, 3 validation failed, 4 conflict, 5 unreachable
