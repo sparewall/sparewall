@@ -2947,6 +2947,29 @@ fn blocklists() {
         "{}",
         lines[1]
     );
+    // Inside to the firewall itself, a broadcast, or another inside
+    // network passes before any list (#603); not by the WAN's route.
+    let all: Vec<&str> = chain.lines().map(str::trim).collect();
+    let first_drop = all.iter().position(|l| l.contains("drop comment")).unwrap();
+    let inside: Vec<&str> = all[..first_drop]
+        .iter()
+        .copied()
+        .filter(|l| l.contains("blocklist:exempt-inside"))
+        .collect();
+    assert_eq!(inside.len(), 2, "{chain}");
+    assert!(
+        inside[0].starts_with(
+            "iifname != { \"lo\", \"wan\" } fib daddr type { local, broadcast, multicast, anycast } return"
+        ),
+        "{}",
+        inside[0]
+    );
+    let (_, to) = inside[1].split_once("fib daddr oifname").unwrap();
+    assert!(!to.contains("\"wan\""), "{}", inside[1]);
+    for n in sparewall_config::caps::inside_networks(&doc) {
+        let i = doc.network_iface(&n).unwrap();
+        assert!(to.contains(&format!("\"{i}\"")), "{n}: {}", inside[1]);
+    }
     // Spamhaus: inbound only, and the site's own exemptions without
     // crowdsec's allow.
     assert!(
@@ -2977,6 +3000,33 @@ fn blocklists_over_ipv6() {
     assert!(
         script.contains("iifname \"wan0\" ct direction original ip6 saddr @bl_x_6 ip6 saddr != { 2001:db8:beef::/48 } counter drop comment \"blocklist:x:inbound\""),
         "{script}"
+    );
+    // Inbound only: inside traffic meets no list, so needs no exemption.
+    assert!(!script.contains("blocklist:exempt-inside"), "{script}");
+    assert_nft_ok(&r);
+}
+
+/// #603: a pair's inside IPv6 routes are on the networks' gateway links,
+/// so these count as inside too.
+#[test]
+fn blocklists_spare_a_pairs_inside_ipv6() {
+    let r = pair_v6(serde_json::json!({
+        "networks": {
+            "wan": {"dhcp_client": true, "vip": null, "extra_vips": [], "gateway": null,
+                "ipv6": {"mode": "dhcpv6", "prefix_length": 56}},
+            "users": {"ipv6": {"mode": "delegated", "subnet_id": 1}},
+        },
+        "blocklists": {"x": {"url": "https://lists.example/x.txt", "direction": ["outbound"]}},
+    }));
+    let script = &r.files[&format!("nftables/{}", nft::SCRIPT)];
+    let to = script
+        .lines()
+        .find(|l| l.contains("fib daddr oifname") && l.contains("exempt-inside"))
+        .unwrap();
+    let (_, to) = to.split_once("fib daddr oifname").unwrap();
+    assert!(
+        to.contains("\"users\"") && to.contains("\"swgw20\""),
+        "{to}"
     );
     assert_nft_ok(&r);
 }
@@ -3019,6 +3069,33 @@ fn blocklists_in_a_pair() {
         out.contains("\"swsync\"") && out.contains("\"lo\""),
         "{out}"
     );
+    // The remote-access VPN's clients count as inside (#603), unless a
+    // peer there takes a default route: that leads to the Internet.
+    let vpn = doc.vpn.keys().next().unwrap().clone();
+    let route = |script: &str| {
+        script
+            .lines()
+            .find(|l| l.contains("fib daddr oifname") && l.contains("exempt-inside"))
+            .unwrap()
+            .split_once("fib daddr oifname")
+            .unwrap()
+            .1
+            .to_string()
+    };
+    assert!(route(script).contains(&format!("\"{vpn}\"")));
+    let mut full = doc.clone();
+    let peer = full
+        .vpn
+        .get_mut(&vpn)
+        .unwrap()
+        .peers
+        .values_mut()
+        .next()
+        .unwrap();
+    peer.addresses = vec![sparewall_config::model::Cidr("0.0.0.0/0".parse().unwrap())];
+    let r = render(&full, "fw1").unwrap();
+    let to = route(&r.files[&format!("nftables/{}", nft::SCRIPT)]);
+    assert!(!to.contains(&format!("\"{vpn}\"")), "{to}");
     // A roaming peer, from wherever, reaches the VPN's ports on the
     // firewall: the listen port, and over IPv4 the extra ones (#393).
     // Before every list's drops.
