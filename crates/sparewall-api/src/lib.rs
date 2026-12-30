@@ -337,6 +337,7 @@ pub trait FirewallProxy {
         &mut self,
         id: Option<i64>,
         allow_diverge: Option<bool>,
+        pending: Option<i64>,
     ) -> zlink::Result<Result<GenerationReply, FirewallError>>;
     async fn get_config(
         &mut self,

@@ -1633,7 +1633,7 @@ impl App {
                 Ok(())
             }
             Ok(_) => {
-                let g = self.conn().await?.rollback(None, None).await??;
+                let g = self.conn().await?.rollback(None, None, Some(id)).await??;
                 self.say(format!("Rolled back to generation {}.", g.generation.id));
                 Ok(())
             }
@@ -1896,7 +1896,7 @@ impl App {
                 let g = self
                     .conn()
                     .await?
-                    .rollback(id, allow_diverge.then_some(true))
+                    .rollback(id, allow_diverge.then_some(true), None)
                     .await??;
                 self.say(format!("Now running generation {}.", g.generation.id));
             }

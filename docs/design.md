@@ -349,7 +349,7 @@ method Apply(config: object, base: int, confirm_seconds: ?int) -> (generation: G
 method Merge(patch: object, base: int, confirm_seconds: ?int) -> (generation: Generation, changed: []string)
 method Patch(ops: []object, base: int, confirm_seconds: ?int) -> (generation: Generation, changed: []string)
 method Confirm(id: int) -> ()
-method Rollback(id: ?int, allow_diverge: ?bool) -> (generation: Generation)
+method Rollback(id: ?int, allow_diverge: ?bool, pending: ?int) -> (generation: Generation)
 method GetConfig(id: ?int) -> (config: object, generation: Generation)
 method Export(id: ?int) -> (config: object)
 method History(limit: ?int) -> (generations: []Generation)

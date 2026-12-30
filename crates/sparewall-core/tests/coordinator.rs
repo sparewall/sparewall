@@ -350,6 +350,52 @@ fn rollback_is_a_new_generation() {
     assert_eq!((r.generation.id, r.generation.base), (5, Some(4)));
 }
 
+/// Discarding a named change goes back one generation at most: once it is
+/// confirmed, expired or replaced, nothing happens (#558).
+#[test]
+fn discard_pending_only_discards_that_change() {
+    let change = |t: &mut T, base: u64, action: &str| {
+        let mut v = example();
+        v["policy"]["wan->self"]["action"] = json!(action);
+        t.c.apply(v, &opts(base, Some(60))).unwrap();
+    };
+    // 1 and 2 confirmed, 3 waiting.
+    let pending = || {
+        let mut t = setup();
+        t.c.apply(example(), &opts(0, None)).unwrap();
+        change(&mut t, 1, "reject");
+        t.c.confirm(2).unwrap();
+        change(&mut t, 2, "drop");
+        t
+    };
+    let refused = |t: &mut T, id: u64| {
+        let before = (t.c.state().unwrap(), t.c.history(None).unwrap().len());
+        let r = t.c.discard_pending(id, "admin");
+        assert!(matches!(r, Err(Error::NotPending(i)) if i == id), "{r:?}");
+        let after = (t.c.state().unwrap(), t.c.history(None).unwrap().len());
+        assert_eq!(format!("{before:?}"), format!("{after:?}"));
+    };
+
+    let mut t = pending();
+    refused(&mut t, 2);
+    assert_eq!(t.c.discard_pending(3, "admin").unwrap().id, 2);
+    assert_eq!(t.c.active().unwrap(), 2);
+    // Sent twice, it doesn't go back again.
+    refused(&mut t, 3);
+    // Another change waits now.
+    change(&mut t, 2, "drop");
+    assert_eq!(t.c.state().unwrap().pending.unwrap().id, 4);
+    refused(&mut t, 3);
+
+    let mut t = pending();
+    t.c.confirm(3).unwrap();
+    refused(&mut t, 3);
+
+    let mut t = pending();
+    assert_eq!(t.c.tick(i64::MAX).unwrap(), Some(2));
+    refused(&mut t, 3);
+}
+
 #[test]
 fn rollback_discards_a_pending_change() {
     let mut t = setup();

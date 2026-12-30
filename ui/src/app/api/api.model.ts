@@ -1974,11 +1974,12 @@ export interface Calls {
     role: "operator";
     streams: false;
   };
-  /** Return to generation `id` (default: the one before the active one) as a new generation; an unconfirmed change is discarded instead. */
+  /** Return to generation `id` (default: the one before the active one) as a new generation; an unconfirmed change is discarded instead. With `pending`, only discard that unconfirmed generation: NotPending, and nothing changes, if it isn't waiting for confirmation any more. `id` can't be given with it. */
   "org.sparewall.Firewall.Rollback": {
     parameters: {
       "allow_diverge"?: boolean | null;
       "id"?: number | null;
+      "pending"?: number | null;
     };
     reply: {
       "generation": Schemas["org.sparewall.Firewall.Generation"];

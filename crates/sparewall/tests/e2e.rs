@@ -374,6 +374,56 @@ fn unconfirmed_change_reverts() {
     assert!(s["sync"]["pending"].is_null());
 }
 
+/// One raw call on the daemon's socket, and its reply.
+fn varlink(d: &Daemon, method: &str, parameters: serde_json::Value) -> serde_json::Value {
+    use std::io::{BufRead, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(d.dir.path().join("fw.sock")).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let call = serde_json::json!({
+        "method": format!("org.sparewall.Firewall.{method}"),
+        "parameters": parameters,
+    });
+    s.write_all(format!("{call}\0").as_bytes()).unwrap();
+    let mut reply = Vec::new();
+    std::io::BufReader::new(s)
+        .read_until(0, &mut reply)
+        .unwrap();
+    reply.pop();
+    serde_json::from_slice(&reply).unwrap()
+}
+
+/// `Rollback` with `pending` discards that change or nothing (#558).
+#[test]
+fn rollback_of_a_pending_change_only() {
+    let Some(d) = start() else { return };
+    ok(&d, &["apply", "-f", &example(), "--confirm", "0"]);
+    ok(&d, &["set", "networks.users.mtu=1300", "--confirm", "0"]);
+    ok(
+        &d,
+        &[
+            "set",
+            "networks.users.mtu=1400",
+            "--confirm",
+            "600",
+            "--no-prompt",
+        ],
+    );
+    let both = varlink(&d, "Rollback", serde_json::json!({"id": 1, "pending": 3}));
+    assert_eq!(
+        both["error"], "org.sparewall.Firewall.ValidationFailed",
+        "{both}"
+    );
+    let r = varlink(&d, "Rollback", serde_json::json!({"pending": 3}));
+    assert_eq!(r["parameters"]["generation"]["id"], 2, "{r}");
+    // Again: 2 is confirmed, and stays.
+    for id in [3, 2] {
+        let r = varlink(&d, "Rollback", serde_json::json!({"pending": id}));
+        assert_eq!(r["error"], "org.sparewall.Firewall.NotPending", "{r}");
+    }
+    let s: serde_json::Value = serde_json::from_str(&ok(&d, &["status", "-o", "json"])).unwrap();
+    assert_eq!(s["sync"]["active"], 2);
+}
+
 #[test]
 fn confirm_keeps_change() {
     let Some(d) = start() else { return };

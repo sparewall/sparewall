@@ -1,7 +1,7 @@
 import { DestroyRef, Service, computed, inject, signal } from '@angular/core';
 
 import { SyncState } from '../api/status.model';
-import { ApiClient } from '../api/api-client';
+import { ApiClient, CallFailed } from '../api/api-client';
 import { NodeStatus } from './node-status';
 
 /** The change to revert isn't pending any more, so there's nothing to revert. */
@@ -61,24 +61,22 @@ export class PendingChange {
   /** Go back to the generation before the pending one now, without waiting. */
   revert(): Promise<boolean> {
     return this.once(async (id) => {
-      // With no change pending, Rollback goes back from the active
-      // generation: one too many. What's shown may be old, so ask first,
-      // and look at the time again, as the answer may have taken a while.
-      const s = await this.api.call('org.sparewall.Firewall.Status', {});
-      const p = pendingOf(s);
-      this.now.set(Date.now());
-      if (p?.id !== id || p.reverts_in <= 0 || this.id() !== id) {
+      // What's shown may be old. The node discards this generation only if
+      // it still waits; without `pending` it would go back from the active
+      // one instead.
+      try {
+        await this.api.call('org.sparewall.Firewall.Rollback', { pending: id });
+      } catch (e) {
+        if (!(e instanceof CallFailed) || e.error !== 'org.sparewall.Firewall.NotPending') throw e;
         this.status.reload();
         throw new NotPending(id);
       }
-      await this.api.call('org.sparewall.Firewall.Rollback', {});
     });
   }
 
   /**
-   * Do one thing to the pending generation, one at a time: a second
-   * Rollback would go back from the generation the first went to. False
-   * when there was nothing to do, or something else is being done.
+   * Do one thing to the pending generation, one at a time. False when
+   * there was nothing to do, or something else is being done.
    */
   private async once(action: (id: number) => Promise<void>): Promise<boolean> {
     const id = this.id();
