@@ -17,8 +17,9 @@ permissions: {}
 jobs:
   retry:
     name: retry
-    # A pull request that can change the CLI is built by ci.yml.
-    if: github.event.workflow_run.event != 'pull_request' && github.event.workflow_run.conclusion != 'success'
+    # Not a pull request, whose CLI ci.yml builds, nor a rebuild: running
+    # one again late could move its tags back.
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion != 'success'
     runs-on: ubuntu-26.04
     timeout-minutes: 75 # the third wait is an hour
     permissions:

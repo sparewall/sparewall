@@ -30,12 +30,17 @@ why=$(gh api "repos/$repo/check-runs/$job/annotations" --jq '.[].message')
 
 sleep $((wait * attempt))
 
-# Meanwhile, someone may have run it again, or the branch or tag moved on.
-# A run queued now would also cancel a newer one that waits on the branch.
+# Meanwhile, someone may have run it again, the branch or tag moved on, or
+# a newer run begun on the same commit (a rebuild). A run queued now would
+# cancel a newer one that waits, and must not follow one that has ended.
 read -r now sha ref < <(gh api "repos/$repo/actions/runs/$run" --jq '"\(.run_attempt) \(.head_sha) \(.head_branch)"')
 [ "$now" = "$attempt" ] || { say "Someone ran it again already."; exit 0; }
 [ "$(gh api "repos/$repo/commits/$ref" --jq .sha)" = "$sha" ] \
     || { say "$ref has moved on from ${sha:0:12}: not retried."; exit 0; }
+
+newest=$(gh api "repos/$repo/actions/workflows/image.yml/runs?branch=$ref&per_page=20" \
+    --jq '[.workflow_runs[] | select(.event != "pull_request") | .id] | max')
+[ "$newest" = "$run" ] || { say "$ref has a newer run: not retried."; exit 0; }
 
 gh api -X POST "repos/$repo/actions/jobs/$job/rerun" > /dev/null
 say "No macOS runner in attempt $attempt: running the job again."
