@@ -287,6 +287,19 @@ pub fn unbound_zones(opts: &Map<String, Value>) -> String {
     s
 }
 
+/// The zones Unbound's `forward-zone` and `stub-zone` clauses name, with
+/// no quotes and no dot at the end; not the root.
+pub fn unbound_zone_names(opts: &Map<String, Value>) -> Vec<&str> {
+    ["forward-zone", "stub-zone"]
+        .iter()
+        .filter_map(|c| opts.get(*c).and_then(Value::as_array))
+        .flatten()
+        .filter_map(|z| z.get("name").and_then(Value::as_str))
+        .map(|n| n.trim_matches('"').trim_end_matches('.'))
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
 /// The problems with the document's passthrough options.
 pub fn check(doc: &Document) -> Vec<Problem> {
     let mut c = Checker::default();

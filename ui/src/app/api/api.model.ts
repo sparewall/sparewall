@@ -283,6 +283,11 @@ export interface Schemas {
   };
   "Document.Diffserv": "besteffort" | "diffserv3" | "diffserv4" | "diffserv8";
   "Document.Dns": {
+    /** Remove private addresses from what public DNS answers (#604), so
+     * that an outside name can't point a browser at a device inside
+     * (DNS rebinding). Default true. Names in `domain`, in a zone that
+     * `provider_options` forwards, or in `private_names` keep theirs. */
+    "block_private_answers"?: boolean | null;
     /** Local domain for reservation names. */
     "domain"?: string | null;
     /** Names kept pointing at the site's public address as it changes
@@ -302,6 +307,9 @@ export interface Schemas {
     "intercept"?: Record<string, Schemas["Document.DnsIntercept"]>;
     /** Networks to serve; default every network with DHCP. */
     "networks"?: Array<string>;
+    /** Domains whose names may have private addresses in public DNS,
+     * each with its subdomains. */
+    "private_names"?: Array<string>;
     /** Implementation: `unbound` (the default). */
     "provider"?: string | null;
     /** Extra local names: each an address, a list of them (IPv4 or IPv6),

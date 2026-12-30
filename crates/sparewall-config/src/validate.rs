@@ -2295,6 +2295,47 @@ impl Validator<'_> {
         }
     }
 
+    /// `dns.block_private_answers` and `dns.private_names` (#604).
+    fn dns_private(&mut self, d: &crate::model::Dns) {
+        for (i, n) in d.private_names.iter().enumerate() {
+            // One label is enough here: an inside top level (`corp`).
+            if !crate::filters::is_name(&format!("x.{}", n.trim_end_matches('.'))) {
+                self.err(
+                    format!("dns.private_names[{i}]"),
+                    format!("{n:?} is not a domain name (its subdomains are included)"),
+                );
+            }
+        }
+        if d.block_private_answers == Some(false) {
+            if !d.private_names.is_empty() {
+                self.warn(
+                    "dns.private_names",
+                    "does nothing with dns.block_private_answers off",
+                );
+            }
+            return;
+        }
+        // An inside server that everything goes to may answer with inside
+        // addresses on purpose, for names this resolver can't tell apart.
+        let inside = d
+            .forwarders
+            .iter()
+            .chain(d.tls_forwarders.values().flat_map(|f| &f.addresses))
+            .find(|a| a.is_private());
+        if let Some(a) = inside
+            && d.enabled
+            && d.private_names.is_empty()
+            && d.block_private_answers.is_none()
+        {
+            self.warn(
+                "dns.block_private_answers",
+                format!(
+                    "{a} looks like a server of your own: private addresses it answers with are removed, but for names in dns.domain; list others in dns.private_names, or set this to say it's meant"
+                ),
+            );
+        }
+    }
+
     /// `dns.records` beyond one address a name (#563).
     fn dns_records(&mut self, d: &crate::model::Dns) {
         use crate::local_names::{full, reservations};
@@ -2797,6 +2838,7 @@ impl Validator<'_> {
         };
         self.dns_tls(d);
         self.dns_records(d);
+        self.dns_private(d);
         for (f, x) in &d.filters {
             let p = format!("dns.filters.{}", seg(f));
             if f.is_empty()

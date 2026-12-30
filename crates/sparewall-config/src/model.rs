@@ -1150,6 +1150,18 @@ pub struct Dns {
     /// or `{ alias: <name> }`, answered with that name's addresses.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub records: BTreeMap<String, DnsRecord>,
+    /// Remove private addresses from what public DNS answers (#604), so
+    /// that an outside name can't point a browser at a device inside
+    /// (DNS rebinding). Default true. Names in `domain`, in a zone that
+    /// `provider_options` forwards, or in `private_names` keep theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 14))]
+    pub block_private_answers: Option<bool>,
+    /// Domains whose names may have private addresses in public DNS,
+    /// each with its subdomains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-since" = 14))]
+    pub private_names: Vec<String>,
     /// Networks whose DNS queries go to the resolver the site chose,
     /// whatever server a client asks (#73), by network name: the
     /// firewall's own resolver there, or `to`.

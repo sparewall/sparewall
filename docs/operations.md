@@ -82,7 +82,7 @@ back to one of them keeps its configuration.
 | 11 | `cluster.sync_post_quantum` | 0.12.0 |
 | 12 | `objects.<name>.resolved`; `management.listen` | 0.13.0 |
 | 13 | `networks.<name>.gateway` as a map, a gateway per node | 0.14.0 |
-| 14 | `dns.records` with IPv6 addresses, lists and aliases | 0.15.0 |
+| 14 | `dns.records` with IPv6 addresses, lists and aliases; `dns.block_private_answers`, `dns.private_names` | 0.15.0 |
 
 In a pair, a change, rollback included, that needs a newer revision than
 the peer reads is refused until the peer is upgraded: each node reports
@@ -615,6 +615,28 @@ dns:
 - **A name without a dot** is in `dns.domain`. Without a `dns.domain` it's used as it is, and reservations' names don't resolve.
 - **Reverse records:** with a `dns.domain`, each address has one, with the names that list it. An alias adds none.
 - **An alias** points to another name in `dns.records` or to a reservation's name, not to another alias or an outside name. It's answered with the target's addresses, not with a CNAME.
+
+## Private addresses in public DNS
+
+From 0.15.0 on, the firewall's resolver removes private addresses from the answers of public DNS. Otherwise a web page's own name could point at a device on the visitor's network, and the page could then read from it and send to it, as the browser takes the device for the same site (DNS rebinding). Printers, cameras and other devices without a login are the usual targets.
+
+- **What's removed:** `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`, and IPv4 addresses written as IPv6 (`::ffff:0:0/96`). Other addresses in the same answer stay. A name with nothing else resolves, with no address.
+- **What isn't:** `127.0.0.0/8`, as mail servers' DNS blocklists answer with it.
+- **Names of your own** keep their private addresses: `dns.records` and reservations, all of `dns.domain`, and each `forward-zone` and `stub-zone` in `provider_options.unbound`, except the root.
+
+If other names have private addresses in public DNS on purpose, list their domain. Its subdomains are included:
+
+```yaml
+dns:
+  enabled: true
+  private_names: [vpn.example.org]
+```
+
+If `dns.forwarders` or `dns.tls_forwarders` is a server of your own that knows inside names, list their domains too, unless they're in `dns.domain`. `sparewall validate` warns of such a forwarder. To turn all of this off:
+
+```shell
+sparewall set dns.block_private_answers=false
+```
 
 ## DNS interception
 
