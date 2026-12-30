@@ -22,6 +22,7 @@ import { Setting, search, sectionGroups, settingPlace, settings } from './config
 import { FieldIssue } from './config-changes';
 import { Document, DraftPage } from './draft-page';
 import { ExportMenu } from '../../shared/export-menu';
+import { formName, fromForm, toForm } from './form-names';
 import { fieldLabel } from './layout';
 import { noEvalAjv } from './no-eval-ajv';
 import { configRenderers } from './renderers';
@@ -63,6 +64,7 @@ export class Config extends DraftPage {
   /** Each field's description under it: they say what a left-out field means. */
   protected readonly formConfig = { showUnfocusedDescription: true };
   protected readonly renderers = configRenderers;
+  protected readonly toForm = toForm<Document | undefined>;
 
   protected readonly groups = computed(() => {
     const s = this.schema();
@@ -146,7 +148,7 @@ export class Config extends DraftPage {
   }
 
   protected edited(data: Document): void {
-    this.draft.set(data);
+    this.draft.set(fromForm(data));
   }
 
   protected open(r: Setting): void {
@@ -195,5 +197,5 @@ export function segmentsOf(pointer: string): string[] {
 }
 
 function fieldError(i: FieldIssue, keyword: string, message: string): ErrorObject {
-  return { instancePath: i.pointer, schemaPath: '', keyword, params: {}, message };
+  return { instancePath: formName(i.pointer), schemaPath: '', keyword, params: {}, message };
 }

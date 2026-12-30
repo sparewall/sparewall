@@ -5,6 +5,7 @@ import { JsonSchema7, UISchemaElement, ValidateFunctionCondition } from '@jsonfo
 
 import openapi from '../../../../../docs/api/openapi.json';
 import { documentSchema } from './form-schema';
+import { formName } from './form-names';
 import { objectLayout } from './layout';
 import { noEvalAjv } from './no-eval-ajv';
 import { configRenderers } from './renderers';
@@ -101,6 +102,13 @@ describe('the form with unions', () => {
     expect(f.now()).toEqual({ ...rule, dport: 443 });
     await f.edit('Source', '10.0.0.0/8, @lab');
     expect(f.now()).toEqual({ ...rule, dport: 443, src: ['10.0.0.0/8', '@lab'] });
+  });
+
+  it('gives names in typed JSON as the form has them (#641)', async () => {
+    const f = await render(entry('networks'), { port: 'eth0', role: 'management' });
+    await f.edit('Gateway', '{"fw.one": "10.0.99.1"}');
+    expect(f.now()).toMatchObject({ gateway: { [formName('fw.one')]: '10.0.99.1' } });
+    expect(f.field('Gateway').value).toBe('{"fw.one":"10.0.99.1"}');
   });
 
   it('edits a policy NAT either way, and refuses broken JSON', async () => {

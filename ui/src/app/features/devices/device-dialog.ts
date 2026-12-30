@@ -7,6 +7,7 @@ import { MatInputModule } from '@angular/material/input';
 import { JsonFormsModule } from '@jsonforms/angular';
 import { JsonSchema7, UISchemaElement } from '@jsonforms/core';
 
+import { fromForm, toForm } from '../config/form-names';
 import { objectLayout } from '../config/layout';
 import { noEvalAjv } from '../config/no-eval-ajv';
 import { configRenderers } from '../config/renderers';
@@ -56,7 +57,7 @@ export type DeviceResult = { name: string; device: Device } | { remove: true };
         <p class="problem" role="alert">{{ p }}</p>
       }
       <jsonforms
-        [data]="device()"
+        [data]="toForm(device())"
         [schema]="data.schema"
         [uischema]="uischema"
         [renderers]="renderers"
@@ -64,7 +65,7 @@ export type DeviceResult = { name: string; device: Device } | { remove: true };
         [readonly]="data.readonly"
         [config]="formConfig"
         validationMode="NoValidation"
-        (dataChange)="device.set($event)"
+        (dataChange)="device.set(fromForm($event))"
       />
     </mat-dialog-content>
     <mat-dialog-actions align="end">
@@ -111,6 +112,9 @@ export class DeviceDialog {
     }
     return undefined;
   });
+
+  protected readonly toForm = toForm<Device>;
+  protected readonly fromForm = fromForm<Device>;
 
   protected keep(): void {
     if (this.nameProblem()) return;
