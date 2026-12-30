@@ -561,10 +561,6 @@ enum Cmd {
 enum SchemaCmd {
     /// Print the JSON Schema.
     Show,
-    /// Migrate the document to the newest schema.
-    Upgrade,
-    /// Migrate the document to the previous schema.
-    Downgrade,
 }
 
 #[derive(Subcommand)]
@@ -2536,12 +2532,6 @@ impl App {
             }
             Cmd::Schema(SchemaCmd::Show) => {
                 print!("{}", sparewall_config::schema::json_schema_text())
-            }
-            Cmd::Schema(_) => {
-                return Err(Fail::other(format!(
-                    "only schema version {} exists; nothing to migrate",
-                    sparewall_config::SCHEMA_VERSION
-                )));
             }
             Cmd::Failover { to, allow_degraded } => {
                 let r = self
