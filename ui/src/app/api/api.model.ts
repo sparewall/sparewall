@@ -1287,6 +1287,8 @@ export interface Schemas {
     "peer_applied_hash": string | null;
     /** The peer's `desired_hash`. */
     "peer_desired_hash": string | null;
+    /** The peer's health as a failover to it counts it, `ok`, `degraded` or `failed`: without the checks that don't bear on holding the gateway addresses. Null while the peer doesn't answer or can't say yet. Absent from nodes older than 0.15.0. */
+    "peer_health": string | null;
     /** The peer's booted image. */
     "peer_image": string | null;
     /** Whether the peer answers. */

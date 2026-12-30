@@ -14,6 +14,7 @@ import { Reply, Schemas } from '../../api/api.model';
 import { NodeEvents } from '../../core/node-events';
 import { Session } from '../../core/session';
 import { ExportMenu } from '../../shared/export-menu';
+import { PeerDown } from '../../shared/peer-down';
 import { ConfirmRollback } from './confirm-rollback';
 
 type Generation = Schemas['org.sparewall.Firewall.Generation'];
@@ -30,6 +31,7 @@ export class History {
   private readonly events = inject(NodeEvents);
   private readonly dialog = inject(MatDialog);
   private readonly snack = inject(MatSnackBar);
+  private readonly peerDown = inject(PeerDown);
   protected readonly session = inject(Session);
 
   protected readonly history = httpResource<Reply<'org.sparewall.Firewall.History'>>(() => {
@@ -53,7 +55,10 @@ export class History {
     if (!ok) return;
     this.busy.set(true);
     try {
-      const r = await this.api.call('org.sparewall.Firewall.Rollback', { id: g.id });
+      const r = await this.peerDown.ask((alone) =>
+        this.api.call('org.sparewall.Firewall.Rollback', { id: g.id, ...alone }),
+      );
+      if (!r) return;
       this.snack.open(
         `Generation ${r.generation.id} runs generation ${g.id}'s configuration.`,
         undefined,

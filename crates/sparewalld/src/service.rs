@@ -2290,6 +2290,7 @@ pub fn status(
             "image": booted_image_digest(),
             "peer_image": pair.peer_image,
             "peer_version": pair.peer_version,
+            "peer_health": pair.peer_health,
             "sync_public_key": sync_key,
             "last_error": pair.last_error,
             "last_apply_ms": c.last_apply_ms(),
@@ -2488,6 +2489,7 @@ mod tests {
             }),
             peer_image: Some("r@sha256:0".into()),
             peer_version: Some("0.15.0".into()),
+            peer_health: Some("degraded".into()),
             last_error: Some("why".into()),
             role: Some("MASTER".into()),
             ..Default::default()

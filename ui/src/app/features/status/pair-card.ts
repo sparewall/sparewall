@@ -26,6 +26,8 @@ export function failoverBlocked(role: string | undefined, sync: SyncState): stri
   if (!sync.peer_reachable) return `${sync.peer} can't be reached.`;
   if (sync.state !== 'in-sync')
     return `The pair isn't in sync (${sync.state}): fail over only an in-sync pair.`;
+  if (sync.peer_health === 'failed') return `${sync.peer}'s health is failed.`;
+  if (sync.peer_health === null) return `${sync.peer} can't say yet how its health is.`;
   return null;
 }
 
@@ -57,8 +59,12 @@ export function failoverBlocked(role: string | undefined, sync: SyncState): stri
             @if (failure(); as f) {
               <p class="problem" role="alert">{{ f }}</p>
             }
-            @if (canAct() && blocked(); as why) {
-              <p class="hint">{{ why }}</p>
+            @if (canAct()) {
+              @if (blocked(); as why) {
+                <p class="hint">{{ why }}</p>
+              } @else if (y.peer_health === 'degraded') {
+                <p class="hint">{{ y.peer }}'s health is degraded: see its Status page.</p>
+              }
             }
           </mat-card-content>
           @if (canAct()) {
@@ -131,17 +137,26 @@ export class PairCard {
   protected readonly failure = signal<string | null>(null);
 
   protected async failover(y: SyncState): Promise<void> {
+    // Asked for only when it was shown (#569): a peer that degrades after
+    // that is refused.
+    const degraded = y.peer_health === 'degraded';
+    const warning = degraded
+      ? `${y.peer}'s health is degraded: it works, but something there needs attention, so look at its Status page first. `
+      : '';
     if (
       !(await this.confirm(
         `Hand the gateway to ${y.peer}?`,
-        `${y.peer} takes the gateway addresses, and ${this.node()} becomes the backup. The pair never fails back by itself: hand it back the same way.`,
-        'Fail over',
+        `${warning}${y.peer} takes the gateway addresses, and ${this.node()} becomes the backup. The pair never fails back by itself: hand it back the same way.`,
+        degraded ? 'Fail over anyway' : 'Fail over',
       ))
     ) {
       return;
     }
     await this.run(async () => {
-      const r = await this.api.call('org.sparewall.Cluster.Failover', { to: y.peer });
+      const r = await this.api.call('org.sparewall.Cluster.Failover', {
+        to: y.peer,
+        ...(degraded ? { allow_degraded: true } : {}),
+      });
       return r.message;
     });
   }
