@@ -2565,6 +2565,62 @@ fn a_change_of_listeners_restarts_the_resolver() {
     assert_ne!(key, opts);
 }
 
+/// Private addresses are removed from public DNS's answers (#604), but
+/// for the site's own domain, the zones it forwards, and the names it
+/// lists.
+#[test]
+fn private_addresses_in_public_answers() {
+    let conf = |dns: serde_json::Value, unbound: serde_json::Value| {
+        let doc = patched(
+            &example("standalone.yaml"),
+            serde_json::json!({"dns": dns, "provider_options": {"unbound": unbound}}),
+        );
+        render(&doc, "fw1").unwrap().files["dns/unbound.conf"].clone()
+    };
+    let allowed = |c: &str| {
+        c.lines()
+            .filter_map(|l| l.trim().strip_prefix("private-domain: "))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let c = conf(
+        serde_json::json!({"domain": "lan.example", "private_names": ["vpn.example.org."]}),
+        serde_json::json!({
+            "forward-zone": [
+                {"name": "\"corp.example.\"", "forward-addr": "10.20.0.53"},
+                {"name": " \"office.example.\" ", "forward-addr": "10.20.0.53"},
+                {"name": " \".\" ", "forward-addr": "9.9.9.9"},
+            ],
+            "stub-zone": [
+                {"name": "lab.example", "stub-addr": "10.20.0.54"},
+                {"name": " \"test.example.\" ", "stub-addr": "10.20.0.54"},
+                {"name": " \".\" ", "stub-addr": "10.20.0.54"},
+            ],
+        }),
+    );
+    for p in ["10.0.0.0/8", "192.168.0.0/16", "fc00::/7", "::ffff:0:0/96"] {
+        assert!(c.contains(&format!("    private-address: {p}\n")), "{c}");
+    }
+    assert!(!c.contains("private-address: 127."), "{c}");
+    // Never the root, which would allow every name.
+    assert_eq!(
+        allowed(&c),
+        [
+            "\"corp.example\"",
+            "\"lab.example\"",
+            "\"office.example\"",
+            "\"test.example\"",
+            "\"vpn.example.org\"",
+            "\"lan.example\""
+        ]
+    );
+    let off = conf(
+        serde_json::json!({"block_private_answers": false}),
+        serde_json::json!({}),
+    );
+    assert!(!off.contains("private-address"), "{off}");
+}
+
 /// IPv6, several addresses and aliases in `dns.records` (#563): an alias
 /// is answered with addresses, and only its target has a reverse record.
 #[test]

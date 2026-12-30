@@ -31,6 +31,13 @@ server:
     prefetch: yes
     so-reuseport: yes
     auto-trust-anchor-file: "/var/lib/unbound/root.key"
+    private-address: 10.0.0.0/8
+    private-address: 172.16.0.0/12
+    private-address: 192.168.0.0/16
+    private-address: 169.254.0.0/16
+    private-address: fc00::/7
+    private-address: fe80::/10
+    private-address: ::ffff:0:0/96
     private-domain: "home.arpa"
     local-zone: "home.arpa." static
     local-data: "printer.home.arpa. IN A 192.0.2.20"

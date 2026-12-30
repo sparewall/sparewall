@@ -3987,3 +3987,56 @@ fn dns_records_and_aliases() {
         "{e}"
     );
 }
+
+/// `dns.private_names`, and an inside forwarder's answers (#604).
+#[test]
+fn private_answers_from_dns() {
+    let with = |dns: serde_json::Value| {
+        let mut d = json!({"enabled": true});
+        d.as_object_mut()
+            .unwrap()
+            .extend(dns.as_object().unwrap().clone());
+        edit(STANDALONE, json!({"dns": d}))
+    };
+    assert_valid(&with(
+        json!({"private_names": ["corp", "vpn.example.org."]}),
+    ));
+    for bad in ["", ".", "*.example.org", "a b.example"] {
+        assert!(
+            has_error(
+                &with(json!({"private_names": [bad]})),
+                "is not a domain name"
+            ),
+            "{bad:?}"
+        );
+    }
+    let warned = |d: &Document, m: &str| {
+        validate::warnings(&validate::validate(d))
+            .iter()
+            .any(|w| w.contains(m))
+    };
+    let inside = "looks like a server of your own";
+    let to = |a: &str| json!({"forwarders": [a]});
+    assert!(warned(&with(to("10.20.0.53")), inside));
+    assert!(!warned(&with(to("9.9.9.9")), inside));
+    let tls = json!({"tls_forwarders": {"own": {"addresses": ["10.20.0.53"], "name": "dns.corp.example"}}});
+    assert!(warned(&with(tls), inside));
+    let mut off = to("10.20.0.53");
+    off["enabled"] = json!(false);
+    assert!(!warned(&with(off), inside));
+    for more in [
+        json!({"private_names": ["corp"]}),
+        json!({"block_private_answers": true}),
+        json!({"block_private_answers": false}),
+    ] {
+        let mut d = to("10.20.0.53");
+        d.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        assert!(!warned(&with(d), inside), "{more}");
+    }
+    assert!(warned(
+        &with(json!({"block_private_answers": false, "private_names": ["corp"]})),
+        "does nothing"
+    ));
+}

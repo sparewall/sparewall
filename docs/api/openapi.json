@@ -891,6 +891,14 @@
       },
       "Document.Dns": {
         "properties": {
+          "block_private_answers": {
+            "description": "Remove private addresses from what public DNS answers (#604), so\nthat an outside name can't point a browser at a device inside\n(DNS rebinding). Default true. Names in `domain`, in a zone that\n`provider_options` forwards, or in `private_names` keep theirs.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "x-since": 14
+          },
           "domain": {
             "description": "Local domain for reservation names.",
             "type": [
@@ -939,6 +947,14 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "private_names": {
+            "description": "Domains whose names may have private addresses in public DNS,\neach with its subdomains.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "x-since": 14
           },
           "provider": {
             "description": "Implementation: `unbound` (the default).",

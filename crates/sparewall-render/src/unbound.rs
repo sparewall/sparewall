@@ -26,6 +26,19 @@ fn hex(b: &[u8]) -> String {
 /// `dns.tls_ca`, beside the configuration (#356).
 pub const TLS_CA: &str = "tls-ca.pem";
 
+/// Addresses that no public name should have (#604): private and
+/// link-local ones, and IPv4 ones written as IPv6. Not 127.0.0.0/8, which
+/// mail servers' DNS blocklists answer with.
+const PRIVATE: &[&str] = &[
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+    "::ffff:0:0/96",
+];
+
 /// Networks the resolver serves: `dns.networks`, or every DHCP network.
 pub fn served_networks(doc: &Document) -> Vec<String> {
     let Some(d) = doc.dns.as_ref().filter(|d| d.enabled) else {
@@ -227,6 +240,20 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
             let mut pem = ca.trim_end().to_string();
             pem.push('\n');
             out.add(Subsystem::Dns, TLS_CA, pem);
+        }
+    }
+    // No private address in an answer from public DNS (#604), but for
+    // the names that may have one: `dns.domain` (below), the zones the
+    // site forwards itself, and those it lists.
+    if dns.block_private_answers != Some(false) {
+        for p in PRIVATE {
+            writeln!(s, "    private-address: {p}").unwrap();
+        }
+        let zones = passthrough::unbound(doc).map(passthrough::unbound_zone_names);
+        let listed = dns.private_names.iter().map(|n| n.trim_end_matches('.'));
+        let names: BTreeSet<&str> = zones.into_iter().flatten().chain(listed).collect();
+        for n in names {
+            writeln!(s, "    private-domain: \"{n}\"").unwrap();
         }
     }
     // Passthrough options (#143), after Sparewall's own: Unbound takes

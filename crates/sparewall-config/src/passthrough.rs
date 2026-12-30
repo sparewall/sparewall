@@ -287,6 +287,25 @@ pub fn unbound_zones(opts: &Map<String, Value>) -> String {
     s
 }
 
+/// A clause's `name` as the zone it means, however it's written: no
+/// spaces or quotes around it and no dot at the end. Empty for the root.
+fn bare_zone(name: &str) -> &str {
+    name.trim().trim_matches('"').trim().trim_end_matches('.')
+}
+
+/// The zones Unbound's `forward-zone` and `stub-zone` clauses name, with
+/// no quotes and no dot at the end; not the root.
+pub fn unbound_zone_names(opts: &Map<String, Value>) -> Vec<&str> {
+    ["forward-zone", "stub-zone"]
+        .iter()
+        .filter_map(|c| opts.get(*c).and_then(Value::as_array))
+        .flatten()
+        .filter_map(|z| z.get("name").and_then(Value::as_str))
+        .map(bare_zone)
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
 /// The problems with the document's passthrough options.
 pub fn check(doc: &Document) -> Vec<Problem> {
     let mut c = Checker::default();
@@ -463,14 +482,13 @@ impl Checker {
                             continue;
                         };
                         let name = z.get("name").and_then(Value::as_str);
-                        let Some(name) = name.filter(|n| !n.trim_matches('"').is_empty()) else {
+                        let Some(name) =
+                            name.filter(|n| !n.trim().trim_matches('"').trim().is_empty())
+                        else {
                             self.err(&p, "needs a name, the zone it applies to");
                             continue;
                         };
-                        let bare = name
-                            .trim_matches('"')
-                            .trim_end_matches('.')
-                            .to_ascii_lowercase();
+                        let bare = bare_zone(name).to_ascii_lowercase();
                         if names.contains(&bare) {
                             self.err(&format!("{p}.name"), format!("{name} is named twice"));
                         }
