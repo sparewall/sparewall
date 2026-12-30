@@ -2070,44 +2070,30 @@ The module survives reboots and upgrades until it is removed.
 Please report the denial lines in an issue: the policy is built from
 what the test suites see, and a denial on a real node is a missing rule.
 
-## Settings not built yet
+## Settings from before 0.1.0
 
-`dhcp.provider: networkd` is rejected with an error at its path. The
-document takes it, and validation checks it in full; activating it is
-refused. `provider_options` was too, until 0.8.0 built it ([Provider
-options](#provider-options)); options from a build before 0.1.0 are
-now checked like any others. `ipv6` objects, IPv6 in policies (#212), a node's WAN (#213,
-[IPv6 on the WAN](#ipv6-on-the-wan)), inside networks (#214, [IPv6 on
-inside networks](#ipv6-on-inside-networks)) and IPv6 in a pair (#215,
-[Running an HA pair](pairing.md#ipv6)) are built, and since 0.7.0 hosts
-by suffix in a delegated prefix (#245) and IPv6 in `management.sources`
-(#246). (`updates.mode: windowed` and `updates.window` were
-too, before 0.4.0 built them, and `logging.remote.provider: syslog`,
-`metrics.mode: local` and `metrics.retention` before 0.5.0.) Builds
-before 0.1.0 accepted them, though nothing acted on them. After
-upgrading:
+Builds before 0.1.0 accepted settings that nothing acted on. All but one
+have been built since: `dhcp.provider: networkd` is refused, like any
+provider Sparewall doesn't have. `provider_options` from such a build are
+now checked like any others ([Provider options](#provider-options)).
+After upgrading a node whose document has one of them:
 
-- A node already running a document with one of them keeps running it,
-  across reboots: the running configuration is not re-checked.
-- Any change, rollback, push or `sync --from` that would run such a
-  document is refused until the settings are gone. Remove the ones
-  present in one change, which runs exactly as the old document did:
+- The node keeps running it, across reboots: the running configuration is
+  not re-checked.
+- Any change, push, `sync --from` or rollback to a generation in the
+  history that would run a refused setting is refused until it is gone.
+  Reverting the change that removes it, while that still waits for
+  confirmation, does go back to the configuration the node ran before. Unset it, which uses the built-in
+  default (Kea), and fix or unset passthrough options that are refused:
 
   ```shell
-  sparewall unset provider_options
+  sparewall unset dhcp.provider
   ```
 
-  For a provider, unset it to use the built-in default (`sparewall unset
-  dhcp.provider`, which means Kea), and fix or unset passthrough options
-  that are refused. With networkd's DHCP server, nothing
-  served DHCP before; Kea starts with an empty lease database. Kea pings
-  each address before offering it, so a client still holding an old
-  lease is not given away (`dhcp.ping_check`).
-
-  A document with `metrics.mode: local` from such a build is valid from
-  0.5.0, and starts the local Prometheus.
-- History may keep such generations: a peer catching up stores them
-  without running them, then runs the newest one, which must be valid.
+  With `networkd`, nothing served DHCP before; Kea starts with an empty
+  lease database. Kea pings each address before offering it, so an
+  address a client still holds from an old lease isn't given away
+  (`dhcp.ping_check`).
 
 ## Output for scripts
 

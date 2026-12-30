@@ -1045,7 +1045,7 @@ pub enum RawHook {
 /// DHCPv4: service-wide settings plus one entry per served network.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Dhcp {
-    /// Implementation: `kea` (the default). `networkd` is not built yet.
+    /// Implementation: `kea` (the default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// HA mode for a pair. Default `hot-standby`.

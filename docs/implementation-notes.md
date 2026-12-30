@@ -658,11 +658,9 @@ Where the implementation departs from, or settles open questions in,
 ## Providers
 
 - **One table of providers** (`sparewall_config::providers`), per role:
-  name, default, built or not, whether it runs in an HA pair, and the
-  state it keeps (Kea's lease database), with where it lives and which
-  providers can import it. Validation rejects an unknown provider, one
-  that cannot run in a pair, and one not built yet. The renderers choose
-  by it. Backups take the lease file from the chosen DHCP provider.
+  name, default, and the state it keeps (Kea's lease database), with
+  where it lives and which providers can import it. Validation refuses
+  any other provider. The renderers choose by it. Backups take the lease file from the chosen DHCP provider.
   `apply` warns when a change of provider leaves state behind. With one
   built provider per role, provider-specific status and state
   export/import are not abstracted yet. The VM conformance suite covers
@@ -723,12 +721,12 @@ through the cut network do not survive that long a stall.
 ## Not built yet
 
 - ACME `http-01`.
-- An alternative DHCP provider: networkd's DHCP server (`dhcp.provider:
-  networkd`). Earlier versions accepted it and then rendered nothing,
-  silently turning DHCP off; validation now rejects it as not built yet
-  (#10). (Syslog forwarding, `logging.remote.provider: syslog`, was in
-  the same state until 0.5.0 built it, and provider passthrough,
-  `provider_options`, until 0.8.0.)
+- An alternative DHCP provider, such as networkd's DHCP server (#146).
+  Builds before 0.1.0 accepted `dhcp.provider: networkd` and then
+  rendered nothing, silently turning DHCP off. Releases refused it as
+  not built yet (#10), and since 0.15.0 as unknown (#570); a stored
+  generation that has it can still be read
+  (`providers::once_accepted`).
 - Schema migrations. Revision 2 only added a field, which needs none
   (see "Adding a field" above).
 - Benchmarks.

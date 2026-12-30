@@ -785,7 +785,7 @@
             ]
           },
           "provider": {
-            "description": "Implementation: `kea` (the default). `networkd` is not built yet.",
+            "description": "Implementation: `kea` (the default).",
             "type": [
               "string",
               "null"

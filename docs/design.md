@@ -442,7 +442,7 @@ systemd-networkd owns every link and address except the VRRP gateway addresses. 
 | DHCP relay | `DHCPRelay=` (261+) | For segments served by another DHCP server |
 | NAT | Not `IPMasquerade=` | nft owns NAT, so there is one rule source |
 
-networkd's built-in DHCP server is available as a provider for a simple standalone node, but it has no failover protocol, so pairs use Kea.
+networkd's built-in DHCP server could serve a simple standalone node, but it has no failover protocol, so a pair would still need Kea. It isn't built, and may never be ([#146](https://github.com/sparewall/sparewall/issues/146)).
 
 ### Coexisting with keepalived
 
@@ -786,7 +786,7 @@ The document says what a service must do; a **provider** turns that intent into 
 
 | Role | Neutral config | Default provider | Alternatives |
 | --- | --- | --- | --- |
-| DHCPv4 | Pools, reservations (MAC, address, name), options (router, DNS, NTP, domain), lease time, HA | Kea | networkd's built-in server (standalone only), dnsmasq: not built yet |
+| DHCPv4 | Pools, reservations (MAC, address, name), options (router, DNS, NTP, domain), lease time, HA | Kea | None built (possible: networkd's own server on a standalone node, dnsmasq) |
 | DNS resolver | Enabled flag, listening networks, forwarders (plain, or over TLS with verified certificates, #356) or full recursion, local records from reservations; per-network interception to it or another resolver (nft, #73); per-network blocklists and split horizon as Unbound views, fetched by the coordinator (#74, #359; IPv4-only DNS on a filtered network whose clients would ask at a link-local address) | Unbound | Disabled; Knot Resolver, dnsmasq: not built yet |
 | ACME DNS-01 | Names, CA directory, provider name, secret reference | Built-in RFC 2136 | lego (Google Cloud DNS, Cloudflare, Route 53 and many more) |
 | Dynamic DNS | Names, provider, secret reference, WAN network or a discovery URL, IPv6 on or off (#316) | Built into the coordinator: DynDNS2, Cloudflare, DuckDNS | inadyn in a container, for more providers: not built yet |
@@ -811,8 +811,8 @@ The document says what a service must do; a **provider** turns that intent into 
 
 Each role has one built provider, so the contract is narrower than the full interface above:
 
-- **One table.** Every provider is listed per role with its capabilities (HA) and the state it keeps (Kea's lease database, with where it lives and which providers can import it). Validation, the renderers, backups and `apply` all go by that table.
-- **Not built means rejected.** A provider the table lists as not built is rejected at its path, like other settings not built yet, so a document never names a provider that silently does nothing.
+- **One table.** Every provider is listed per role with the state it keeps (Kea's lease database, with where it lives and which providers can import it). Validation, the renderers, backups and `apply` all go by that table.
+- **Not built means refused.** The table lists only providers that are built, all of which run in a pair. Any other name is refused at its path (ACME also takes lego's provider codes), so a document never names a provider that silently does nothing. A provider with limits (standalone only, say) brings the check for them with it.
 - **State on a switch.** A change that switches a role's provider warns when the old provider's state cannot move to the new one.
 - **Status and state export/import** stay provider-specific until a second provider of a role exists.
 - **Conformance.** The VM conformance suite runs against the built providers.

@@ -3061,22 +3061,18 @@ impl Validator<'_> {
         }
     }
 
-    /// Settings the schema reserves for features not built yet. Accepting
-    /// them would suggest they take effect.
-    /// Check a role's provider against the table: it must exist, and in a
-    /// pair be able to run in one. One not built yet is left to
-    /// [`Self::unbuilt`], so history that names it stays readable.
+    /// Check a role's provider against the table. One only an earlier
+    /// release took is left to [`Self::unbuilt`], so history that names it
+    /// stays readable.
     fn provider(&mut self, role: Role, path: String, name: Option<&str>) {
         let Some(name) = name else { return };
-        let built = providers::names(role)
-            .into_iter()
-            .filter(|n| providers::find(role, n).is_some_and(|p| p.built))
-            .collect::<Vec<_>>()
-            .join(", ");
-        match providers::find(role, name) {
+        if providers::find(role, name).is_some() || providers::once_accepted(role, name) {
+            return;
+        }
+        match role {
             // Any other name is a lego provider code (`gcloud`,
             // `cloudflare`, `route53`...); lego checks it when it runs.
-            None if role == Role::AcmeDns => {
+            Role::AcmeDns => {
                 if name.is_empty()
                     || !name
                         .chars()
@@ -3088,13 +3084,13 @@ impl Validator<'_> {
                     );
                 }
             }
-            None => self.err(path, format!("unknown provider {name:?}; use {built}")),
-            Some(p) if !p.ha && self.doc.is_pair() => self.err(
-                path,
-                format!("{name} cannot run in an HA pair; use {built}"),
-            ),
-            Some(_) => {}
+            _ => self.unknown_provider(role, path, name),
         }
+    }
+
+    fn unknown_provider(&mut self, role: Role, path: String, name: &str) {
+        let known = providers::names(role).join(", ");
+        self.err(path, format!("unknown provider {name:?}; use {known}"));
     }
 
     fn logging(&mut self) {
@@ -3168,6 +3164,8 @@ impl Validator<'_> {
         }
     }
 
+    /// What only activation refuses: settings that earlier releases took,
+    /// though nothing acted on them.
     fn unbuilt(&mut self) {
         let doc = self.doc;
         // Passthrough options (#143): checked only for activation, as
@@ -3180,39 +3178,10 @@ impl Validator<'_> {
                 self.err(p.path, p.message);
             }
         }
-        let mut chosen: Vec<(Role, String, &str)> = Vec::new();
-        if let Some(n) = doc.dhcp.as_ref().and_then(|d| d.provider.as_deref()) {
-            chosen.push((Role::Dhcp, "dhcp.provider".into(), n));
-        }
-        if let Some(n) = doc.dns.as_ref().and_then(|d| d.provider.as_deref()) {
-            chosen.push((Role::Dns, "dns.provider".into(), n));
-        }
-        if let Some(n) = doc
-            .logging
-            .as_ref()
-            .and_then(|l| l.remote.as_ref())
-            .and_then(|r| r.provider.as_deref())
+        if let Some(n) = doc.dhcp.as_ref().and_then(|d| d.provider.as_deref())
+            && providers::once_accepted(Role::Dhcp, n)
         {
-            chosen.push((Role::LogForwarding, "logging.remote.provider".into(), n));
-        }
-        for (name, c) in doc.tls.iter().flat_map(|t| &t.certificates) {
-            if let Some(d) = c.acme.as_ref().and_then(|a| a.dns.as_ref()) {
-                chosen.push((
-                    Role::AcmeDns,
-                    format!("tls.certificates.{}.acme.dns.provider", seg(name)),
-                    &d.provider,
-                ));
-            }
-        }
-        for (role, path, name) in chosen {
-            let unbuilt = providers::find(role, name).is_some_and(|p| !p.built);
-            if unbuilt {
-                let default = providers::chosen_default(role);
-                self.err(
-                    path,
-                    format!("the {name} provider is not built yet; use {default}"),
-                );
-            }
+            self.unknown_provider(Role::Dhcp, "dhcp.provider".into(), n);
         }
         if let Some(m) = &doc.metrics {
             let local = m.mode == MetricsMode::Local;
