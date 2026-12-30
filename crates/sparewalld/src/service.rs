@@ -640,15 +640,36 @@ where
     }
 
     /// Return to generation `id` (default: the one before the active one) as
-    /// a new generation; an unconfirmed change is discarded instead.
+    /// a new generation; an unconfirmed change is discarded instead. With
+    /// `pending`, only discard that unconfirmed generation: NotPending, and
+    /// nothing changes, if it isn't waiting for confirmation any more. `id`
+    /// can't be given with it.
     async fn rollback(
         &mut self,
         id: Option<i64>,
         allow_diverge: Option<bool>,
+        pending: Option<i64>,
         #[zlink(peer_info)] mut caller: PeerInfo<'_, Sock>,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<GenerationReply, FirewallError> {
         let _change = fw.changes.lock().await;
+        if pending.is_some() && id.is_some() {
+            return Err(FirewallError::invalid(vec![
+                "give either id or pending, not both".into(),
+            ]));
+        }
+        if let Some(p) = pending {
+            let author = fw.author(&mut caller).await;
+            // Discarding it makes no new generation for the peer to take.
+            let g = with_core(&fw.core, &fw.events, move |c| {
+                c.discard_pending(p.max(0) as u64, &author)
+            })
+            .await?;
+            fw.sync.notify_one();
+            return Ok(GenerationReply {
+                generation: api_generation(&g, true),
+            });
+        }
         let target = id.map(|i| i.max(0) as u64);
         // Evaluated now, applied below only if the rollback reaches the peer.
         let gate = fw.gate(allow_diverge, None);

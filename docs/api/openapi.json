@@ -7457,7 +7457,7 @@
     },
     "/call/org.sparewall.Firewall.Rollback": {
       "post": {
-        "description": "Return to generation `id` (default: the one before the active one) as a new generation; an unconfirmed change is discarded instead.",
+        "description": "Return to generation `id` (default: the one before the active one) as a new generation; an unconfirmed change is discarded instead. With `pending`, only discard that unconfirmed generation: NotPending, and nothing changes, if it isn't waiting for confirmation any more. `id` can't be given with it.",
         "operationId": "Firewall.Rollback",
         "requestBody": {
           "content": {
@@ -7472,6 +7472,13 @@
                     ]
                   },
                   "id": {
+                    "format": "int64",
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "pending": {
                     "format": "int64",
                     "type": [
                       "integer",

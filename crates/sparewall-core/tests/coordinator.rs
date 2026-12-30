@@ -350,6 +350,62 @@ fn rollback_is_a_new_generation() {
     assert_eq!((r.generation.id, r.generation.base), (5, Some(4)));
 }
 
+/// Discarding a named change goes back one generation at most: once it is
+/// confirmed, expired or replaced, nothing happens (#558).
+#[test]
+fn discard_pending_only_discards_that_change() {
+    let change = |t: &mut T, base: u64, action: &str| {
+        let mut v = example();
+        v["policy"]["wan->self"]["action"] = json!(action);
+        t.c.apply(v, &opts(base, Some(60))).unwrap();
+    };
+    // 1 and 2 confirmed, 3 waiting.
+    let pending = || {
+        let mut t = setup();
+        t.c.apply(example(), &opts(0, None)).unwrap();
+        change(&mut t, 1, "reject");
+        t.c.confirm(2).unwrap();
+        change(&mut t, 2, "drop");
+        t
+    };
+    let refused = |t: &mut T, id: u64| {
+        let before = (t.c.state().unwrap(), t.c.history(None).unwrap().len());
+        let r = t.c.discard_pending(id, "admin");
+        assert!(matches!(r, Err(Error::NotPending(i)) if i == id), "{r:?}");
+        let after = (t.c.state().unwrap(), t.c.history(None).unwrap().len());
+        assert_eq!(format!("{before:?}"), format!("{after:?}"));
+    };
+
+    let mut t = pending();
+    refused(&mut t, 2);
+    assert_eq!(t.c.discard_pending(3, "admin").unwrap().id, 2);
+    assert_eq!(t.c.active().unwrap(), 2);
+    // Sent twice, it doesn't go back again.
+    refused(&mut t, 3);
+    // Another change waits now.
+    change(&mut t, 2, "drop");
+    assert_eq!(t.c.state().unwrap().pending.unwrap().id, 4);
+    refused(&mut t, 3);
+
+    let mut t = pending();
+    t.c.confirm(3).unwrap();
+    refused(&mut t, 3);
+
+    let mut t = pending();
+    assert_eq!(t.c.tick(i64::MAX).unwrap(), Some(2));
+    refused(&mut t, 3);
+
+    // Its time is up, and the tick that reverts it hasn't come yet.
+    let mut t = setup();
+    t.c.apply(example(), &opts(0, None)).unwrap();
+    let mut v = example();
+    v["policy"]["wan->self"]["action"] = json!("reject");
+    t.c.apply(v, &opts(1, Some(1))).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(t.c.state().unwrap().pending.is_some());
+    refused(&mut t, 2);
+}
+
 #[test]
 fn rollback_discards_a_pending_change() {
     let mut t = setup();
@@ -3353,6 +3409,25 @@ fn a_late_peer_confirmation_is_refused() {
     assert_eq!(b.c.state().unwrap().pending.map(|p| p.id), Some(2));
     fail_at(&mut b, "services", None, false);
     assert_eq!(b.c.tick(deadline + 1).unwrap(), Some(1));
+}
+
+/// Nor does discarding it then (#558): the next tick finishes the revert,
+/// and rejects the peer's change so that it isn't pushed again.
+#[test]
+fn a_late_discard_leaves_the_revert_to_the_tick() {
+    let (_a, mut b, g2, v2) = peers_with_change();
+    b.c.receive(&g2, v2.clone(), PeerGate::PeerConfirms)
+        .unwrap();
+    let deadline = b.c.state().unwrap().pending.unwrap().deadline;
+    fail_at(&mut b, "services", Some("injected".into()), false);
+    assert!(b.c.tick(deadline).is_err());
+    fail_at(&mut b, "services", None, false);
+    let r = b.c.discard_pending(2, "admin");
+    assert!(matches!(r, Err(Error::NotPending(2))), "{r:?}");
+    assert!(b.c.state().unwrap().pending.is_some_and(|p| p.reverting));
+    assert_eq!(b.c.tick(deadline + 1).unwrap(), Some(1));
+    assert!(b.c.state().unwrap().rejected.is_some());
+    assert!(b.c.receive(&g2, v2, PeerGate::PeerConfirms).is_err());
 }
 
 /// #14: a failed revert of an expired change is retried on every tick:

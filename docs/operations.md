@@ -37,7 +37,11 @@ generation 12" in `history`); the generation it replaced stays in history,
 so a rollback can itself be rolled back. In a pair it reaches the peer like
 any change, so it needs the peer reachable (or `--allow-diverge`). The
 exception is a change still waiting for confirmation: `rollback` just
-discards it, with or without the peer, since it was never pushed.
+discards it, with or without the peer, since a node pushes its own changes
+only once they are confirmed. Over the API, `Rollback` with `pending` set to
+that generation's number discards it only if it still waits, and otherwise
+changes nothing and says `NotPending`. The web UI's "Revert now" and
+answering no to the CLI's "Keep it?" do that.
 
 ### A generation the node cannot read
 
