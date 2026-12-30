@@ -1119,6 +1119,28 @@ The image ships a containers signature policy requiring the project's signature;
 | Config schema (integer revision) | A field is added, or the format changes | Each field names the revision that added it, and a document records the newest revision among the fields it uses, so a release reads every document that needs nothing newer. A format change that is not just an added field needs a migration, which is an explicit step |
 | Peer protocol (Varlink interface) | Node-to-node calls change | Only additive changes within an interface; breaking changes get a new interface name; nodes negotiate the highest common version |
 
+#### What 1.x promises
+
+From 1.0.0 on, a document, client or script that works with one release works with every later 1.x release. A 1.x release may add; it never removes or changes what's there. What can't be done that way waits for 2.0.
+
+- **The schema:** a valid document stays valid and means the same. No field, value or default is removed or changed. A release may add fields, values, and new forms of a value, each with its schema revision. A field that takes text may later take a list or a map too, as `networks.<name>.gateway` did in 0.14.0, so a program that reads documents has to expect that.
+- **The Varlink and HTTP APIs:** a method keeps its name, its parameters and its role, and its reply keeps its fields. A release may add methods, optional parameters, reply fields, events and errors, so a client skips the fields and events it doesn't know ([HTTP API](api/README.md#what-a-later-release-may-add)). A node refuses a parameter it doesn't know, so one added in 1.3 needs a node that runs 1.3.
+- **The CLI:** commands, options, exit codes, and the fields of `-o json` and `-o yaml`, which can gain more. The text a command prints otherwise is for people, and may change.
+- **Metrics:** names, labels and units, and [some rules' names](operations.md#metrics-to-rely-on) as the `rule` label has them. A label may gain values.
+- **Health checks** keep their names. What one looks at may change.
+- **Certificates by `http-01`:** the challenge is answered on port 80 of the WAN address, and the certificate is issued and renewed. Which program answers it, and whether port 80 is open at other times, may change; the setting's description says what a release does.
+
+Not promised:
+
+- **`provider_options`:** it follows Kea's and Unbound's own versions. Another default provider would be a changed default, so that waits for 2.0.
+- **Words for people:** log lines, health messages, and errors' and warnings' text.
+- **The inside of a node:** the files Sparewall writes, the nftables rules and other names in them, the services' and containers' names, and the calls between a pair's nodes, which have a rule of their own (the peer protocol, above).
+- **Security:** if a flaw can only be fixed by breaking one of these promises, the fix comes first, and the release notes say so.
+
+Patch releases carry bug fixes only, and no new schema revision.
+
+#### Schema revisions and rollback
+
 An added field needs no migration: a document that does not use it keeps its revision, and every release that reads that revision still reads it. New fields are gated on the oldest release in the pair: each node reports the newest revision it reads in its hello (a node that does not say reads revision 1), and the coordinator refuses a change, rollback included, that needs a newer one. A format change that is more than an added field goes: upgrade the BACKUP node, fail over, upgrade the other node, then run `sparewall schema upgrade`, which migrates the document as an ordinary generation.
 
 Rollback rules:
@@ -1183,7 +1205,7 @@ Self-hosted runners, if added for benchmarks or capacity, never run workflows tr
 
 ## Web UI and HTTP API
 
-The web UI and the HTTP API are milestone 7. Work on them began while milestone 6's 0.x releases were still proving themselves at real sites, and 1.0 waits for both. A first version shipped in 0.3.0: status, history and rollback, the configuration editor, the zone policy matrix, and users and tokens. The UI is the Varlink API's first client not built alongside it, and the gaps it finds (live events for status pages, errors that name the field at fault, schema metadata for forms, concurrent edits) should be closed before 1.0 freezes the schema, the Varlink API and the HTTP API together.
+The web UI and the HTTP API are milestone 7. Work on them began while milestone 6's 0.x releases were still proving themselves at real sites, and 1.0 waits for both. A first version shipped in 0.3.0: status, history and rollback, the configuration editor, the zone policy matrix, and users and tokens. The UI is the Varlink API's first client not built alongside it, and the gaps it finds (live events for status pages, errors that name the field at fault, schema metadata for forms, concurrent edits) should be closed before 1.0, as [1.x only adds](#what-1x-promises) to the schema, the Varlink API and the HTTP API.
 
 ### Off until enabled
 
@@ -1223,7 +1245,7 @@ Sparewall lives at [github.com/sparewall](https://github.com/sparewall); `sparew
 | `sparewall/sparewall` | Cargo workspace (`sparewalld`, `sparewall`, `sparewall-httpd`, schema, renderers, providers), the web UI (`ui/`), Containerfile and Quadlet units, VM test suites, example documents, and the documentation under `docs/` |
 | `sparewall/.github` | Organization profile, shared workflows, security policy, contributing guide |
 
-The schema, coordinator, providers, web UI and image live in one repository because they change in lockstep (the UI is a client of the HTTP API that the same release freezes): the image pins the daemon versions the providers render for, and one release tag means one tested image. Documentation lives beside the code so it changes in the same pull request. Rust crates stay unpublished on crates.io until there is a reason to publish them, since crate names cannot be reclaimed.
+The schema, coordinator, providers, web UI and image live in one repository because they change in lockstep (the UI is a client of the same release's HTTP API): the image pins the daemon versions the providers render for, and one release tag means one tested image. Documentation lives beside the code so it changes in the same pull request. Rust crates stay unpublished on crates.io until there is a reason to publish them, since crate names cannot be reclaimed.
 
 ### Licensing
 
@@ -1256,7 +1278,7 @@ Build bottom-up: a bootable image, then a standalone firewall, then services, th
 | 4 | Access and secrets | Secret store; users, tokens and roles; ACME (RFC 2136 and lego) with self-signed fallback; remote-access WireGuard | Token and role tests; certificate issuance against a test CA; VPN client survives failover |
 | 5 | Releases and upgrades | `sparewall upgrade` with channels and health gates; signature enforcement on nodes; schema versioning and migrations; installer images on GitHub Releases | Rolling upgrade from the previous release; schema upgrade and downgrade; unsigned image refused |
 | 6 | First production deployments | 0.x releases: hardening pass (SELinux module, sandboxing score), benchmarks on real hardware, documentation | Runs in production at two sites; restore drill passes on real hardware |
-| 7 | Web UI and HTTP API | Role checks on a restricted socket (#11); `sparewall-httpd`; the UI; opt-in through the document | The UI and the HTTP API drive every operation the CLI does, under each role's limits; 1.0 released, freezing the schema, the Varlink API and the HTTP API |
+| 7 | Web UI and HTTP API | Role checks on a restricted socket (#11); `sparewall-httpd`; the UI; opt-in through the document | The UI and the HTTP API drive every operation the CLI does, under each role's limits; 1.0 released, after which [1.x only adds](#what-1x-promises) to the schema, the Varlink API and the HTTP API |
 
 Later features (multiple WANs and WAN failover, DDNS, IDS/IPS, dynamic routing) follow 1.0 and slot in as providers or schema additions.
 

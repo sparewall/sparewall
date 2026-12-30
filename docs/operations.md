@@ -1258,6 +1258,21 @@ the page is visible. If the node stops answering, the page says "Health
 not known" and when the last answer came, and keeps showing the rest as
 it was then.
 
+### Metrics to rely on
+
+Within 1.x, a metric keeps its name, its labels and its unit, and a release may add metrics and label values. The `rule` label of `sparewall_rule_packets_total` and `sparewall_rule_bytes_total` keeps these forms, built from the names in your document:
+
+| `rule` | Counts |
+| --- | --- |
+| `rule:<from>-><to>:<name>` | A policy's rule |
+| `default:<from>-><to>` | What a policy's `action` decided |
+| `raw:<name>` | A `raw` statement with a counter |
+| `forward:<name>` | A port forward |
+| `blocklist:<name>:<direction>` | What a blocklist dropped |
+| `dns-intercept:<network>` | Queries sent to the resolver the site chose |
+
+Of `sparewall_set_elements`, the `set` named after an object of yours is kept. Other rules and sets are Sparewall's own (`infra:…`, `service:…`, or one of these forms with more after it), and may change in any release.
+
 ### What health verifies
 
 Readiness (`/readyz`, the VRRP health check, the applied hash the pair
