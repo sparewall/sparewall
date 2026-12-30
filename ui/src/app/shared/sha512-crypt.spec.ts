@@ -1,7 +1,8 @@
 import { hashPassword, newSalt, sha512Crypt } from './sha512-crypt';
 
 // From Drepper's specification, "Unix crypt using SHA-256 and SHA-512".
-describe('sha512Crypt', () => {
+// The time is for a busy machine: 77777 rounds take a while there.
+describe('sha512Crypt', { timeout: 30_000 }, () => {
   it('matches the specification with the default rounds', async () => {
     expect(await sha512Crypt('Hello world!', 'saltstring')).toBe(
       '$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1',

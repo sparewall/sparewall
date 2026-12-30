@@ -37,6 +37,15 @@ export class CallFailed extends Error {
   }
 }
 
+type ParametersOf<N extends string> =
+  Extract<ApiError, { error: N }> extends { parameters: infer P } ? P : never;
+
+/** The parameters of the error called `name`, if `e` is a call that failed with it. */
+export function parametersOf<N extends string>(e: unknown, name: N): ParametersOf<N> | undefined {
+  if (!(e instanceof CallFailed) || e.error !== name) return undefined;
+  return (e.reply as { parameters?: unknown }).parameters as ParametersOf<N>;
+}
+
 function isApiError(v: unknown): v is ApiError {
   return (
     typeof v === 'object' && v !== null && typeof (v as { error?: unknown }).error === 'string'

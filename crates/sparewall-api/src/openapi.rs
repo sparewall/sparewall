@@ -156,7 +156,7 @@ pub fn document(idls: &[&str], opts: &Options) -> Result<Value, String> {
     }
     errors.sort_by(|a, b| a.0.cmp(&b.0));
     let names: Vec<&String> = errors.iter().map(|(n, _)| n).collect();
-    let variants: Vec<Value> = errors
+    let mut variants: Vec<Value> = errors
         .iter()
         .map(|(n, params)| {
             json!({
@@ -171,6 +171,18 @@ pub fn document(idls: &[&str], opts: &Options) -> Result<Value, String> {
             })
         })
         .collect();
+    // 1.x may add errors, so a client has to accept a name it doesn't know.
+    variants.push(json!({
+        "type": "object",
+        "title": "Any other",
+        "description": "An error this release doesn't have.",
+        "required": ["error"],
+        "properties": {
+            "error": {"type": "string", "not": {"enum": names}},
+            "parameters": {"type": "object"},
+            "message": {"type": "string"},
+        },
+    }));
     schemas.insert(
         "Error".into(),
         json!({
@@ -182,11 +194,12 @@ pub fn document(idls: &[&str], opts: &Options) -> Result<Value, String> {
                             ServiceUnavailable, 400 \
                             NotSupported, InvalidParameter and malformed calls, 500 the rest; \
                             the gateway's own: 502 Unavailable, 404 NotFound, 405 \
-                            MethodNotAllowed, 413 TooLarge).",
+                            MethodNotAllowed, 413 TooLarge). A later release may add errors: go by \
+                            the status for one you don't know.",
             "type": "object",
             "required": ["error"],
             "properties": {
-                "error": {"type": "string", "enum": names},
+                "error": {"type": "string"},
                 "parameters": {"type": "object"},
                 "message": {"type": "string"},
             },
@@ -558,8 +571,20 @@ error MethodNotFound (method: string)
             "boolean"
         );
         let err = &d["components"]["schemas"]["Error"];
+        assert_eq!(err["properties"]["error"], json!({"type": "string"}));
+        let any = err["oneOf"].as_array().unwrap();
+        let (other, listed) = any.split_last().unwrap();
+        let names: Vec<&Value> = listed
+            .iter()
+            .map(|v| &v["properties"]["error"]["const"])
+            .collect();
         assert_eq!(
-            err["properties"]["error"]["enum"],
+            other["properties"]["error"]["not"]["enum"],
+            json!(names),
+            "a name is one listed, or any other"
+        );
+        assert_eq!(
+            json!(names),
             json!([
                 "org.example.Other.Lost",
                 "org.example.Test.Gone",

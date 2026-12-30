@@ -900,7 +900,7 @@ export interface Schemas {
     /** Member networks. */
     "networks"?: Array<string>;
   };
-  /** A Varlink error: its name and parameters, and a message in words. The HTTP status follows the error (422 ValidationFailed, 409 Conflict, NotPending and ConfirmTimeout, 401 PermissionDenied without credentials and 403 with them, 404 NotFound, MethodNotFound and InterfaceNotFound, 503 PeerUnreachable and ServiceUnavailable, 400 NotSupported, InvalidParameter and malformed calls, 500 the rest; the gateway's own: 502 Unavailable, 404 NotFound, 405 MethodNotAllowed, 413 TooLarge). */
+  /** A Varlink error: its name and parameters, and a message in words. The HTTP status follows the error (422 ValidationFailed, 409 Conflict, NotPending and ConfirmTimeout, 401 PermissionDenied without credentials and 403 with them, 404 NotFound, MethodNotFound and InterfaceNotFound, 503 PeerUnreachable and ServiceUnavailable, 400 NotSupported, InvalidParameter and malformed calls, 500 the rest; the gateway's own: 502 Unavailable, 404 NotFound, 405 MethodNotAllowed, 413 TooLarge). A later release may add errors: go by the status for one you don't know. */
   "Error": {
     "error": "org.sparewall.Firewall.ApplyFailed";
     "message"?: string;
@@ -1041,6 +1041,10 @@ export interface Schemas {
     "message"?: string;
     /** Client is denied access. */
     "parameters": Record<string, unknown>;
+  } | {
+    "error": string;
+    "message"?: string;
+    "parameters"?: Record<string, unknown>;
   };
   /** Something that happened: its `type`, and the fields of that type. Skip a type you don't know: a later release may add more. */
   "Event": Schemas["Event.subscribed"] | Schemas["Event.applied"] | Schemas["Event.confirmed"] | Schemas["Event.rolled-back"] | Schemas["Event.apply-failed"] | Schemas["Event.vrrp"] | Schemas["Event.upgrade"] | Schemas["Event.scheduled-upgrade"] | Schemas["Event.update"] | Schemas["Event.certificate"] | Schemas["Event.ddns"] | Schemas["Event.blocklists"] | Schemas["Event.dns-filters"] | Schemas["Event.lease"] | Schemas["Event.conntrackd"] | Schemas["Event.dhcp-takeover"] | Schemas["Event.dhcp-handback"] | Schemas["Event.ipv6-withdrawn"] | {
