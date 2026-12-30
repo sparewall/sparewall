@@ -2301,17 +2301,21 @@ impl Validator<'_> {
         let domain = d.domain.as_deref();
         let key = |n: &str| full(n, domain).to_ascii_lowercase();
         let reserved: BTreeSet<String> = reservations(self.doc).map(|(n, _)| key(n)).collect();
+        let mut by_name: BTreeMap<String, Vec<(&String, &DnsRecord)>> = BTreeMap::new();
+        for (n, r) in &d.records {
+            by_name.entry(key(n)).or_default().push((n, r));
+        }
         for (n, r) in &d.records {
             let p = format!("dns.records.{}", seg(n));
-            let same_name = |(m, _): &(&String, &DnsRecord)| *m != n && key(m) == key(n);
             match r {
                 DnsRecord::Address(_) => {}
                 DnsRecord::Addresses(a) => {
                     if a.is_empty() {
                         self.err(p.clone(), "lists no addresses");
                     }
+                    let mut seen = BTreeSet::new();
                     for (i, x) in a.iter().enumerate() {
-                        if a[..i].contains(x) {
+                        if !seen.insert(x) {
                             self.err(format!("{p}[{i}]"), format!("{x} is listed twice"));
                         }
                     }
@@ -2322,13 +2326,12 @@ impl Validator<'_> {
                     if domain.is_some() && reserved.contains(&key(n)) {
                         self.err(p.clone(), format!("{n} is also a DHCP reservation's name"));
                     }
-                    if let Some((m, _)) = d.records.iter().find(same_name) {
+                    if let Some((m, _)) = by_name[&key(n)].iter().find(|(m, _)| *m != n) {
                         self.err(p.clone(), format!("{m} in dns.records is the same name"));
                     }
-                    let mut found = d.records.iter().filter(|(m, _)| key(m) == key(to));
                     if key(to) == key(n) {
                         self.err(at, "an alias of itself");
-                    } else if let Some((_, t)) = found.next() {
+                    } else if let Some((_, t)) = by_name.get(&key(to)).map(|v| v[0]) {
                         if let DnsRecord::Alias(t) = t {
                             self.err(
                                 at,

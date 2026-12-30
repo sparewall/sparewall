@@ -603,6 +603,7 @@ reservations':
 
 ```yaml
 dns:
+  enabled: true
   domain: lan.example.com
   records:
     nas: 192.0.2.20                     # nas.lan.example.com
