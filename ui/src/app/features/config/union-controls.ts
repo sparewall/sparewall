@@ -6,6 +6,7 @@ import { JsonSchema7, RankedTester, rankWith, schemaMatches } from '@jsonforms/c
 
 import { TextFieldModule } from '@angular/cdk/text-field';
 
+import { fromForm } from './form-names';
 import {
   formatMatch,
   formatObject,
@@ -79,7 +80,7 @@ abstract class TextUnionControl extends JsonFormsControl {
   protected abstract parse(text: string): { value: unknown } | { error: string };
 
   override mapAdditionalProps(): void {
-    if (!this.problem) this.text = this.format(this.data);
+    if (!this.problem) this.text = this.format(fromForm(this.data));
     this.cd.markForCheck();
   }
 

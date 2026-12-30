@@ -17,11 +17,11 @@
       @for (name of names; track name) {
         <mat-expansion-panel
           [expanded]="faulty.has(name) || warned.has(name)"
-          [attr.data-entry]="name"
+          [attr.data-entry]="realName(name)"
         >
           <mat-expansion-panel-header>
             <mat-panel-title>
-              {{ name }}
+              {{ realName(name) }}
               @if (faulty.has(name)) {
                 <mat-icon class="faulty" aria-label="Has a setting the node refused"
                   >error</mat-icon

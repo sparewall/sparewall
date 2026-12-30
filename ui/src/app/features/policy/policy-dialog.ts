@@ -6,6 +6,7 @@ import { JsonFormsModule } from '@jsonforms/angular';
 import { JsonSchema7, UISchemaElement } from '@jsonforms/core';
 
 import { Schemas } from '../../api/api.model';
+import { fromForm, toForm } from '../config/form-names';
 import { objectLayout } from '../config/layout';
 import { noEvalAjv } from '../config/no-eval-ajv';
 import { configRenderers } from '../config/renderers';
@@ -91,7 +92,7 @@ export type PolicyResult = { policy: Policy } | { remove: true };
         </p>
       }
       <jsonforms
-        [data]="policy()"
+        [data]="toForm(policy())"
         [schema]="data.schema"
         [uischema]="uischema"
         [renderers]="renderers"
@@ -99,7 +100,7 @@ export type PolicyResult = { policy: Policy } | { remove: true };
         [readonly]="data.readonly"
         [config]="formConfig"
         validationMode="NoValidation"
-        (dataChange)="policy.set(withoutEmptySchedules($event))"
+        (dataChange)="edited($event)"
       />
     </mat-dialog-content>
     <mat-dialog-actions align="end">
@@ -136,7 +137,6 @@ export class PolicyDialog {
   /** What logs, as it is now (not as edited). */
   protected readonly logs = logged(this.data.key, this.data.policy);
   protected readonly ajv = noEvalAjv;
-  protected readonly withoutEmptySchedules = withoutEmptySchedules;
   protected readonly renderers = configRenderers;
   protected readonly formConfig = { showUnfocusedDescription: true };
   protected readonly uischema: UISchemaElement = objectLayout(this.data.schema);
@@ -144,6 +144,12 @@ export class PolicyDialog {
   protected readonly policy = signal<Policy>(
     structuredClone(this.data.policy) ?? { action: this.data.fallback },
   );
+
+  protected readonly toForm = toForm<Policy>;
+
+  protected edited(p: Policy): void {
+    this.policy.set(withoutEmptySchedules(fromForm(p)));
+  }
 
   protected keep(): void {
     this.ref.close({ policy: this.policy() });
