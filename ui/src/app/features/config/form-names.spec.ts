@@ -23,6 +23,14 @@ describe('names with dots in a form', () => {
     expect(toForm(doc)).toBe(toForm(doc));
   });
 
+  it('keeps every two names apart, whatever is in them', () => {
+    const names = ['a.b', 'a\uE000b', 'a\uE0001b', 'a\uE0000b', 'a\uE000.b', 'a.\uE000b', 'a1b'];
+    expect(names.map((n) => realName(formName(n)))).toEqual(names);
+    expect(new Set(names.map(formName)).size).toBe(names.length);
+    const records = Object.fromEntries(names.map((n, i) => [n, i]));
+    expect(fromForm(toForm(records))).toEqual(records);
+  });
+
   it('leaves data without such names as it is', () => {
     const plain = { a: { b: ['c.d'] } };
     expect(toForm(plain)).toBe(plain);

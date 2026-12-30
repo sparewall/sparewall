@@ -3,13 +3,18 @@
 // DNS record `git.example.org`, a rule `web.tls`). The forms are given such
 // names with a stand-in for each dot, and what they give back is put right.
 
-/** Stands for a dot in a name: a private-use character, in no real name. */
-const STAND_IN = '\uE000';
+/**
+ * Starts a stand-in: this private-use character and `1` for a dot, and
+ * `0` for the character itself, so that no two names become the same.
+ */
+const MARK = '\uE000';
 
 /** A name as the forms have it. */
-export const formName = (name: string): string => name.replaceAll('.', STAND_IN);
+export const formName = (name: string): string =>
+  name.replace(/[.\uE000]/g, (c) => MARK + (c === '.' ? '1' : '0'));
 /** A form's name as the document has it. */
-export const realName = (name: string): string => name.replaceAll(STAND_IN, '.');
+export const realName = (name: string): string =>
+  name.replace(/\uE000([01])/g, (_, c) => (c === '1' ? '.' : MARK));
 
 /** `v` with every name in it changed by `f`: `v` itself if none changes. */
 function renamed(v: unknown, f: (name: string) => string): unknown {
