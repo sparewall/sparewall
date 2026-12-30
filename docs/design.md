@@ -1121,18 +1121,19 @@ The image ships a containers signature policy requiring the project's signature;
 
 #### What 1.x promises
 
-From 1.0.0 on, a document, client or script that works with one release works with every later 1.x release. A 1.x release may add; it never removes or changes what's there. What can't be done that way waits for 2.0.
+From 1.0.0 on, a document, client or script that works with one release works with every later 1.x release, as long as a client or script accepts the additions listed here. A 1.x release may add; it never removes or changes what's there, but for what's listed as not promised. What can't be done that way waits for 2.0.
 
 - **The schema:** a valid document stays valid and means the same. No field, value or default is removed or changed. A release may add fields, values, and new forms of a value, each with its schema revision. A field that takes text may later take a list or a map too, as `networks.<name>.gateway` did in 0.14.0, so a program that reads documents has to expect that.
 - **The Varlink and HTTP APIs:** a method keeps its name, its parameters and its role, and its reply keeps its fields. A release may add methods, optional parameters, reply fields, events and errors, so a client skips the fields and events it doesn't know ([HTTP API](api/README.md#what-a-later-release-may-add)). A node refuses a parameter it doesn't know, so one added in 1.3 needs a node that runs 1.3.
 - **The CLI:** commands, options, exit codes, and the fields of `-o json` and `-o yaml`, which can gain more. The text a command prints otherwise is for people, and may change.
 - **Metrics:** names, labels and units, and [some rules' names](operations.md#metrics-to-rely-on) as the `rule` label has them. A label may gain values.
 - **Health checks** keep their names. What one looks at may change.
-- **Certificates by `http-01`:** the challenge is answered on port 80 of the WAN address, and the certificate is issued and renewed. Which program answers it, and whether port 80 is open at other times, may change; the setting's description says what a release does.
+- **Certificates by `http-01`:** the challenge is answered on port 80 of the WAN address, and the certificate is issued and renewed, as long as the name leads to that address, port 80 there can be reached from outside, and the CA accepts the order. Which program answers it, and whether port 80 is open at other times, may change; the setting's description says what a release does.
 
 Not promised:
 
 - **`provider_options`:** it follows Kea's and Unbound's own versions. Another default provider would be a changed default, so that waits for 2.0.
+- **Events for diagnosis:** the [API guide](api/README.md#what-a-later-release-may-add) says which they are. They may change in any release, in `sparewall events` too.
 - **Words for people:** log lines, health messages, and errors' and warnings' text.
 - **The inside of a node:** the files Sparewall writes, the nftables rules and other names in them, the services' and containers' names, and the calls between a pair's nodes, which have a rule of their own (the peer protocol, above).
 - **Security:** if a flaw can only be fixed by breaking one of these promises, the fix comes first, and the release notes say so.

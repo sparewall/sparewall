@@ -52,8 +52,10 @@ before sending one that a later release added. The design has
 - **Documents** (`GetConfig`, `Export`): a later release may add fields,
   and new forms of a value: a field that takes text may later take a
   list or a map too.
-- **Errors:** a call may answer with an error it didn't before. Go by
-  the HTTP status for one you don't know.
+- **Errors:** a call may answer with an error it didn't before. Over
+  HTTP, keep the status even if the body doesn't decode, and go by it
+  for an error you don't know. Over Varlink, treat one you don't know as
+  a failed call.
 - **Words:** a field that lists its values, such as a check's `level`,
   may gain one. Messages, details and errors in words are for people, and
   may change in any release.

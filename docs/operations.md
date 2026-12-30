@@ -1260,16 +1260,16 @@ it was then.
 
 ### Metrics to rely on
 
-Within 1.x, a metric keeps its name, its labels and its unit, and a release may add metrics and label values. The `rule` label of `sparewall_rule_packets_total` and `sparewall_rule_bytes_total` keeps these forms, built from the names in your document:
+Within 1.x, a metric keeps its name, its labels and its unit, and a release may add metrics and label values. The `rule` label of `sparewall_rule_packets_total` and `sparewall_rule_bytes_total` keeps these forms, built from the names in your document. The counters say how many times the firewall's rules matched, not how many connections or queries there were, and a packet that two rules of the same name match counts twice, as a port forward's first packet can:
 
-| `rule` | Counts |
+| `rule` | Counts matches of |
 | --- | --- |
 | `rule:<from>-><to>:<name>` | A policy's rule |
-| `default:<from>-><to>` | What a policy's `action` decided |
+| `default:<from>-><to>` | A policy's `action`, when no rule decided |
 | `raw:<name>` | A `raw` statement with a counter |
 | `forward:<name>` | A port forward |
-| `blocklist:<name>:<direction>` | What a blocklist dropped |
-| `dns-intercept:<network>` | Queries sent to the resolver the site chose |
+| `blocklist:<name>:<direction>` | A blocklist's drops |
+| `dns-intercept:<network>` | The rules that send DNS to the resolver the site chose |
 
 Of `sparewall_set_elements`, the `set` named after an object of yours is kept. Other rules and sets are Sparewall's own (`infra:…`, `service:…`, or one of these forms with more after it), and may change in any release.
 
