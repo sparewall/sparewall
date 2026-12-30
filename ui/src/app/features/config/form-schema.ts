@@ -14,7 +14,9 @@ export const OPTIONAL = 'x-sparewall-optional';
  * marking a field optional (`anyOf: [X, {type: null}]`, `type: [T,
  * "null"]`) reduced to X and T, since an absent field already means null.
  * Integer formats (`int64`, `uint32`) are dropped: they are not formats
- * JSON Forms' validator knows.
+ * JSON Forms' validator knows. Objects are closed again: the description
+ * leaves them open for a later release's document (#579), but this node
+ * takes only the fields it describes.
  */
 export function documentSchema(openapi: {
   components: { schemas: Record<string, Schema> };
@@ -60,6 +62,7 @@ export function documentSchema(openapi: {
         out[k] = walk(v);
       }
     }
+    if ('properties' in o && !('additionalProperties' in o)) out['additionalProperties'] = false;
     return out;
   };
 

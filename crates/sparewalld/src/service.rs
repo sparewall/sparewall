@@ -2245,7 +2245,7 @@ pub fn status(
     let pending = c
         .pending_remaining()?
         .map(|(id, s)| json!({"id": id, "reverts_in": s}));
-    let health = c.health()?;
+    let (health, services) = c.health_and_services()?;
     let links = c.system().link_states();
     let ipv6 = match c.active_document()? {
         Some(doc) if doc.networks.values().any(|n| n.ipv6.is_some()) => {
@@ -2297,7 +2297,7 @@ pub fn status(
         links: serde_json::to_value(links).unwrap_or_default(),
         vrrp: json!({"role": pair.role}),
         conntrack: json!({"count": ct_count, "max": ct_max}),
-        services: json!({}),
+        services: json!(services),
         tls: json!({"fingerprint": crate::http::FINGERPRINT.get()}),
         health: serde_json::to_value(&health).unwrap_or_default(),
         update: Some(crate::update::status()),
@@ -2440,6 +2440,61 @@ mod tests {
         apply(&mut c, 1200, Some(600));
         assert_eq!(c.state().unwrap().pending.as_ref().unwrap().revert_to, 2);
         (d, c)
+    }
+
+    /// #579: what `Status` sends is what the API says of it, and
+    /// `services` names the services the generation needs.
+    #[test]
+    fn status_is_as_described() {
+        let (_d, mut c) = node();
+        let none = PairStatus::default();
+        crate::described::status_holds(&status(&mut c, &none).unwrap());
+
+        let (_d, mut c) = with_pending();
+        let s = status(&mut c, &none).unwrap();
+        assert!(s.sync["pending"].is_object());
+        assert!(
+            s.services.as_object().unwrap().contains_key("dhcp"),
+            "{s:?}"
+        );
+        crate::described::status_holds(&s);
+
+        let mut d = doc(1400);
+        d["schedules"] = json!({"night": [{"days": ["mon"], "from": "22:00", "to": "06:00"}]});
+        d["policy"]["users->wan"]["rules"] =
+            json!({"late": {"order": 10, "action": "drop", "schedule": "night"}});
+        let base = c.active().unwrap();
+        c.apply(
+            d,
+            &ApplyOptions {
+                base,
+                author: "test".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pair = PairStatus {
+            paired: true,
+            peer: Some("fw2".into()),
+            reachable: true,
+            state: Some(sparewall_core::pair::SyncState::InSync),
+            peer_view: Some(sparewall_core::pair::NodeView {
+                node: "fw2".into(),
+                active: 1,
+                desired: "h".into(),
+                applied: Some("h".into()),
+                lineage: vec![],
+                applying: false,
+            }),
+            peer_image: Some("r@sha256:0".into()),
+            peer_version: Some("0.15.0".into()),
+            last_error: Some("why".into()),
+            role: Some("MASTER".into()),
+            ..Default::default()
+        };
+        let s = status(&mut c, &pair).unwrap();
+        assert!(s.schedules.is_some());
+        crate::described::status_holds(&s);
     }
 
     fn refused() -> Result<bool, FirewallError> {

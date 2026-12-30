@@ -58,6 +58,12 @@ describe('documentSchema', () => {
     expect(network['mtu']).toEqual({ type: 'integer', [OPTIONAL]: true });
   });
 
+  it('closes objects, and leaves maps open', () => {
+    expect(doc.additionalProperties).toBe(false);
+    expect(network['cake'].additionalProperties).toBe(false);
+    expect(doc.properties!['networks'].additionalProperties).toMatchObject({ type: 'object' });
+  });
+
   it('tells maps of named things from objects with fields', () => {
     expect(isMap(doc.properties!['networks'] as JsonSchema7)).toBe(true);
     expect(isMap(network['cake'] as JsonSchema7)).toBe(false);

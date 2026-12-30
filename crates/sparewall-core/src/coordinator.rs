@@ -2217,6 +2217,13 @@ impl<S: System> Coordinator<S> {
 
     /// The one health model (design: "Health endpoints").
     pub fn health(&mut self) -> Result<Health, Error> {
+        Ok(self.health_and_services()?.0)
+    }
+
+    /// Health, and the state of each service the generation needs, by the
+    /// part of the configuration it serves (`dhcp`, `dns`): `active`, or
+    /// systemd's word for what it is instead, or [`CLOCK_WAIT`].
+    pub fn health_and_services(&mut self) -> Result<(Health, BTreeMap<String, String>), Error> {
         let state = self.store.state()?;
         let desired = self.generation(state.active)?;
         let r = self.rendered_for(state.active)?;
@@ -2468,8 +2475,13 @@ impl<S: System> Coordinator<S> {
         checks.extend(self.extra_checks.values().flatten().cloned());
 
         let units: Vec<String> = r.meta.services.values().map(|s| s.unit.clone()).collect();
+        let mut services = BTreeMap::new();
         if !units.is_empty() {
             let states = self.sys.unit_states(&units);
+            for (name, s) in &r.meta.services {
+                let st = states.get(&s.unit).map_or("unknown", String::as_str);
+                services.insert(name.clone(), st.to_string());
+            }
             let management = |u: &str| {
                 r.meta
                     .services
@@ -2514,7 +2526,7 @@ impl<S: System> Coordinator<S> {
             });
         }
 
-        Ok(Health::from_checks(checks))
+        Ok((Health::from_checks(checks), services))
     }
 
     /// Desired and applied configuration hashes.

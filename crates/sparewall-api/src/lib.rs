@@ -4,6 +4,7 @@
 //! Interface changes are additive only; a breaking change gets a new
 //! interface name (design: "Versioning and compatibility").
 
+pub mod described;
 pub mod notice;
 pub mod openapi;
 
@@ -116,8 +117,11 @@ pub struct HistoryReply {
 
 #[derive(Debug, Clone, Serialize, Deserialize, CustomType)]
 pub struct HealthCheck {
+    /// Stays the same from release to release, for alerts to match on.
     pub name: String,
+    /// `ok`, `degraded` or `failed`.
     pub level: String,
+    /// For people: the words may change in any release.
     pub message: String,
 }
 
@@ -134,11 +138,15 @@ pub struct HealthReply {
 pub struct StatusReply {
     pub node: String,
     pub role: String,
-    /// Active generation, pending confirmation, hashes.
+    /// Active generation, pending confirmation, hashes, the peer's.
     pub sync: Value,
+    /// Each network interface's state, by name.
     pub links: Value,
     pub vrrp: Value,
     pub conntrack: Value,
+    /// Each service the generation needs, by what it serves (`dhcp`,
+    /// `dns`), and its state (`active` while it runs). Always empty from
+    /// nodes older than 0.15.0.
     pub services: Value,
     /// The certificate served on the management network.
     pub tls: Value,
