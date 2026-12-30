@@ -3890,3 +3890,100 @@ fn vpn_peers_without_preshared_keys_warn() {
         warnings(&client)
     );
 }
+
+/// `dns.records`: several addresses of either family, and aliases (#563).
+#[test]
+fn dns_records_and_aliases() {
+    let with = |domain: Option<&str>, records: serde_json::Value| {
+        edit(
+            STANDALONE,
+            json!({
+                "dhcp": {"users": {"reservations": {
+                    "printer": {"mac": "02:00:00:00:00:09", "address": "192.0.2.9", "hostname": "Lp"},
+                }}},
+                "dns": {"enabled": true, "domain": domain, "records": records},
+            }),
+        )
+    };
+    let names = |d: &Document| {
+        let e = validate::errors(&validate::validate(d));
+        assert!(e.is_empty(), "{e:#?}");
+        crate::local_names(d)
+            .into_iter()
+            .map(|l| format!("{} {} {}", l.name, l.address, l.reverse))
+            .collect::<Vec<_>>()
+    };
+    let d = with(
+        Some("lan.example."),
+        json!({
+            "web": ["192.0.2.21", "2001:db8::21"],
+            "www": {"alias": "WEB"},
+            "www.example.org": {"alias": "web.lan.example"},
+            "print": {"alias": "lp"},
+        }),
+    );
+    let got: Vec<_> = names(&d)
+        .into_iter()
+        .filter(|l| !l.starts_with("nas"))
+        .collect();
+    for want in [
+        "web.lan.example 192.0.2.21 true",
+        "web.lan.example 2001:db8::21 true",
+        "www.lan.example 192.0.2.21 false",
+        "www.lan.example 2001:db8::21 false",
+        "www.example.org 192.0.2.21 false",
+        "www.example.org 2001:db8::21 false",
+        "Lp.lan.example 192.0.2.9 true",
+        "print.lan.example 192.0.2.9 false",
+    ] {
+        assert!(got.iter().any(|l| l == want), "missing {want}: {got:#?}");
+    }
+    // The short form stays as written.
+    let v = with(None, json!({"nas": "192.0.2.20"}));
+    let back = serde_json::to_value(&v).unwrap();
+    assert_eq!(back["dns"]["records"]["nas"], "192.0.2.20");
+
+    for (domain, records, want) in [
+        (None, json!({"web": []}), "lists no addresses"),
+        (
+            None,
+            json!({"web": ["192.0.2.1", "192.0.2.1"]}),
+            "dns.records.web[1]: 192.0.2.1 is listed twice",
+        ),
+        (None, json!({"www": {"alias": "web"}}), "no name \"web\""),
+        (
+            None,
+            json!({"www": {"alias": "www."}}),
+            "an alias of itself",
+        ),
+        (
+            None,
+            json!({"a": {"alias": "b"}, "b": {"alias": "c"}, "c": "192.0.2.1"}),
+            "b is an alias too: name what it stands for, c",
+        ),
+        (
+            None,
+            json!({"print": {"alias": "lp"}}),
+            "resolves only with a dns.domain",
+        ),
+        (
+            Some("lan.example"),
+            json!({"lp": {"alias": "web"}, "web": "192.0.2.21"}),
+            "also a DHCP reservation's name",
+        ),
+        (
+            Some("lan.example"),
+            json!({"www": {"alias": "web"}, "www.lan.example": "192.0.2.1", "web": "192.0.2.21"}),
+            "www.lan.example in dns.records is the same name",
+        ),
+    ] {
+        assert!(has_error(&with(domain, records), want), "{want}");
+    }
+    let mut v = serde_json::to_value(with(None, json!({}))).unwrap();
+    v["dns"]["records"] = json!({"web": "10.0.0"});
+    let e = crate::from_value(v).unwrap_err().to_string();
+    assert!(
+        e.contains("dns.records.web") && e.contains("expected an IPv4 or IPv6 address"),
+        "{e}"
+    );
+}

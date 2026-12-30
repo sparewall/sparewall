@@ -241,31 +241,14 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
         let d = domain.trim_end_matches('.');
         writeln!(s, "    private-domain: \"{d}\"").unwrap();
         writeln!(s, "    local-zone: \"{d}.\" static").unwrap();
-        let mut records: Vec<(String, String)> = Vec::new();
-        for dn in doc.dhcp.iter().flat_map(|x| x.networks.values()) {
-            for (rname, r) in &dn.reservations {
-                let host = r.hostname.clone().unwrap_or_else(|| rname.clone());
-                records.push((host, r.address.to_string()));
-            }
-        }
-        for (name, addr) in &dns.records {
-            records.push((name.trim_end_matches('.').to_string(), addr.to_string()));
-        }
-        records.sort();
-        records.dedup();
-        for (host, addr) in records {
-            let fqdn = if host.contains('.') {
-                host
-            } else {
-                format!("{host}.{d}")
-            };
-            writeln!(s, "    local-data: \"{fqdn}. IN A {addr}\"").unwrap();
-            writeln!(s, "    local-data-ptr: \"{addr} {fqdn}.\"").unwrap();
-        }
-    } else {
-        for (name, addr) in &dns.records {
-            let n = name.trim_end_matches('.');
-            writeln!(s, "    local-data: \"{n}. IN A {addr}\"").unwrap();
+    }
+    // Reverse records only with a domain, for the names as they are in it.
+    for l in sparewall_config::local_names(doc) {
+        let (n, a) = (&l.name, l.address);
+        let kind = if a.is_ipv6() { "AAAA" } else { "A" };
+        writeln!(s, "    local-data: \"{n}. IN {kind} {a}\"").unwrap();
+        if l.reverse && dns.domain.is_some() {
+            writeln!(s, "    local-data-ptr: \"{a} {n}.\"").unwrap();
         }
     }
     s.push_str(
