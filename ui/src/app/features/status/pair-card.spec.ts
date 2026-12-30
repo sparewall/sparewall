@@ -22,6 +22,7 @@ const sync = (over: Partial<SyncState> = {}): SyncState => ({
   image: null,
   peer_image: null,
   peer_version: null,
+  peer_health: 'ok',
   sync_public_key: null,
   last_error: null,
   last_apply_ms: null,
@@ -132,6 +133,28 @@ describe('PairCard (#313)', () => {
     expect(asked()).toContain('fw2 takes the gateway addresses');
     expect(calls).toEqual([['org.sparewall.Cluster.Failover', { to: 'fw2' }]]);
     expect(el.textContent).toContain('fw2 holds the gateway addresses');
+  });
+
+  it('hands over to a degraded peer only after saying so (#569)', async () => {
+    const { el, calls, click, asked } = await render(sync({ peer_health: 'degraded' }));
+    expect(el.textContent).toContain("fw2's health is degraded");
+    await click('Hand the gateway to fw2');
+    expect(asked()).toContain("fw2's health is degraded");
+    expect(calls).toEqual([
+      ['org.sparewall.Cluster.Failover', { to: 'fw2', allow_degraded: true }],
+    ]);
+  });
+
+  it('disables failover to a peer that failed, or cannot say yet', async () => {
+    for (const [peer_health, why] of [
+      ['failed', "fw2's health is failed."],
+      [null, "fw2 can't say yet"],
+    ] as const) {
+      const { el, button } = await render(sync({ peer_health }));
+      expect(button('Hand the gateway')!.disabled).toBe(true);
+      expect(el.textContent).toContain(why);
+      TestBed.resetTestingModule();
+    }
   });
 
   it('disables failover on a held pair, saying so', async () => {

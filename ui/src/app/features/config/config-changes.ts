@@ -5,6 +5,7 @@ import { firstValueFrom } from 'rxjs';
 
 import { ApiClient, CallFailed } from '../../api/api-client';
 import { Reply, Schemas } from '../../api/api.model';
+import { PeerDown } from '../../shared/peer-down';
 import { ReviewChange, ReviewData } from './review-change';
 
 type Document = Schemas['Document'];
@@ -48,16 +49,17 @@ export class ConfigChanges {
   private readonly api = inject(ApiClient);
   private readonly dialog = inject(MatDialog);
   private readonly snack = inject(MatSnackBar);
+  private readonly peerDown = inject(PeerDown);
 
   /**
-   * `applying` is called once the review is accepted, just before the
-   * apply. With `canShow`, each warning with a place links to it: the
+   * `applying` is called with true once the review is accepted, just
+   * before the apply, and with false if the node refuses it. With `canShow`, each warning with a place links to it: the
    * review ends with that place, for the editor to show.
    */
   async review(
     draft: Document,
     base: number,
-    applying?: () => void,
+    applying?: (now: boolean) => void,
     canShow = false,
   ): Promise<Outcome> {
     let warnings: WarningPlace[] = [];
@@ -86,12 +88,21 @@ export class ConfigChanges {
         };
       }
       const confirmSeconds = closed;
-      applying?.();
-      const r = await this.api.call('org.sparewall.Firewall.Apply', {
-        config: draft,
-        base,
-        confirm_seconds: confirmSeconds,
+      const r = await this.peerDown.ask(async (alone) => {
+        applying?.(true);
+        try {
+          return await this.api.call('org.sparewall.Firewall.Apply', {
+            config: draft,
+            base,
+            confirm_seconds: confirmSeconds,
+            ...alone,
+          });
+        } catch (e) {
+          applying?.(false);
+          throw e;
+        }
       });
+      if (!r) return { applied: false, problems: [], issues: [], warnings: kept };
       this.snack.open(
         r.confirm_seconds
           ? `Generation ${r.generation.id} applied: confirm it within ${r.confirm_seconds} s, or it reverts.`

@@ -168,6 +168,13 @@ pub async fn plan(
     })
 }
 
+/// The peer's health as the gates read it (#452): without the degraded
+/// checks that don't bear on holding the addresses. An older peer sends
+/// only its overall health.
+pub fn fitness(h: &sparewall_api::HelloReply) -> Option<&str> {
+    h.gate_health.as_deref().or(h.health.as_deref())
+}
+
 /// Check that the peer is fit to take the addresses: the backup, healthy,
 /// running this node's configuration. The same as becoming eligible to be
 /// master, which health `ok` includes (every required link up).
@@ -185,10 +192,7 @@ async fn gate<P: UpgradePeer>(
             h.role.as_deref().unwrap_or("of unknown VRRP state")
         ));
     }
-    // As the gates read health (#452): without the degraded checks that
-    // don't bear on holding the addresses. An older peer sends only its
-    // overall health.
-    match h.gate_health.as_deref().or(h.health.as_deref()) {
+    match fitness(&h) {
         Some("ok") => {}
         // Only when asked (#432): degraded is working, and the check that
         // degrades it (a stale blocklist, say) may not bear on holding the

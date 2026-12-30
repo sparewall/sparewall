@@ -136,16 +136,16 @@ describe('leaving the editor', () => {
     page.edited({ ...doc(1).config, note: 2 });
     expect(page.hasUnappliedChanges()).toBe(true);
 
-    let applying!: () => void;
+    let applying!: (now: boolean) => void;
     let finish!: (o: unknown) => void;
-    t.review.mockImplementation((_d: unknown, _b: number, onApplying: () => void) => {
+    t.review.mockImplementation((_d: unknown, _b: number, onApplying: (now: boolean) => void) => {
       applying = onApplying;
       return new Promise((r) => (finish = r));
     });
     const reviewing = page.review();
     // The dry run and the review dialog are under way: still guarded.
     expect(page.hasUnappliedChanges()).toBe(true);
-    applying();
+    applying(true);
     expect(page.hasUnappliedChanges()).toBe(false);
     finish({ applied: false, problems: ['refused'], issues: [] });
     await reviewing;

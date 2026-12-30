@@ -119,7 +119,7 @@ export abstract class DraftPage implements HoldsEdits {
       const r = await this.changes.review(
         draft,
         base,
-        () => (this.applying = true),
+        (now) => (this.applying = now),
         this.showsPlaces,
       );
       if (r.applied) await this.router.navigate(['/status']);

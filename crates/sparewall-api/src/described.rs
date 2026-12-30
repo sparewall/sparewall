@@ -422,6 +422,15 @@ fn status() -> Vec<(&'static str, Value)> {
                         or_null(string("The peer's Sparewall version.")),
                     ),
                     (
+                        "peer_health",
+                        or_null(string(
+                            "The peer's health as a failover to it counts it, `ok`, `degraded` or \
+                             `failed`: without the checks that don't bear on holding the gateway \
+                             addresses. Null while the peer doesn't answer or can't say yet. \
+                             Absent from nodes older than 0.15.0.",
+                        )),
+                    ),
+                    (
                         "sync_public_key",
                         or_null(string("This node's WireGuard key for the sync tunnel.")),
                     ),

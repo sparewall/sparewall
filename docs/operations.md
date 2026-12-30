@@ -344,7 +344,7 @@ it.
 People open `https://<node>/` and sign in as one of the users above.
 The UI has these pages:
 
-- **Status:** the node's status and health, updated as they change. Checks that need attention come first, the failed ones before the degraded, and the passing ones are folded below. A check that stays degraded until someone has seen it (`selinux`, and `upgrade` after a failed scheduled upgrade) has an Acknowledge button for admins, as `sparewall health ack` does: it shows what is acknowledged, and records who did. It applies to the node serving the page. A Backups card shows the schedule, the repository and the last run (the `backup` check), with a link to the backup's logs when it failed; an admin can back up now and see the bundle, its digest, the snapshot and the secrets sealed in it. Restoring stays on the console (`sparewall restore`). The Logs page takes a unit (`/logs?unit=sparewall-backup.service`). On a pair, a Pair card shows both nodes' generations and the sync state. An operator can hand the gateway to the peer from the master, as `sparewall failover` does: offered while the pair is in sync and the peer reachable, and otherwise saying why not. When the pair has diverged, an operator can end it by keeping either node's configuration, as `sparewall sync` does.
+- **Status:** the node's status and health, updated as they change. Checks that need attention come first, the failed ones before the degraded, and the passing ones are folded below. A check that stays degraded until someone has seen it (`selinux`, and `upgrade` after a failed scheduled upgrade) has an Acknowledge button for admins, as `sparewall health ack` does: it shows what is acknowledged, and records who did. It applies to the node serving the page. A Backups card shows the schedule, the repository and the last run (the `backup` check), with a link to the backup's logs when it failed; an admin can back up now and see the bundle, its digest, the snapshot and the secrets sealed in it. Restoring stays on the console (`sparewall restore`). The Logs page takes a unit (`/logs?unit=sparewall-backup.service`). On a pair, a Pair card shows both nodes' generations and the sync state. An operator can hand the gateway to the peer from the master, as `sparewall failover` does: offered while the pair is in sync and the peer reachable, and otherwise saying why not. To a peer whose health is degraded it asks first, and then does as `--allow-degraded`. When the pair has diverged, an operator can end it by keeping either node's configuration, as `sparewall sync` does.
 - **History:** the generations, from which an operator can roll back. Any generation, and on the Configuration page the running one, can be exported as YAML or JSON: the file `sparewall export` writes, byte for byte, named `sparewall-<node>-gen<N>.yaml` (or `.json`), with secrets by reference only.
 - **Configuration:** a form built from the document's schema. It shows
   one section at a time (`/config/<section>`, so a section can be
@@ -356,6 +356,9 @@ The UI has these pages:
     the change touches, and any warnings.
   - The operator then applies the change, with a window to confirm it
     in: two minutes unless changed.
+  - On a pair whose other node can't be reached, it asks whether to
+    change this node alone, as `--allow-diverge` does. A rollback from
+    the History page asks the same.
 - **Zone policy:** every pair of zones as a matrix, from each row to
   each column.
   - Each cell shows the pair's action, NAT, logging and number of
