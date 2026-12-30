@@ -103,6 +103,8 @@ jobs:
         run: tests/ci/verified-boot.sh
       - name: Homebrew formula
         run: tests/ci/homebrew-formula.sh
+      - name: macOS retries
+        run: tests/ci/retry-macos.sh
       - name: Image SBOM additions
         run: tests/ci/sbom-source-builds.sh
 

@@ -104,6 +104,12 @@ tag, and on a pull request that changes the packaging (#468).
 A failed suite stops at step 3 with no release. Delete the tag, fix
 `main`, and tag again.
 
+GitHub often has no macOS runner, and cancels the macOS CLI job after 15
+minutes. That isn't a failed suite. Once the rest of the run has ended,
+the **Retry macOS** workflow runs the job again, up to three times (after
+20, 40 and 60 minutes), and on a tag the release assets after it. If it
+still found none, run the job again by hand later.
+
 ## The signing key
 
 One cosign key, ECDSA P-256, signs the OS and provider images and each

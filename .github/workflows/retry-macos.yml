@@ -1,0 +1,36 @@
+name: Retry macOS
+
+# Run the image workflow's macOS job again when GitHub had no runner for
+# it, which it has often. GitHub has no retries of its own, and a run can
+# only be run again once all of it has ended.
+#
+# This runs from main, for tags too. It gets nothing from the run but its
+# number, and checks out main.
+
+on:
+  workflow_run:
+    workflows: [Image]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    name: retry
+    # A pull request that can change the CLI is built by ci.yml.
+    if: github.event.workflow_run.event != 'pull_request' && github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 75 # the third wait is an hour
+    permissions:
+      contents: read
+      actions: write # run the job again
+      checks: read # why it was cancelled
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Retry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: .github/retry-macos.sh "$RUN" "$ATTEMPT"
