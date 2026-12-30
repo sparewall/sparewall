@@ -79,7 +79,7 @@
     }
     @if (schema() && uischema() && draft()) {
       <jsonforms
-        [data]="draft()"
+        [data]="toForm(draft())"
         [schema]="schema()!"
         [uischema]="uischema()!"
         [renderers]="renderers"

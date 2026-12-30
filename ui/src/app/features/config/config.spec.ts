@@ -57,7 +57,7 @@ async function render(outcome: Outcome, config: typeof doc = doc) {
   await page.review();
   await fixture.whenStable();
   fixture.detectChanges();
-  return { el: fixture.nativeElement as HTMLElement, review, navigate };
+  return { el: fixture.nativeElement as HTMLElement, review, navigate, page };
 }
 
 describe('Config', () => {
@@ -104,6 +104,39 @@ describe('Config', () => {
     );
     expect(el.querySelector('[data-entry="users.lab"] .faulty')).not.toBeNull();
     expect(el.querySelector('[data-entry=users] .faulty')).toBeNull();
+  });
+
+  it('shows and changes an entry with dots in its name (#641)', async () => {
+    const withDots = {
+      networks: {
+        ...structuredClone(doc.networks),
+        'lab.example.org': { port: 'uplink', role: 'inside', mtu: 1400 },
+      },
+    } as typeof doc;
+    const { el, review, page } = await render(
+      {
+        applied: false,
+        problems: ['refused'],
+        issues: [{ pointer: '/networks/lab.example.org/mtu', message: 'must be 576-9216' }],
+      },
+      withDots,
+    );
+    const lab = el.querySelector('[data-entry="lab.example.org"]')!;
+    expect(lab.querySelector('mat-panel-title')!.textContent).toContain('lab.example.org');
+    expect(lab.textContent).toContain('must be 576-9216');
+    const mtu = [...lab.querySelectorAll('mat-form-field')]
+      .find((f) => f.querySelector('mat-label')?.textContent?.trim() === 'MTU')!
+      .querySelector('input')!;
+    expect(mtu.value).toBe('1,400');
+    mtu.value = '1300';
+    mtu.dispatchEvent(new Event('input'));
+    // JSON Forms gathers keystrokes for a moment.
+    await new Promise((r) => setTimeout(r, 400));
+    await page.review();
+    const sent = structuredClone(withDots) as { networks: Record<string, { mtu?: number }> };
+    sent.networks['users'].mtu = 100;
+    sent.networks['lab.example.org'].mtu = 1300;
+    expect(review.mock.lastCall![0]).toEqual(sent);
   });
 
   it('marks nothing for reasons with no place in the document', async () => {

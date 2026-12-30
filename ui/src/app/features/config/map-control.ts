@@ -21,6 +21,7 @@ import { ConfirmData, ConfirmDialog } from '../../shared/confirm-dialog';
 import { WARNING_KEYWORD } from './warning-fields';
 import { NameData, NameDialog } from '../../shared/name-dialog';
 import { FIXED, isMap } from './form-schema';
+import { formName, realName } from './form-names';
 import { objectLayout } from './layout';
 
 /**
@@ -38,7 +39,9 @@ import { objectLayout } from './layout';
 export class MapControl extends JsonFormsControl {
   private readonly cd = inject(ChangeDetectorRef);
   private readonly dialog = inject(MatDialog);
+  /** The entries' names as the form has them (`form-names.ts`). */
   protected names: string[] = [];
+  protected readonly realName = realName;
   /** Every key, entries or not: a new name must not take one. */
   private taken: string[] = [];
   protected entrySchema: JsonSchema7 = {};
@@ -108,7 +111,7 @@ export class MapControl extends JsonFormsControl {
   }
 
   protected async rename(from: string): Promise<void> {
-    const to = await this.askName(`Rename ${from}`, from);
+    const to = await this.askName(`Rename ${realName(from)}`, from);
     if (!to || to === from) return;
     // Keep the order: the new name takes the old one's place.
     this.update((m) =>
@@ -121,7 +124,7 @@ export class MapControl extends JsonFormsControl {
       this.dialog
         .open<ConfirmDialog, ConfirmData, boolean>(ConfirmDialog, {
           data: {
-            title: `Remove ${name}?`,
+            title: `Remove ${realName(name)}?`,
             text: 'It goes when the change is applied; until then, Discard changes brings it back.',
             action: 'Remove',
           },
@@ -135,15 +138,16 @@ export class MapControl extends JsonFormsControl {
     });
   }
 
-  private askName(title: string, name: string): Promise<string | undefined> {
-    return firstValueFrom(
+  private async askName(title: string, name: string): Promise<string | undefined> {
+    const answer = await firstValueFrom(
       this.dialog
         .open<NameDialog, NameData, string>(NameDialog, {
-          data: { title, name, taken: this.taken },
+          data: { title, name: realName(name), taken: this.taken.map(realName) },
           width: '400px',
         })
         .afterClosed(),
     );
+    return answer && formName(answer);
   }
 }
 
