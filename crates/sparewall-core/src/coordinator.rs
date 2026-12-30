@@ -1388,9 +1388,11 @@ impl<S: System> Coordinator<S> {
     /// Discard generation `id`, which waits for confirmation, and return
     /// the one it reverts to. Changes nothing when `id` isn't waiting (any
     /// more), where [`Self::rollback`] would go back from the active
-    /// generation.
+    /// generation. Once its window has closed, [`Self::tick`] reverts it,
+    /// and rejects it if it's the peer's.
     pub fn discard_pending(&mut self, id: u64, author: &str) -> Result<Generation, Error> {
-        if self.store.state()?.pending.is_none_or(|p| p.id != id) {
+        let pending = self.store.state()?.pending;
+        if pending.is_none_or(|p| p.id != id || window_closed(&p)) {
             return Err(Error::NotPending(id));
         }
         self.rollback(None, author)

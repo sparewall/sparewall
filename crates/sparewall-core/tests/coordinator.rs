@@ -394,6 +394,16 @@ fn discard_pending_only_discards_that_change() {
     let mut t = pending();
     assert_eq!(t.c.tick(i64::MAX).unwrap(), Some(2));
     refused(&mut t, 3);
+
+    // Its time is up, and the tick that reverts it hasn't come yet.
+    let mut t = setup();
+    t.c.apply(example(), &opts(0, None)).unwrap();
+    let mut v = example();
+    v["policy"]["wan->self"]["action"] = json!("reject");
+    t.c.apply(v, &opts(1, Some(1))).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(t.c.state().unwrap().pending.is_some());
+    refused(&mut t, 2);
 }
 
 #[test]
@@ -3399,6 +3409,25 @@ fn a_late_peer_confirmation_is_refused() {
     assert_eq!(b.c.state().unwrap().pending.map(|p| p.id), Some(2));
     fail_at(&mut b, "services", None, false);
     assert_eq!(b.c.tick(deadline + 1).unwrap(), Some(1));
+}
+
+/// Nor does discarding it then (#558): the next tick finishes the revert,
+/// and rejects the peer's change so that it isn't pushed again.
+#[test]
+fn a_late_discard_leaves_the_revert_to_the_tick() {
+    let (_a, mut b, g2, v2) = peers_with_change();
+    b.c.receive(&g2, v2.clone(), PeerGate::PeerConfirms)
+        .unwrap();
+    let deadline = b.c.state().unwrap().pending.unwrap().deadline;
+    fail_at(&mut b, "services", Some("injected".into()), false);
+    assert!(b.c.tick(deadline).is_err());
+    fail_at(&mut b, "services", None, false);
+    let r = b.c.discard_pending(2, "admin");
+    assert!(matches!(r, Err(Error::NotPending(2))), "{r:?}");
+    assert!(b.c.state().unwrap().pending.is_some_and(|p| p.reverting));
+    assert_eq!(b.c.tick(deadline + 1).unwrap(), Some(1));
+    assert!(b.c.state().unwrap().rejected.is_some());
+    assert!(b.c.receive(&g2, v2, PeerGate::PeerConfirms).is_err());
 }
 
 /// #14: a failed revert of an expired change is retried on every tick:

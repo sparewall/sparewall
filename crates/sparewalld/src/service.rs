@@ -660,7 +660,7 @@ where
         }
         if let Some(p) = pending {
             let author = fw.author(&mut caller).await;
-            // It never left this node, so it needs no peer.
+            // Discarding it makes no new generation for the peer to take.
             let g = with_core(&fw.core, &fw.events, move |c| {
                 c.discard_pending(p.max(0) as u64, &author)
             })
