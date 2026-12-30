@@ -37,16 +37,25 @@ method refuses `?more=true` with a 400.
 
 ## What a later release may add
 
-Within 1.x, a call keeps its parameters and its reply keeps its fields,
-but a release may add to both. So ignore a reply field you don't know;
-the description leaves replies open for that. Parameters are closed: a
-node refuses one it doesn't know.
+Within 1.x, a call keeps its parameters and its role, and its reply keeps
+its fields, but a release may add to both. So ignore a reply field you
+don't know; the description leaves replies open for that. Parameters are
+closed: a node refuses one it doesn't know, so check the node's version
+before sending one that a later release added. The design has
+[everything 1.x promises](../design.md#what-1x-promises).
 
 - **`Status`:** `Status.Sync`, `Status.Health` and the others describe
   its parts.
 - **Events:** `Subscribe` sends objects with a `type`, described as
   `Event.<type>`. Skip a type you don't know. The events said to be for
   diagnosis may change in any release.
+- **Documents** (`GetConfig`, `Export`): a later release may add fields,
+  and new forms of a value: a field that takes text may later take a
+  list or a map too.
+- **Errors:** a call may answer with an error it didn't before. Over
+  HTTP, keep the status even if the body doesn't decode, and go by it
+  for an error you don't know. Over Varlink, treat one you don't know as
+  a failed call.
 - **Words:** a field that lists its values, such as a check's `level`,
   may gain one. Messages, details and errors in words are for people, and
   may change in any release.
@@ -97,7 +106,7 @@ reply does the same for its `warnings`. Nodes before 0.8.0 send no
 - **Neither:** both are null for a problem with no place in the
   document, such as a dry run's failure or a refused password.
 
-Both forms are part of the API that 1.0 freezes.
+Both forms stay as they are through 1.x.
 
 | Status | Errors |
 | --- | --- |

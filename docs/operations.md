@@ -41,7 +41,8 @@ discards it, with or without the peer, since a node pushes its own changes
 only once they are confirmed. Over the API, `Rollback` with `pending` set to
 that generation's number discards it only if it still waits, and otherwise
 changes nothing and says `NotPending`. The web UI's "Revert now" and
-answering no to the CLI's "Keep it?" do that.
+answering no to the CLI's "Keep it?" do that. Releases up to 0.14.2 ignore
+`pending`, and may go back a generation instead.
 
 ### A generation the node cannot read
 
@@ -1313,6 +1314,21 @@ are read again on each of the node's events, and every 30 seconds while
 the page is visible. If the node stops answering, the page says "Health
 not known" and when the last answer came, and keeps showing the rest as
 it was then.
+
+### Metrics to rely on
+
+Within 1.x, a metric keeps its name, its labels and its unit, and a release may add metrics and label values. The `rule` label of `sparewall_rule_packets_total` and `sparewall_rule_bytes_total` keeps these forms, built from the names in your document. The counters say how many times the firewall's rules matched, not how many connections or queries there were, and a packet that two rules of the same name match counts twice, as a port forward's first packet can:
+
+| `rule` | Counts matches of |
+| --- | --- |
+| `rule:<from>-><to>:<name>` | A policy's rule |
+| `default:<from>-><to>` | A policy's `action`, when no rule decided |
+| `raw:<name>` | A `raw` statement with a counter |
+| `forward:<name>` | A port forward |
+| `blocklist:<name>:<direction>` | A blocklist's drops |
+| `dns-intercept:<network>` | The rules that send DNS to the resolver the site chose |
+
+Of `sparewall_set_elements`, the `set` named after an object of yours is kept. Other rules and sets are Sparewall's own (`infra:…`, `service:…`, or one of these forms with more after it), and may change in any release.
 
 ### What health verifies
 
