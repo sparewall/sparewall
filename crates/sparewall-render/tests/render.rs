@@ -2588,9 +2588,14 @@ fn private_addresses_in_public_answers() {
         serde_json::json!({
             "forward-zone": [
                 {"name": "\"corp.example.\"", "forward-addr": "10.20.0.53"},
-                {"name": ".", "forward-addr": "9.9.9.9"},
+                {"name": " \"office.example.\" ", "forward-addr": "10.20.0.53"},
+                {"name": " \".\" ", "forward-addr": "9.9.9.9"},
             ],
-            "stub-zone": [{"name": "lab.example", "stub-addr": "10.20.0.54"}],
+            "stub-zone": [
+                {"name": "lab.example", "stub-addr": "10.20.0.54"},
+                {"name": " \"test.example.\" ", "stub-addr": "10.20.0.54"},
+                {"name": " \".\" ", "stub-addr": "10.20.0.54"},
+            ],
         }),
     );
     for p in ["10.0.0.0/8", "192.168.0.0/16", "fc00::/7", "::ffff:0:0/96"] {
@@ -2603,6 +2608,8 @@ fn private_addresses_in_public_answers() {
         [
             "\"corp.example\"",
             "\"lab.example\"",
+            "\"office.example\"",
+            "\"test.example\"",
             "\"vpn.example.org\"",
             "\"lan.example\""
         ]

@@ -4019,6 +4019,11 @@ fn private_answers_from_dns() {
     let to = |a: &str| json!({"forwarders": [a]});
     assert!(warned(&with(to("10.20.0.53")), inside));
     assert!(!warned(&with(to("9.9.9.9")), inside));
+    let tls = json!({"tls_forwarders": {"own": {"addresses": ["10.20.0.53"], "name": "dns.corp.example"}}});
+    assert!(warned(&with(tls), inside));
+    let mut off = to("10.20.0.53");
+    off["enabled"] = json!(false);
+    assert!(!warned(&with(off), inside));
     for more in [
         json!({"private_names": ["corp"]}),
         json!({"block_private_answers": true}),

@@ -638,6 +638,15 @@ If `dns.forwarders` or `dns.tls_forwarders` is a server of your own that knows i
 sparewall set dns.block_private_answers=false
 ```
 
+**Before an upgrade from 0.14 or older:** these settings are new in 0.15.0, and a pair takes them only once both nodes run it. If names of yours would stop resolving in between, list them first in a way that older releases read too, then move them to `dns.private_names` after the upgrade:
+
+```yaml
+provider_options:
+  unbound:
+    server:
+      private-domain: ['"vpn.example.org"']
+```
+
 ## DNS interception
 
 A network's DHCP tells clients which resolver to use, but a client can ignore it and ask any server, for example `8.8.8.8`. With `dns.intercept`, the firewall answers instead, or sends the query to a resolver you choose, whichever server the client asked:
