@@ -34,8 +34,8 @@ export class PeerDown {
       const data: ConfirmData = {
         title: `${peer} can't be reached. Change this node only?`,
         text:
-          `${peer} keeps its current configuration until this node reaches it again, and then takes this one. ` +
-          `But if its configuration is changed before that, the pair has diverged, and you choose on the Status page which node's to keep. ` +
+          `${peer} keeps its current configuration for now. Once this change is confirmed and ${peer} can be reached, it normally catches up by itself. ` +
+          `If the pair has diverged instead, choose on the Status page which node's configuration to keep. ` +
           `A change to the sync link itself has to be made on ${peer} too.`,
         action: 'Change this node only',
       };
