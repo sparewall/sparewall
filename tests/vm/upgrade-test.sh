@@ -97,7 +97,9 @@ boot "${FW1[@]}"
 [ "$MODE" = single ] || boot "${FW2[@]}"
 for n in $NODES; do
     wait_for 900 "$n SSH" at "$n" true
-    version_is "$n" "$FROM" || fail "$n runs $(at "$n" 'sparewall --version'), not $FROM"
+    # More than once: a connection can still fail just after the first one
+    # worked, while the node finishes booting.
+    wait_for 60 "$n on $FROM" version_is "$n" "$FROM"
 done
 FROM_READS=$(at fw1 'sparewall schema show' | jq -r '."$id"' | sed -n 's|.*/v\([0-9]*\)\.json$|\1|p')
 
