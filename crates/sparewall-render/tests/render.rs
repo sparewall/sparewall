@@ -2565,6 +2565,40 @@ fn a_change_of_listeners_restarts_the_resolver() {
     assert_ne!(key, opts);
 }
 
+/// IPv6, several addresses and aliases in `dns.records` (#563): an alias
+/// is answered with addresses, and only its target has a reverse record.
+#[test]
+fn dns_records_of_every_kind() {
+    let conf = |domain: Option<&str>| {
+        let doc = patched(
+            &example("standalone.yaml"),
+            serde_json::json!({"dns": {"domain": domain, "records": {
+                "web": ["192.0.2.21", "2001:db8::21"],
+                "www": {"alias": "web"},
+            }}}),
+        );
+        render(&doc, "fw1").unwrap().files["dns/unbound.conf"].clone()
+    };
+    let c = conf(Some("lan.example"));
+    for want in [
+        "    local-data: \"web.lan.example. IN A 192.0.2.21\"\n",
+        "    local-data-ptr: \"192.0.2.21 web.lan.example.\"\n",
+        "    local-data: \"web.lan.example. IN AAAA 2001:db8::21\"\n",
+        "    local-data-ptr: \"2001:db8::21 web.lan.example.\"\n",
+        "    local-data: \"www.lan.example. IN A 192.0.2.21\"\n",
+        "    local-data: \"www.lan.example. IN AAAA 2001:db8::21\"\n",
+    ] {
+        assert!(c.contains(want), "missing {want}{c}");
+    }
+    assert!(!c.contains("192.0.2.21 www"), "{c}");
+    let c = conf(None);
+    assert!(
+        c.contains("    local-data: \"www. IN AAAA 2001:db8::21\"\n"),
+        "{c}"
+    );
+    assert!(!c.contains("local-data-ptr"), "{c}");
+}
+
 /// #561: in a pair, DHCP can hand out the nodes' own addresses as
 /// resolvers. Each node then listens on its own beside the gateway
 /// address, and interception leaves queries to it alone, as a standby

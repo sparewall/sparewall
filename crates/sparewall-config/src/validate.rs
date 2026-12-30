@@ -2295,6 +2295,68 @@ impl Validator<'_> {
         }
     }
 
+    /// `dns.records` beyond one address a name (#563).
+    fn dns_records(&mut self, d: &crate::model::Dns) {
+        use crate::local_names::{full, reservations};
+        let domain = d.domain.as_deref();
+        let key = |n: &str| full(n, domain).to_ascii_lowercase();
+        let reserved: BTreeSet<String> = reservations(self.doc).map(|(n, _)| key(n)).collect();
+        let mut by_name: BTreeMap<String, Vec<(&String, &DnsRecord)>> = BTreeMap::new();
+        for (n, r) in &d.records {
+            by_name.entry(key(n)).or_default().push((n, r));
+        }
+        for (n, r) in &d.records {
+            let p = format!("dns.records.{}", seg(n));
+            match r {
+                DnsRecord::Address(_) => {}
+                DnsRecord::Addresses(a) => {
+                    if a.is_empty() {
+                        self.err(p.clone(), "lists no addresses");
+                    }
+                    let mut seen = BTreeSet::new();
+                    for (i, x) in a.iter().enumerate() {
+                        if !seen.insert(x) {
+                            self.err(format!("{p}[{i}]"), format!("{x} is listed twice"));
+                        }
+                    }
+                }
+                DnsRecord::Alias(a) => {
+                    let at = format!("{p}.alias");
+                    let to = &a.alias;
+                    if domain.is_some() && reserved.contains(&key(n)) {
+                        self.err(p.clone(), format!("{n} is also a DHCP reservation's name"));
+                    }
+                    if let Some((m, _)) = by_name[&key(n)].iter().find(|(m, _)| *m != n) {
+                        self.err(p.clone(), format!("{m} in dns.records is the same name"));
+                    }
+                    if key(to) == key(n) {
+                        self.err(at, "an alias of itself");
+                    } else if let Some((_, t)) = by_name.get(&key(to)).map(|v| v[0]) {
+                        if let DnsRecord::Alias(t) = t {
+                            self.err(
+                                at,
+                                format!(
+                                    "{to} is an alias too: name what it stands for, {}",
+                                    t.alias
+                                ),
+                            );
+                        }
+                    } else if !reserved.contains(&key(to)) {
+                        self.err(
+                            at,
+                            format!("no name {to:?} in dns.records or the DHCP reservations"),
+                        );
+                    } else if domain.is_none() {
+                        self.err(
+                            at,
+                            format!("{to} is a DHCP reservation, whose name resolves only with a dns.domain"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// `dns.tls_forwarders` and `dns.tls_ca` (#356).
     fn dns_tls(&mut self, d: &Dns) {
         if !d.tls_forwarders.is_empty() && !d.forwarders.is_empty() {
@@ -2734,6 +2796,7 @@ impl Validator<'_> {
                 })
         };
         self.dns_tls(d);
+        self.dns_records(d);
         for (f, x) in &d.filters {
             let p = format!("dns.filters.{}", seg(f));
             if f.is_empty()

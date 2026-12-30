@@ -949,10 +949,9 @@
           },
           "records": {
             "additionalProperties": {
-              "format": "ipv4",
-              "type": "string"
+              "$ref": "#/components/schemas/Document.DnsRecord"
             },
-            "description": "Extra local A records, name to address.",
+            "description": "Extra local names: each an address, a list of them (IPv4 or IPv6),\nor `{ alias: <name> }`, answered with that name's addresses.",
             "type": "object"
           },
           "tls_ca": {
@@ -974,6 +973,19 @@
         },
         "required": [
           "enabled"
+        ],
+        "type": "object"
+      },
+      "Document.DnsAlias": {
+        "properties": {
+          "alias": {
+            "description": "Another name in `dns.records`, or a DHCP reservation's.",
+            "type": "string",
+            "x-since": 14
+          }
+        },
+        "required": [
+          "alias"
         ],
         "type": "object"
       },
@@ -1041,6 +1053,27 @@
           }
         },
         "type": "object"
+      },
+      "Document.DnsRecord": {
+        "anyOf": [
+          {
+            "format": "ip",
+            "type": "string"
+          },
+          {
+            "items": {
+              "format": "ip",
+              "type": "string",
+              "x-since": 14
+            },
+            "type": "array"
+          },
+          {
+            "$ref": "#/components/schemas/Document.DnsAlias"
+          }
+        ],
+        "description": "What a name in `dns.records` answers with. Anything but one IPv4\naddress needs schema revision 14 (#563).",
+        "x-since-ipv6": 14
       },
       "Document.DnsTlsForwarder": {
         "description": "A resolver forwarded to over TLS (`dns.tls_forwarders.<name>`, #356).",
@@ -7424,7 +7457,7 @@
     },
     "/call/org.sparewall.Firewall.Rollback": {
       "post": {
-        "description": "Return to generation `id` (default: the one before the active one) as a new generation; an unconfirmed change is discarded instead.",
+        "description": "Return to generation `id` (default: the one before the active one) as a new generation; an unconfirmed change is discarded instead. With `pending`, only discard that unconfirmed generation: NotPending, and nothing changes, if it isn't waiting for confirmation any more. `id` can't be given with it.",
         "operationId": "Firewall.Rollback",
         "requestBody": {
           "content": {
@@ -7439,6 +7472,13 @@
                     ]
                   },
                   "id": {
+                    "format": "int64",
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "pending": {
                     "format": "int64",
                     "type": [
                       "integer",

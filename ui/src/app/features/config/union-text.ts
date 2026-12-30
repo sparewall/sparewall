@@ -27,21 +27,29 @@ export function parseMatch(text: string): Match | undefined {
   return items.length === 1 ? item(items[0]) : items.map(item);
 }
 
+/** Roughly an IPv4 or IPv6 address: the node says whether it is one. */
+const isAddress = (t: unknown): boolean =>
+  typeof t === 'string' && (/^\d+(\.\d+){3}$/.test(t) || /^[\da-f.]*:[\da-f.:]*$/i.test(t));
+
 /** A value of another union (a policy's `nat`, a raw statement's `at`) as text. */
 export function formatUnion(v: unknown): string {
   if (v === undefined || v === null) return '';
+  if (Array.isArray(v) && v.length > 1 && v.every(isAddress)) return v.join(', ');
   return typeof v === 'string' ? v : JSON.stringify(v);
 }
 
 /**
  * Text as such a value: JSON for an object, a list, a number or a quoted
- * string, and plain text as a string (`masquerade`, or an address, as a
- * network's `gateway`). Empty text leaves it out.
+ * string, a list for addresses with commas (a name in `dns.records`), and
+ * plain text as a string (`masquerade`, or an address, as a network's
+ * `gateway`). Empty text leaves it out.
  */
 export function parseUnion(text: string): { value: unknown } | { error: string } {
   const t = text.trim();
   if (t === '') return { value: undefined };
-  if (/^\d+(\.\d+){3}$/.test(t)) return { value: t };
+  if (isAddress(t)) return { value: t };
+  const list = t.split(',').map((a) => a.trim());
+  if (list.length > 1 && list.every(isAddress)) return { value: list };
   if (/^[[{"\d-]/.test(t) || t === 'true' || t === 'false') {
     try {
       return { value: JSON.parse(t) };

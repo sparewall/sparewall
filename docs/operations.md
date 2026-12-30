@@ -37,7 +37,11 @@ generation 12" in `history`); the generation it replaced stays in history,
 so a rollback can itself be rolled back. In a pair it reaches the peer like
 any change, so it needs the peer reachable (or `--allow-diverge`). The
 exception is a change still waiting for confirmation: `rollback` just
-discards it, with or without the peer, since it was never pushed.
+discards it, with or without the peer, since a node pushes its own changes
+only once they are confirmed. Over the API, `Rollback` with `pending` set to
+that generation's number discards it only if it still waits, and otherwise
+changes nothing and says `NotPending`. The web UI's "Revert now" and
+answering no to the CLI's "Keep it?" do that.
 
 ### A generation the node cannot read
 
@@ -82,6 +86,7 @@ back to one of them keeps its configuration.
 | 11 | `cluster.sync_post_quantum` | 0.12.0 |
 | 12 | `objects.<name>.resolved`; `management.listen` | 0.13.0 |
 | 13 | `networks.<name>.gateway` as a map, a gateway per node | 0.14.0 |
+| 14 | `dns.records` with IPv6 addresses, lists and aliases | 0.15.0 |
 
 In a pair, a change, rollback included, that needs a newer revision than
 the peer reads is refused until the peer is upgraded: each node reports
@@ -594,6 +599,26 @@ dns:
   `tls_ca` is trusted for every TLS forwarder, besides the system's trust store.
 - **Not both:** `dns.forwarders` and `dns.tls_forwarders` can't be used at once, and `provider_options.unbound` may not forward the root beside them, or change which certificates they're verified against (`tls-cert-bundle`, `tls-system-cert`).
 - **IPv4 forwarders only,** as for `dns.forwarders`. DNS over HTTPS upstream isn't available: Unbound can't forward over it.
+
+## Local names
+
+`dns.records` adds names to the firewall's resolver, beside the DHCP
+reservations':
+
+```yaml
+dns:
+  enabled: true
+  domain: lan.example.com
+  records:
+    nas: 192.0.2.20                     # nas.lan.example.com
+    web: [192.0.2.21, "2001:db8::21"]   # several addresses, IPv4 or IPv6
+    www: { alias: web }                 # the same addresses as web
+    git.example.org: 192.0.2.22         # a name with a dot is used as it is
+```
+
+- **A name without a dot** is in `dns.domain`. Without a `dns.domain` it's used as it is, and reservations' names don't resolve.
+- **Reverse records:** with a `dns.domain`, each address has one, with the names that list it. An alias adds none.
+- **An alias** points to another name in `dns.records` or to a reservation's name, not to another alias or an outside name. It's answered with the target's addresses, not with a CNAME.
 
 ## DNS interception
 

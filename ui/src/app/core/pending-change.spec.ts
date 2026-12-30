@@ -2,17 +2,21 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ApiClient } from '../api/api-client';
+import { ApiClient, CallFailed } from '../api/api-client';
+import { ApiError } from '../api/api.model';
 import { NodeStatus } from './node-status';
 import { NotPending, PendingChange } from './pending-change';
+
+const refused = (error: string) =>
+  new CallFailed(409, { error, message: error, parameters: {} } as unknown as ApiError);
 
 const status = (pending: { id: number; reverts_in: number } | null) => ({ sync: { pending } });
 
 describe('PendingChange', () => {
-  // What the page last read, and what the node says when asked now.
+  // What the page last read, and what the node refuses a call with.
   const last = signal<{ reply: object; at: number } | undefined>(undefined);
-  let node: object;
-  let calls: string[];
+  let refusal: CallFailed | undefined;
+  let calls: [string, object][];
   // What the node's answers wait for.
   let held: Promise<void> | undefined;
   const reload = vi.fn();
@@ -23,17 +27,18 @@ describe('PendingChange', () => {
     held = undefined;
     reload.mockClear();
     last.set({ reply: status({ id: 12, reverts_in: 60 }), at: Date.now() });
-    node = status({ id: 12, reverts_in: 60 });
+    refusal = undefined;
     TestBed.configureTestingModule({
       providers: [
         { provide: NodeStatus, useValue: { last, reload } },
         {
           provide: ApiClient,
           useValue: {
-            call: async (m: string) => {
-              calls.push(m.split('.').pop()!);
+            call: async (m: string, parameters: object) => {
+              calls.push([m.split('.').pop()!, parameters]);
               await held;
-              return node;
+              if (refusal) throw refusal;
+              return {};
             },
           },
         },
@@ -64,20 +69,22 @@ describe('PendingChange', () => {
   it('reverts the change it shows', async () => {
     const p = TestBed.inject(PendingChange);
     await p.revert();
-    expect(calls).toEqual(['Status', 'Rollback']);
+    expect(calls).toEqual([['Rollback', { pending: 12 }]]);
     expect(reload).toHaveBeenCalled();
   });
 
-  it.each([
-    ['none is pending', null],
-    ['another is pending', { id: 14, reverts_in: 60 }],
-    ['its time is just up', { id: 12, reverts_in: 0 }],
-  ])('rolls nothing back when %s on the node now', async (_, pending) => {
+  it('says so when the node has nothing to revert any more', async () => {
     const p = TestBed.inject(PendingChange);
-    node = status(pending);
+    refusal = refused('org.sparewall.Firewall.NotPending');
     await expect(p.revert()).rejects.toThrow(NotPending);
-    expect(calls).toEqual(['Status']);
     expect(reload).toHaveBeenCalled();
+    expect(p.busy()).toBe(false);
+  });
+
+  it('passes on any other refusal', async () => {
+    const p = TestBed.inject(PendingChange);
+    refusal = refused('org.sparewall.Firewall.PermissionDenied');
+    await expect(p.revert()).rejects.toBe(refusal);
   });
 
   it.each(['confirm', 'revert'] as const)(
@@ -103,18 +110,6 @@ describe('PendingChange', () => {
     answer();
     expect(await first).toBe(true);
     expect(p.busy()).toBe(false);
-    expect(calls).toEqual(['Status', 'Rollback']);
-  });
-
-  it('rolls nothing back when the time runs out while the node is asked', async () => {
-    const p = TestBed.inject(PendingChange);
-    let answer!: () => void;
-    held = new Promise((r) => (answer = r));
-    const revert = expect(p.revert()).rejects.toThrow(NotPending);
-    vi.advanceTimersByTime(61_000);
-    answer();
-    await revert;
-    expect(calls).toEqual(['Status']);
-    expect(p.busy()).toBe(false);
+    expect(calls).toEqual([['Rollback', { pending: 12 }]]);
   });
 });

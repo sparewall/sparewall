@@ -5,7 +5,7 @@
 //! sorted and merge one entry at a time.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::{Ipv4Net, Ipv6Net};
 use schemars::JsonSchema;
@@ -21,7 +21,7 @@ use serde_json::Value;
 /// (#168). A value that earlier releases reject as not built yet says so
 /// too, with `x-since-values` (`{"syslog": 4}`) on its field, and a
 /// combination of fields does in [`crate::schema::revision`] itself.
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 /// A whole deployment: one node or an HA pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1146,9 +1146,10 @@ pub struct Dns {
     /// Local domain for reservation names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-    /// Extra local A records, name to address.
+    /// Extra local names: each an address, a list of them (IPv4 or IPv6),
+    /// or `{ alias: <name> }`, answered with that name's addresses.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub records: BTreeMap<String, Ipv4Addr>,
+    pub records: BTreeMap<String, DnsRecord>,
     /// Networks whose DNS queries go to the resolver the site chose,
     /// whatever server a client asks (#73), by network name: the
     /// firewall's own resolver there, or `to`.
@@ -1167,6 +1168,41 @@ pub struct Dns {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(extend("x-since" = 7))]
     pub dynamic: BTreeMap<String, DynamicDns>,
+}
+
+/// What a name in `dns.records` answers with. Anything but one IPv4
+/// address needs schema revision 14 (#563).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    untagged,
+    expecting = "expected an IPv4 or IPv6 address, a list of them, or { alias: <name> }"
+)]
+#[schemars(extend("x-since-ipv6" = 14))]
+pub enum DnsRecord {
+    Address(IpAddr),
+    // The revision goes on the items, the part that is new.
+    #[schemars(extend("items" = {"type": "string", "format": "ip", "x-since": 14}))]
+    Addresses(Vec<IpAddr>),
+    Alias(DnsAlias),
+}
+
+impl DnsRecord {
+    /// The addresses it names itself: none for an alias.
+    pub fn addresses(&self) -> &[IpAddr] {
+        match self {
+            DnsRecord::Address(a) => std::slice::from_ref(a),
+            DnsRecord::Addresses(a) => a,
+            DnsRecord::Alias(_) => &[],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DnsAlias {
+    /// Another name in `dns.records`, or a DHCP reservation's.
+    #[schemars(extend("x-since" = 14))]
+    pub alias: String,
 }
 
 /// An IP blocklist (`blocklists.<name>`, #379): one IPv4 or IPv6

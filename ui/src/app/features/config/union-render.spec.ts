@@ -77,6 +77,32 @@ describe('the form with unions', () => {
     expect(now()).toMatchObject({ gateway: '10.0.99.254' });
   });
 
+  it('edits a DNS name as addresses or an alias', async () => {
+    const dns = doc.properties!['dns'] as JsonSchema7;
+    const data = {
+      enabled: true,
+      records: { nas: '192.0.2.20', web: ['192.0.2.21', '2001:db8::21'], www: { alias: 'web' } },
+    };
+    const { el, now } = await render(dns, data);
+    const entry = async (name: string) => {
+      const panel = el.querySelector(`[data-entry="${name}"]`)!;
+      (panel.querySelector('mat-expansion-panel-header') as HTMLElement).click();
+      await new Promise((r) => setTimeout(r));
+      return [...panel.querySelectorAll('input')];
+    };
+    const [nas, web, www] = [await entry('nas'), await entry('web'), await entry('www')];
+    expect([nas, web, www].map((i) => i.map((x) => x.value))).toEqual([
+      ['192.0.2.20'],
+      ['192.0.2.21, 2001:db8::21'],
+      ['{"alias":"web"}'],
+    ]);
+    nas[0].value = '192.0.2.20, 2001:db8::20';
+    nas[0].dispatchEvent(new Event('change'));
+    expect(now()).toMatchObject({
+      records: { ...data.records, nas: ['192.0.2.20', '2001:db8::20'] },
+    });
+  });
+
   const rule = {
     order: 100,
     proto: 'tcp',

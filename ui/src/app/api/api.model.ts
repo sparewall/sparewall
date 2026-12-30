@@ -304,8 +304,9 @@ export interface Schemas {
     "networks"?: Array<string>;
     /** Implementation: `unbound` (the default). */
     "provider"?: string | null;
-    /** Extra local A records, name to address. */
-    "records"?: Record<string, string>;
+    /** Extra local names: each an address, a list of them (IPv4 or IPv6),
+     * or `{ alias: <name> }`, answered with that name's addresses. */
+    "records"?: Record<string, Schemas["Document.DnsRecord"]>;
     /** PEM of a CA that signs a TLS forwarder's certificate, for a private
      * resolver: trusted for every TLS forwarder, besides the system
      * trust store. */
@@ -314,6 +315,10 @@ export interface Schemas {
      * forwarder's certificate is verified against its `name`, and there
      * is no fallback to plain DNS. In place of `forwarders`. */
     "tls_forwarders"?: Record<string, Schemas["Document.DnsTlsForwarder"]>;
+  };
+  "Document.DnsAlias": {
+    /** Another name in `dns.records`, or a DHCP reservation's. */
+    "alias": string;
   };
   /** A DNS filter (`dns.filters.<name>`). */
   "Document.DnsFilter": {
@@ -343,6 +348,9 @@ export interface Schemas {
      * IPv4. */
     "to"?: string | null;
   };
+  /** What a name in `dns.records` answers with. Anything but one IPv4
+   * address needs schema revision 14 (#563). */
+  "Document.DnsRecord": string | Array<string> | Schemas["Document.DnsAlias"];
   /** A resolver forwarded to over TLS (`dns.tls_forwarders.<name>`, #356). */
   "Document.DnsTlsForwarder": {
     /** Its addresses, e.g. `9.9.9.9` and `149.112.112.112`. */
@@ -1976,11 +1984,12 @@ export interface Calls {
     role: "operator";
     streams: false;
   };
-  /** Return to generation `id` (default: the one before the active one) as a new generation; an unconfirmed change is discarded instead. */
+  /** Return to generation `id` (default: the one before the active one) as a new generation; an unconfirmed change is discarded instead. With `pending`, only discard that unconfirmed generation: NotPending, and nothing changes, if it isn't waiting for confirmation any more. `id` can't be given with it. */
   "org.sparewall.Firewall.Rollback": {
     parameters: {
       "allow_diverge"?: boolean | null;
       "id"?: number | null;
+      "pending"?: number | null;
     };
     reply: {
       "generation": Schemas["org.sparewall.Firewall.Generation"];
