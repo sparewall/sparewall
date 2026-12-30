@@ -2,14 +2,13 @@ import { Service, inject } from '@angular/core';
 import { MatDialog } from '@angular/material/dialog';
 import { firstValueFrom } from 'rxjs';
 
-import { CallFailed } from '../api/api-client';
+import { parametersOf } from '../api/api-client';
 import { ConfirmData, ConfirmDialog } from './confirm-dialog';
 
 /** The peer a change was refused for, as it can't be reached; or nothing. */
 function unreachablePeer(e: unknown): string | undefined {
-  return e instanceof CallFailed && e.reply?.error === 'org.sparewall.Firewall.PeerUnreachable'
-    ? e.reply.parameters.peer || 'The peer'
-    : undefined;
+  const down = parametersOf(e, 'org.sparewall.Firewall.PeerUnreachable');
+  return down && (down.peer || 'The peer');
 }
 
 /**

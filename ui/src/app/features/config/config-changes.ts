@@ -3,7 +3,7 @@ import { MatDialog } from '@angular/material/dialog';
 import { MatSnackBar } from '@angular/material/snack-bar';
 import { firstValueFrom } from 'rxjs';
 
-import { ApiClient, CallFailed } from '../../api/api-client';
+import { ApiClient, CallFailed, parametersOf } from '../../api/api-client';
 import { Reply, Schemas } from '../../api/api.model';
 import { PeerDown } from '../../shared/peer-down';
 import { ReviewChange, ReviewData } from './review-change';
@@ -143,18 +143,15 @@ export function warningPlaces(r: Reply<'org.sparewall.Firewall.Validate'>): Warn
 
 /** The reasons with a place in the document; none from nodes before 0.8.0. */
 export function issues(e: unknown): FieldIssue[] {
-  if (e instanceof CallFailed && e.reply?.error === 'org.sparewall.Firewall.ValidationFailed') {
-    return (e.reply.parameters.issues ?? []).flatMap((i) =>
-      i.pointer ? [{ pointer: i.pointer, message: i.message }] : [],
-    );
-  }
-  return [];
+  const refused = parametersOf(e, 'org.sparewall.Firewall.ValidationFailed');
+  return (refused?.issues ?? []).flatMap((i) =>
+    i.pointer ? [{ pointer: i.pointer, message: i.message }] : [],
+  );
 }
 
 function problems(e: unknown): string[] {
-  if (e instanceof CallFailed && e.reply?.error === 'org.sparewall.Firewall.ValidationFailed') {
-    return e.reply.parameters.errors;
-  }
+  const refused = parametersOf(e, 'org.sparewall.Firewall.ValidationFailed');
+  if (refused) return refused.errors;
   if (e instanceof CallFailed && e.status === 409) {
     return [
       `${e.message.replace(/\.?$/, '.')} Discard your changes to start again from the current configuration.`,
