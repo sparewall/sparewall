@@ -10,6 +10,11 @@
 //! several interfaces list with the same parameters is one error, named
 //! by the first interface listing it (the coordinator's errors are all
 //! `org.sparewall.Firewall`'s).
+//!
+//! Parameters are closed (`additionalProperties: false`): the node
+//! refuses one it doesn't know. Everything a node sends is open, since a
+//! later 1.x release may add to it, and so is the document, which goes
+//! both ways (#579).
 
 use serde_json::{Map, Value, json};
 use zlink::idl::{Comment, CustomType, Field, Interface, Method, Type};
@@ -79,12 +84,15 @@ pub struct Options<'a> {
     /// Fields typed by a schema of their own: (method, field, schema), as
     /// a method's `config` by `Document`.
     pub fields: &'a [(&'a str, &'a str, &'a str)],
+    /// Further schemas for `fields` to name (an object of them), for what
+    /// the interfaces only call an `object`.
+    pub schemas: &'a Value,
 }
 
 /// Build the description from Varlink IDL texts.
 pub fn document(idls: &[&str], opts: &Options) -> Result<Value, String> {
     let mut paths = Map::new();
-    let mut schemas = Map::new();
+    let mut schemas = opts.schemas.as_object().cloned().unwrap_or_default();
     let mut errors: Vec<(String, Value)> = vec![];
     let mut tags = vec![];
     for text in idls {
@@ -126,7 +134,7 @@ pub fn document(idls: &[&str], opts: &Options) -> Result<Value, String> {
             schemas.insert(format!("{name}.{}", t.name()), custom_type(name, t));
         }
         for e in iface.errors() {
-            let mut s = object(name, e.fields());
+            let mut s = object(name, e.fields(), Side::Reply);
             describe(&mut s, comments(e.comments()));
             // One error type serves several interfaces under the name of
             // the one it belongs to, while each interface's description
@@ -226,11 +234,15 @@ pub fn document(idls: &[&str], opts: &Options) -> Result<Value, String> {
     }))
 }
 
-/// Add a JSON Schema as `Document`, its definitions as `Document.<name>`.
+/// Add a JSON Schema as `Document`, its definitions as `Document.<name>`,
+/// opened: a later release's document may have more fields.
 fn hoist(doc: &Value, schemas: &mut Map<String, Value>) {
     fn rewrite(v: &mut Value) {
         match v {
             Value::Object(m) => {
+                if m.get("additionalProperties") == Some(&json!(false)) {
+                    m.remove("additionalProperties");
+                }
                 if let Some(Value::String(r)) = m.get_mut("$ref")
                     && let Some(name) = r.strip_prefix("#/$defs/")
                 {
@@ -261,7 +273,7 @@ fn hoist(doc: &Value, schemas: &mut Map<String, Value>) {
 fn operation(iface: &str, m: &Method, role: &str) -> Value {
     let short = iface.rsplit('.').next().unwrap_or(iface);
     let (desc, more) = method_comments(m);
-    let reply = object(iface, m.outputs());
+    let reply = object(iface, m.outputs(), Side::Reply);
     let mut content = Map::new();
     content.insert("application/json".into(), json!({"schema": reply}));
     let mut op = json!({
@@ -270,7 +282,7 @@ fn operation(iface: &str, m: &Method, role: &str) -> Value {
         "x-sparewall-role": role,
         "requestBody": {
             "required": false,
-            "content": {"application/json": {"schema": object(iface, m.inputs())}},
+            "content": {"application/json": {"schema": object(iface, m.inputs(), Side::Parameters)}},
         },
         "responses": {
             "200": {"description": "The reply.", "content": content},
@@ -354,25 +366,36 @@ fn describe(schema: &mut Value, desc: Option<String>) {
     }
 }
 
-fn object<'a>(iface: &str, fields: impl Iterator<Item = &'a Field<'a>>) -> Value {
+/// Who sends an object, which decides whether it may hold more than is
+/// described.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Parameters,
+    Reply,
+}
+
+fn object<'a>(iface: &str, fields: impl Iterator<Item = &'a Field<'a>>, side: Side) -> Value {
     let mut props = Map::new();
     let mut required = vec![];
     for f in fields {
-        let mut s = schema(iface, f.ty());
+        let mut s = schema(iface, f.ty(), side);
         describe(&mut s, comments(f.comments()));
         if !matches!(f.ty(), Type::Optional(_)) {
             required.push(f.name());
         }
         props.insert(f.name().to_string(), s);
     }
-    let mut o = json!({"type": "object", "properties": props, "additionalProperties": false});
+    let mut o = json!({"type": "object", "properties": props});
+    if side == Side::Parameters {
+        o["additionalProperties"] = json!(false);
+    }
     if !required.is_empty() {
         o["required"] = json!(required);
     }
     o
 }
 
-fn schema(iface: &str, ty: &Type) -> Value {
+fn schema(iface: &str, ty: &Type, side: Side) -> Value {
     match ty {
         Type::Bool => json!({"type": "boolean"}),
         Type::Int => json!({"type": "integer", "format": "int64"}),
@@ -381,7 +404,7 @@ fn schema(iface: &str, ty: &Type) -> Value {
         Type::ForeignObject => json!({"type": "object"}),
         Type::Any => json!({}),
         Type::Optional(t) => {
-            let inner = schema(iface, t.inner());
+            let inner = schema(iface, t.inner(), side);
             match inner.get("type").and_then(Value::as_str) {
                 Some(t) if inner.get("$ref").is_none() => {
                     let mut v = inner.clone();
@@ -391,20 +414,22 @@ fn schema(iface: &str, ty: &Type) -> Value {
                 _ => json!({"anyOf": [inner, {"type": "null"}]}),
             }
         }
-        Type::Array(t) => json!({"type": "array", "items": schema(iface, t.inner())}),
-        Type::Map(t) => json!({"type": "object", "additionalProperties": schema(iface, t.inner())}),
+        Type::Array(t) => json!({"type": "array", "items": schema(iface, t.inner(), side)}),
+        Type::Map(t) => {
+            json!({"type": "object", "additionalProperties": schema(iface, t.inner(), side)})
+        }
         Type::Custom(n) => json!({"$ref": format!("#/components/schemas/{iface}.{n}")}),
         Type::Enum(vs) => {
             json!({"type": "string", "enum": vs.iter().map(|v| v.name()).collect::<Vec<_>>()})
         }
-        Type::Object(fs) => object(iface, fs.iter()),
+        Type::Object(fs) => object(iface, fs.iter(), side),
     }
 }
 
 fn custom_type(iface: &str, t: &CustomType) -> Value {
     match t {
         CustomType::Object(o) => {
-            let mut s = object(iface, o.fields());
+            let mut s = object(iface, o.fields(), Side::Reply);
             describe(&mut s, comments(o.comments()));
             s
         }
@@ -472,8 +497,9 @@ error MethodNotFound (method: string)
             "$id": "https://example.org/doc.json",
             "type": "object",
             "properties": {"thing": {"$ref": "#/$defs/Part"}},
+            "additionalProperties": false,
             "$defs": {
-                "Part": {"type": "object", "properties": {"sub": {"$ref": "#/$defs/Sub"}}},
+                "Part": {"type": "object", "additionalProperties": false, "properties": {"sub": {"$ref": "#/$defs/Sub"}}},
                 "Sub": {"type": "string"},
             },
         });
@@ -484,6 +510,7 @@ error MethodNotFound (method: string)
                 role: &role,
                 document: Some(&schema),
                 fields: &[("org.example.Test.Watch", "event", "Document")],
+                schemas: &json!({}),
             },
         )
         .unwrap()
@@ -503,10 +530,15 @@ error MethodNotFound (method: string)
             json!(["string", "null"])
         );
         assert!(body.get("required").is_none());
+        assert_eq!(body["additionalProperties"], false, "parameters are closed");
         let reply = &get["responses"]["200"]["content"]["application/json"]["schema"];
         assert_eq!(
             reply["properties"]["things"]["items"]["$ref"],
             "#/components/schemas/org.example.Test.Thing"
+        );
+        assert!(
+            !reply.to_string().contains("additionalProperties"),
+            "a reply may gain fields"
         );
         assert!(
             d["paths"].get("/call/org.example.Test.Secret").is_none(),
@@ -569,6 +601,9 @@ error MethodNotFound (method: string)
             "#/components/schemas/Document.Sub"
         );
         assert!(s["Document"].get("$defs").is_none() && s["Document"].get("$id").is_none());
+        for n in ["Document", "Document.Part"] {
+            assert!(s[n].get("additionalProperties").is_none(), "{n} is open");
+        }
         let watch = &d["paths"]["/call/org.example.Test.Watch"]["post"];
         assert_eq!(
             watch["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["event"]

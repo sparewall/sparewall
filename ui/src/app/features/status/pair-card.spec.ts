@@ -17,7 +17,14 @@ const sync = (over: Partial<SyncState> = {}): SyncState => ({
   peer: 'fw2',
   peer_reachable: true,
   peer_active: 7,
+  peer_desired_hash: 'h',
+  peer_applied_hash: 'h',
+  image: null,
+  peer_image: null,
+  peer_version: null,
+  sync_public_key: null,
   last_error: null,
+  last_apply_ms: null,
   ...over,
 });
 

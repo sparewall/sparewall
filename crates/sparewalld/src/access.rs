@@ -608,10 +608,15 @@ mod tests {
                 role: &|m| needed(m).map(Need::name),
                 document: Some(sparewall_config::schema::json_schema()),
                 fields: &[
-                    ("org.sparewall.Firewall.Apply", "config", "Document"),
-                    ("org.sparewall.Firewall.GetConfig", "config", "Document"),
-                    ("org.sparewall.Firewall.Export", "config", "Document"),
-                ],
+                    &[
+                        ("org.sparewall.Firewall.Apply", "config", "Document"),
+                        ("org.sparewall.Firewall.GetConfig", "config", "Document"),
+                        ("org.sparewall.Firewall.Export", "config", "Document"),
+                    ],
+                    sparewall_api::described::FIELDS,
+                ]
+                .concat(),
+                schemas: &sparewall_api::described::schemas(),
             },
         )
         .unwrap();

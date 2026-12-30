@@ -1,7 +1,7 @@
 import { DestroyRef, Service, computed, inject, signal } from '@angular/core';
 
-import { ApiClient } from '../api/api-client';
 import { SyncState } from '../api/status.model';
+import { ApiClient } from '../api/api-client';
 import { NodeStatus } from './node-status';
 
 /** The change to revert isn't pending any more, so there's nothing to revert. */
@@ -11,8 +11,8 @@ export class NotPending extends Error {
   }
 }
 
-const pendingOf = (s: { sync?: unknown } | undefined) =>
-  (s?.sync as SyncState | undefined)?.pending ?? undefined;
+const pendingOf = (s: { sync?: Pick<SyncState, 'pending'> } | undefined) =>
+  s?.sync?.pending ?? undefined;
 
 /**
  * A generation that waits for confirmation, and the seconds left before

@@ -13,15 +13,7 @@ import { ApiClient, CallFailed } from '../../api/api-client';
 import { NodeStatus } from '../../core/node-status';
 import { Session } from '../../core/session';
 import { ConfirmData, ConfirmDialog } from '../../shared/confirm-dialog';
-import {
-  Conntrack,
-  HealthState,
-  Ipv6Network,
-  Lifetimed,
-  ScheduleState,
-  SyncState,
-  UpdateState,
-} from '../../api/status.model';
+import { HealthState, Lifetimed } from '../../api/status.model';
 import { checkProblem, mixedImages, updateNotice } from '../../shared/update-notice';
 import { BackupCard } from './backup-card';
 import { MetricsHistory } from './history';
@@ -123,8 +115,8 @@ export class Status {
   protected readonly status = inject(NodeStatus);
   private readonly value = this.status.current;
 
-  protected readonly sync = computed(() => this.value()?.sync as SyncState | undefined);
-  protected readonly health = computed(() => this.value()?.health as HealthState | undefined);
+  protected readonly sync = computed(() => this.value()?.sync);
+  protected readonly health = computed(() => this.value()?.health);
   /** The checks to act on: failed, then degraded, each in the node's order (#553). */
   protected readonly problems = computed(() => problemsFirst(this.health()?.checks ?? []));
   protected readonly passing = computed(
@@ -134,8 +126,8 @@ export class Status {
   protected readonly backupCheck = computed(() =>
     this.health()?.checks.find((c) => c.name === 'backup'),
   );
-  protected readonly conntrack = computed(() => this.value()?.conntrack as Conntrack | undefined);
-  protected readonly update = computed(() => this.value()?.update as UpdateState | undefined);
+  protected readonly conntrack = computed(() => this.value()?.conntrack);
+  protected readonly update = computed(() => this.value()?.update);
   /** The Updates card's title (#389): what's offered, or where the check stands. */
   protected readonly updateTitle = computed(() => {
     const u = this.update();
@@ -177,18 +169,14 @@ export class Status {
   protected readonly upgradeDocs =
     'https://github.com/sparewall/sparewall/blob/main/docs/operations.md#upgrades';
   protected readonly links = computed(() =>
-    Object.entries((this.value()?.links ?? {}) as Record<string, string>)
+    Object.entries(this.value()?.links ?? {})
       .filter(([name]) => name !== 'lo')
       .map(([name, state]) => ({ name, ...linkState(state) })),
   );
 
-  protected readonly ipv6 = computed(() =>
-    Object.entries((this.value()?.ipv6 ?? {}) as Record<string, Ipv6Network>),
-  );
+  protected readonly ipv6 = computed(() => Object.entries(this.value()?.ipv6 ?? {}));
 
-  protected readonly schedules = computed(() =>
-    Object.entries((this.value()?.schedules ?? {}) as Record<string, ScheduleState>),
-  );
+  protected readonly schedules = computed(() => Object.entries(this.value()?.schedules ?? {}));
   protected readonly wallTime = wallTime;
 
   protected readonly levelIcon = (level: string) => LEVEL_ICON[level] ?? 'help';

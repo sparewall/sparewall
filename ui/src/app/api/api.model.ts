@@ -990,12 +990,12 @@ export interface Schemas {
     "error": "org.varlink.service.ExpectedMore";
     "message"?: string;
     /** Method is expected to be called with 'more' set to true, but wasn't. */
-    "parameters": Record<string, never>;
+    "parameters": Record<string, unknown>;
   } | {
     "error": "org.varlink.service.ExpectedUpgrade";
     "message"?: string;
     /** Method is expected to be called with 'upgrade' set to true, but wasn't. */
-    "parameters": Record<string, never>;
+    "parameters": Record<string, unknown>;
   } | {
     "error": "org.varlink.service.InterfaceNotFound";
     "message"?: string;
@@ -1032,7 +1032,313 @@ export interface Schemas {
     "error": "org.varlink.service.PermissionDenied";
     "message"?: string;
     /** Client is denied access. */
-    "parameters": Record<string, never>;
+    "parameters": Record<string, unknown>;
+  };
+  /** Something that happened: its `type`, and the fields of that type. Skip a type you don't know: a later release may add more. */
+  "Event": Schemas["Event.subscribed"] | Schemas["Event.applied"] | Schemas["Event.confirmed"] | Schemas["Event.rolled-back"] | Schemas["Event.apply-failed"] | Schemas["Event.vrrp"] | Schemas["Event.upgrade"] | Schemas["Event.scheduled-upgrade"] | Schemas["Event.update"] | Schemas["Event.certificate"] | Schemas["Event.ddns"] | Schemas["Event.blocklists"] | Schemas["Event.dns-filters"] | Schemas["Event.lease"] | Schemas["Event.conntrackd"] | Schemas["Event.dhcp-takeover"] | Schemas["Event.dhcp-handback"] | Schemas["Event.ipv6-withdrawn"] | {
+    /** Its type. */
+    "type": string;
+  };
+  /** A generation was applied. */
+  "Event.applied": {
+    /** Who applied it. */
+    "author": string;
+    /** SHA-256 of the canonical document. */
+    "hash": string;
+    /** The generation. */
+    "id": number;
+    /** It reverts unless confirmed. */
+    "pending": boolean;
+    "type": "applied";
+  };
+  /** A generation could not be applied. */
+  "Event.apply-failed": {
+    /** Why, in words. */
+    "error": string;
+    /** The generation. */
+    "id": number;
+    "type": "apply-failed";
+  };
+  /** The blocklists were fetched again. For diagnosis: may change in any release. */
+  "Event.blocklists": {
+    "type": "blocklists";
+  };
+  /** A certificate was issued or renewed. */
+  "Event.certificate": {
+    /** Its name in `tls.certificates`. */
+    "name": string;
+    /** When it expires (Unix seconds). */
+    "not_after": number;
+    "type": "certificate";
+  };
+  /** A pending generation was confirmed. */
+  "Event.confirmed": {
+    /** The generation. */
+    "id": number;
+    "type": "confirmed";
+  };
+  /** Connection tracking had trouble following a change of role. For diagnosis: may change in any release. */
+  "Event.conntrackd": {
+    /** Each step that failed. */
+    "failed": Array<Record<string, unknown>>;
+    /** The new role. */
+    "state": string;
+    "type": "conntrackd";
+  };
+  /** A dynamic DNS entry was updated. */
+  "Event.ddns": {
+    /** The IPv4 address sent. */
+    "address": string | null;
+    /** The IPv6 address sent. */
+    "ipv6": string | null;
+    /** Its name in `dns.dynamic`. */
+    "name": string;
+    /** The names it updates. */
+    "names": Array<string>;
+    "type": "ddns";
+  };
+  /** This node gave the peer's DHCP back. For diagnosis: may change in any release. */
+  "Event.dhcp-handback": {
+    "type": "dhcp-handback";
+  };
+  /** This node took over the pair's DHCP. For diagnosis: may change in any release. */
+  "Event.dhcp-takeover": {
+    /** Whose clients it took. */
+    "scope": string;
+    "type": "dhcp-takeover";
+  };
+  /** The DNS filter lists were fetched again. For diagnosis: may change in any release. */
+  "Event.dns-filters": {
+    "type": "dns-filters";
+  };
+  /** The withdrawn IPv6 prefixes announced to hosts changed. For diagnosis: may change in any release. */
+  "Event.ipv6-withdrawn": {
+    /** What is announced. */
+    "announced": Record<string, unknown>;
+    /** Whether networkd did as asked. */
+    "ok": boolean;
+    "type": "ipv6-withdrawn";
+  };
+  /** A link that follows the master went up or down. For diagnosis: may change in any release. */
+  "Event.lease": {
+    /** The interface. */
+    "link": string;
+    /** Whether networkd did as asked. */
+    "ok": boolean;
+    "type": "lease";
+    /** Up, or down. */
+    "up": boolean;
+  };
+  /** The node went back to an earlier generation. */
+  "Event.rolled-back": {
+    /** The one it left. */
+    "from": number;
+    /** Why, in words. */
+    "reason": string;
+    /** The generation it runs now. */
+    "to": number;
+    "type": "rolled-back";
+  };
+  /** A maintenance window's upgrade was decided, started or ended. */
+  "Event.scheduled-upgrade": {
+    /** The attempt. */
+    "attempt": {
+      /** When this was decided (RFC 3339). */
+      "at": string;
+      /** Why, in words. */
+      "detail": string;
+      /** The image booted when it started. */
+      "from_image"?: string;
+      /** `skipped`, `started`, `succeeded` or `failed`. */
+      "result": string;
+      /** When the window opened (RFC 3339). */
+      "window": string;
+    };
+    "type": "scheduled-upgrade";
+  };
+  /** The first reply: the subscription holds. */
+  "Event.subscribed": {
+    "type": "subscribed";
+  };
+  /** The background update check ran, or was turned on or off. */
+  "Event.update": {
+    /** What it found, in words, when that changed. */
+    "message"?: string;
+    "type": "update";
+    "update": Schemas["Status.Update"];
+  };
+  /** A step of an upgrade. `failed`, `reboot` and `done` end it on this node; other steps may come and go between releases. */
+  "Event.upgrade": {
+    /** What it does, in words. */
+    "detail": string;
+    /** The step, in a word. */
+    "step": string;
+    "type": "upgrade";
+  };
+  /** This node's role in the pair changed. */
+  "Event.vrrp": {
+    /** keepalived's name for what changed. */
+    "source": string;
+    /** The new role, as keepalived says it, such as `MASTER`, `BACKUP` or `FAULT`. */
+    "state": string;
+    "type": "vrrp";
+  };
+  /** The connection-tracking table. Null where the kernel doesn't say. */
+  "Status.Conntrack": {
+    /** Connections tracked now. */
+    "count": number | null;
+    /** How many it holds. */
+    "max": number | null;
+  };
+  /** Each `dns.dynamic` entry, by name. Absent without entries, and from nodes older than 0.8.0. */
+  "Status.DynamicDns": Record<string, {
+    /** Whether this node is the one that updates it. */
+    "active": boolean;
+    /** The IPv4 address they should have. */
+    "address": string | null;
+    /** Why the last update failed, in words. */
+    "error": string | null;
+    /** The IPv6 address they should have. */
+    "ipv6": string | null;
+    /** The names it updates. */
+    "names": Array<string>;
+    /** Its DNS provider. */
+    "provider": string;
+    /** The addresses the provider was last sent. */
+    "sent": {
+      "v4"?: string | null;
+      "v6"?: string | null;
+    } | null;
+    /** When it was sent (Unix seconds). */
+    "updated": number | null;
+  }>;
+  /** The node's health. */
+  "Status.Health": {
+    /** Each check that applies to this node. */
+    "checks": Array<{
+      /** `ok`, `degraded` or `failed`. */
+      "level": string;
+      /** For people: the words may change in any release. */
+      "message": string;
+      /** Stays the same from release to release, for alerts to match on. */
+      "name": string;
+    }>;
+    /** The worst check's: `ok`, `degraded` or `failed`. */
+    "level": string;
+  };
+  /** Each network with IPv6, by name. Absent when none has it, and from nodes older than 0.6.0. */
+  "Status.Ipv6": Record<string, {
+    /** The interface's global addresses. */
+    "addresses"?: Array<Schemas["Status.Lifetimed"]>;
+    /** The gateway of its IPv6 default route. */
+    "default_gateway"?: string;
+    /** The prefixes DHCPv6 delegated to it. */
+    "delegated"?: Array<Schemas["Status.Lifetimed"]>;
+    /** The interface. */
+    "iface": string;
+    /** `dhcpv6`, `ra`, `static` or `delegated`. */
+    "mode": string;
+    /** An inside network's: the prefixes it advertises. */
+    "prefixes"?: Array<string>;
+  }>;
+  /** An address or prefix, and what is left of its lifetimes. */
+  "Status.Lifetimed": {
+    /** As `address/length`. */
+    "address": string;
+    /** Seconds left of the preferred lifetime. Absent: forever. */
+    "preferred_seconds"?: number;
+    /** Seconds left of the valid lifetime. Absent: forever. */
+    "valid_seconds"?: number;
+  };
+  /** Each network interface's state, by name, as the kernel says it, such as `up`, `down` or `unknown`. */
+  "Status.Links": Record<string, string>;
+  /** Each schedule a rule uses, by name. Absent when no rule has one, and from nodes older than 0.11.0. */
+  "Status.Schedules": Record<string, {
+    /** Whether its rules apply now. */
+    "on": boolean;
+    /** Its rules, as `pair:rule`. */
+    "rules": Array<string>;
+    /** When that next changes: RFC 3339, with the offset of the document's time zone. Null if it never does. */
+    "until": string | null;
+  }>;
+  /** Each service the generation needs, by what it serves (`dhcp`, `dns`, `ntp`, `vrrp`), and its state: `active` while it runs, or else what it is instead, in words. Always empty from nodes older than 0.15.0. */
+  "Status.Services": Record<string, string>;
+  /** The node's configuration, and how it stands with its peer's. The `peer` fields are null on a standalone node. */
+  "Status.Sync": {
+    /** The active generation. */
+    "active": number;
+    /** The hash of what the firewall runs. Null while it isn't what was applied. */
+    "applied_hash": string | null;
+    /** The last confirmed generation. */
+    "confirmed": number;
+    /** SHA-256 of the active generation's document. */
+    "desired_hash": string;
+    /** The booted image, as `name@digest`. */
+    "image": string | null;
+    /** How long the last apply took, in milliseconds. Null before the first since the coordinator started. */
+    "last_apply_ms": number | null;
+    /** The last trouble with the peer, in words. */
+    "last_error": string | null;
+    /** The peer's name. */
+    "peer": string | null;
+    /** The peer's active generation. */
+    "peer_active": number | null;
+    /** The peer's `applied_hash`. */
+    "peer_applied_hash": string | null;
+    /** The peer's `desired_hash`. */
+    "peer_desired_hash": string | null;
+    /** The peer's booted image. */
+    "peer_image": string | null;
+    /** Whether the peer answers. */
+    "peer_reachable": boolean;
+    /** The peer's Sparewall version. */
+    "peer_version": string | null;
+    /** The generation that waits to be confirmed. */
+    "pending": {
+      /** The generation. */
+      "id": number;
+      /** Seconds until it reverts. */
+      "reverts_in": number;
+    } | null;
+    /** `standalone`, or the pair's: `in-sync`, `applying`, `apply-failed`, `peer-behind`, `local-behind`, `diverged`, `peer-unreachable`, `unpaired` or `unknown`. */
+    "state": string;
+    /** This node's WireGuard key for the sync tunnel. */
+    "sync_public_key": string | null;
+  };
+  /** The certificates served on the management network. */
+  "Status.Tls": {
+    /** SHA-256 of the node's own self-signed certificate. */
+    "fingerprint": string | null;
+  };
+  /** The background update check. Absent from nodes older than 0.4.0. */
+  "Status.Update": {
+    /** What that offers: `none`, `newer`, `rebuild` or `different`. Absent until a check succeeds. */
+    "available"?: string;
+    /** Why this node can't move straight to it, in words. */
+    "blocked"?: string;
+    /** When the last check ran (RFC 3339). */
+    "checked"?: string;
+    /** The image offered, by digest. */
+    "digest"?: string;
+    /** Whether it is on. */
+    "enabled": boolean;
+    /** Why the last check failed, in words. */
+    "error"?: string;
+    /** The image to move to first. */
+    "first"?: string;
+    /** The version this node runs. */
+    "running": string;
+    /** When the last one succeeded (RFC 3339). */
+    "succeeded"?: string;
+    /** The image it checks. */
+    "target"?: string;
+    /** The version offered. */
+    "version"?: string;
+  };
+  /** The node's role in a pair. */
+  "Status.Vrrp": {
+    /** As keepalived says it, such as `MASTER`, `BACKUP` or `FAULT`. Null on a standalone node, and before keepalived says. */
+    "role": string | null;
   };
   "org.sparewall.Auth.TokenInfo": {
     "created": string;
@@ -1180,8 +1486,11 @@ export interface Schemas {
     "summary": Array<string>;
   };
   "org.sparewall.Firewall.HealthCheck": {
+    /** `ok`, `degraded` or `failed`. */
     "level": string;
+    /** For people: the words may change in any release. */
     "message": string;
+    /** Stays the same from release to release, for alerts to match on. */
     "name": string;
   };
   "org.sparewall.Secrets.SecretInfo": {
@@ -1264,7 +1573,7 @@ export interface Calls {
   /** End the session this connection is bound to. */
   "org.sparewall.Auth.Logout": {
     parameters: Record<string, never>;
-    reply: Record<string, never>;
+    reply: Record<string, unknown>;
     role: "monitor";
     streams: false;
   };
@@ -1273,7 +1582,7 @@ export interface Calls {
     parameters: {
       "name": string;
     };
-    reply: Record<string, never>;
+    reply: Record<string, unknown>;
     role: "admin";
     streams: false;
   };
@@ -1282,7 +1591,7 @@ export interface Calls {
     parameters: {
       "name": string;
     };
-    reply: Record<string, never>;
+    reply: Record<string, unknown>;
     role: "admin";
     streams: false;
   };
@@ -1293,7 +1602,7 @@ export interface Calls {
       "password_hash": string;
       "role": string;
     };
-    reply: Record<string, never>;
+    reply: Record<string, unknown>;
     role: "admin";
     streams: false;
   };
@@ -1514,7 +1823,7 @@ export interface Calls {
     parameters: {
       "name": string;
     };
-    reply: Record<string, never>;
+    reply: Record<string, unknown>;
     role: "admin";
     streams: false;
   };
@@ -1561,7 +1870,7 @@ export interface Calls {
     parameters: {
       "id": number;
     };
-    reply: Record<string, never>;
+    reply: Record<string, unknown>;
     role: "operator";
     streams: false;
   };
@@ -1681,25 +1990,19 @@ export interface Calls {
   "org.sparewall.Firewall.Status": {
     parameters: Record<string, never>;
     reply: {
-      "conntrack": Record<string, unknown>;
-      /** Each `dns.dynamic` entry (#316), by name: its `names`, `provider`, the `address` and `ipv6` it should have, what the provider was last `sent` and when (`updated`, Unix seconds), the last `error`, and whether this node is the one that updates it (`active`). Absent without entries, and from nodes older than 0.8.0. */
-      "dynamic_dns"?: Record<string, unknown> | null;
-      "health": Record<string, unknown>;
-      /** Each network with IPv6 (#216), by name: `iface`, `mode`, the interface's global `addresses`, the prefixes `delegated` to it by DHCPv6 and its `default_gateway`; an inside network also its advertised `prefixes`. Lifetimes are seconds left. Absent when no network has IPv6, and from nodes older than 0.6.0. */
-      "ipv6"?: Record<string, unknown> | null;
-      "links": Record<string, unknown>;
+      "conntrack": Schemas["Status.Conntrack"];
+      "dynamic_dns"?: Schemas["Status.DynamicDns"];
+      "health": Schemas["Status.Health"];
+      "ipv6"?: Schemas["Status.Ipv6"];
+      "links": Schemas["Status.Links"];
       "node": string;
       "role": string;
-      /** Each schedule a rule uses (#331), by name: whether it is `on`, `until` when (RFC 3339, with the offset of the document's time zone; null if it never changes), and its `rules`, as `pair:rule`. Absent when no rule has a schedule, and from nodes older than 0.11.0. */
-      "schedules"?: Record<string, unknown> | null;
-      "services": Record<string, unknown>;
-      /** Active generation, pending confirmation, hashes. */
-      "sync": Record<string, unknown>;
-      /** The certificate served on the management network. */
-      "tls": Record<string, unknown>;
-      /** The background update check (#188): whether it is on, the image it checks, what that offers (`none`, `newer`, `rebuild`, `different`), its version and digest, when it last ran and succeeded, and its last error. Absent from nodes older than 0.4.0. */
-      "update"?: Record<string, unknown> | null;
-      "vrrp": Record<string, unknown>;
+      "schedules"?: Schemas["Status.Schedules"];
+      "services": Schemas["Status.Services"];
+      "sync": Schemas["Status.Sync"];
+      "tls": Schemas["Status.Tls"];
+      "update"?: Schemas["Status.Update"];
+      "vrrp": Schemas["Status.Vrrp"];
     };
     role: "viewer";
     streams: false;
@@ -1708,7 +2011,7 @@ export interface Calls {
   "org.sparewall.Firewall.Subscribe": {
     parameters: Record<string, never>;
     reply: {
-      "event": Record<string, unknown>;
+      "event": Schemas["Event"];
     };
     role: "viewer";
     streams: true;
@@ -1817,7 +2120,7 @@ export interface Calls {
     parameters: {
       "name": string;
     };
-    reply: Record<string, never>;
+    reply: Record<string, unknown>;
     role: "admin";
     streams: false;
   };

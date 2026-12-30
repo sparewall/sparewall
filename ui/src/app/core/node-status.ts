@@ -3,7 +3,6 @@ import { DestroyRef, Service, computed, inject, linkedSignal, signal } from '@an
 
 import { callUrl } from '../api/api-client';
 import { Reply } from '../api/api.model';
-import { HealthState, SyncState, UpdateState } from '../api/status.model';
 import { updateNotice } from '../shared/update-notice';
 import { NodeEvents } from './node-events';
 import { Session } from './session';
@@ -72,22 +71,14 @@ export class NodeStatus {
 
   readonly node = computed(() => this.current()?.node);
   /** The other node of the pair, if this node has one (#268). */
-  readonly peer = computed(
-    () => (this.current()?.sync as unknown as SyncState | undefined)?.peer ?? null,
-  );
+  readonly peer = computed(() => this.current()?.sync.peer ?? null);
   /** What the update check offers, if anything (#188). */
-  readonly update = computed(() =>
-    updateNotice(this.current()?.update as unknown as UpdateState | undefined),
-  );
+  readonly update = computed(() => updateNotice(this.current()?.update));
   /** The Sparewall version this node runs (#389). */
-  readonly version = computed(
-    () => (this.current()?.update as unknown as UpdateState | undefined)?.running,
-  );
+  readonly version = computed(() => this.current()?.update?.running);
   /** ok, degraded or failed; nothing when the last reply is old. */
   readonly level = computed(() =>
-    this.oldSince() === undefined
-      ? (this.current()?.health as unknown as HealthState | undefined)?.level
-      : undefined,
+    this.oldSince() === undefined ? this.current()?.health.level : undefined,
   );
 
   constructor() {

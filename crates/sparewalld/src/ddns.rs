@@ -67,11 +67,11 @@ pub struct Addrs {
 
 /// What a provider last accepted for an entry, kept across restarts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Sent {
+pub struct Sent {
     /// The entry's settings, as sent: a change sends again.
-    key: String,
-    addrs: Addrs,
-    at: i64,
+    pub key: String,
+    pub addrs: Addrs,
+    pub at: i64,
 }
 
 /// An entry stopped by an answer retrying can't fix, kept across
@@ -614,6 +614,26 @@ impl Entry {
 
 static CURRENT: Mutex<Option<Value>> = Mutex::new(None);
 
+/// One entry of [`status`].
+pub fn entry_status(
+    x: &sparewall_config::model::DynamicDns,
+    want: Addrs,
+    last: Option<&Sent>,
+    error: Option<&String>,
+    active: bool,
+) -> Value {
+    json!({
+        "names": x.names,
+        "provider": x.provider,
+        "address": want.v4,
+        "ipv6": want.v6,
+        "sent": last.map(|l| &l.addrs),
+        "updated": last.map(|l| l.at),
+        "error": error,
+        "active": active,
+    })
+}
+
 /// The `dynamic_dns` object of the status reply: each entry's names,
 /// address and last update. `None` without entries.
 pub fn status() -> Option<Value> {
@@ -1048,19 +1068,8 @@ pub async fn ddns_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair,
                 problems.extend(notes.iter().map(|n| format!("{e}: {n}")));
             }
             let last = sent.get(e).filter(|s| s.key == key);
-            shown.insert(
-                e.clone(),
-                json!({
-                    "names": x.names,
-                    "provider": x.provider,
-                    "address": want.v4,
-                    "ipv6": want.v6,
-                    "sent": last.map(|l| &l.addrs),
-                    "updated": last.map(|l| l.at),
-                    "error": entry.stopped.as_ref().or(entry.error.as_ref()),
-                    "active": active,
-                }),
-            );
+            let error = entry.stopped.as_ref().or(entry.error.as_ref());
+            shown.insert(e.clone(), entry_status(x, want, last, error, active));
         }
         // Only the node that sends saves: the backup goes by the record.
         if (dirty || sync.unsaved) && active {
