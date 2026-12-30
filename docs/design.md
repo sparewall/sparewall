@@ -399,7 +399,7 @@ Related interfaces follow the same pattern: `org.sparewall.Auth` (users, tokens,
 | `sparewall sync --from <node>` | Resolve a diverged pair | none |
 | `sparewall backup`, `export` | Backup bundle; canonical document export | none |
 | `sparewall upgrade [--channel stable]` | Rolling, health-gated OS upgrade | none |
-| `sparewall schema upgrade` / `downgrade` | Migrate the document between schema versions | none |
+| `sparewall schema show` | Print the document's JSON Schema | none |
 | `sparewall token …`, `secret …`, `vpn client-config <peer>` | Tokens, write-only secrets, VPN client configs | none |
 
 ```shell
@@ -1141,13 +1141,13 @@ Patch releases carry bug fixes only, and no new schema revision.
 
 #### Schema revisions and rollback
 
-An added field needs no migration: a document that does not use it keeps its revision, and every release that reads that revision still reads it. New fields are gated on the oldest release in the pair: each node reports the newest revision it reads in its hello (a node that does not say reads revision 1), and the coordinator refuses a change, rollback included, that needs a newer one. A format change that is more than an added field goes: upgrade the BACKUP node, fail over, upgrade the other node, then run `sparewall schema upgrade`, which migrates the document as an ordinary generation.
+An added field needs no migration: a document that does not use it keeps its revision, and every release that reads that revision still reads it. New fields are gated on the oldest release in the pair: each node reports the newest revision it reads in its hello (a node that does not say reads revision 1), and the coordinator refuses a change, rollback included, that needs a newer one. A format change that is more than an added field goes: upgrade the BACKUP node, fail over, upgrade the other node, then migrate the document as an ordinary generation, with a command added in that release. None has been needed so far.
 
 Rollback rules:
 
 - Rolling the image back is safe while the active generation needs no newer revision than the older release reads.
 - Otherwise the older coordinator cannot read it. At boot it runs the newest generation in its history that it reads, or the bootstrap configuration if there is none, and reports `generation` failed, naming the generation it skipped and why. Releases before 0.3.2 lack this fallback: roll the configuration back to a generation they read first.
-- Migrations ship with a down-migration where possible, so `sparewall schema downgrade` can precede an intentional image rollback.
+- Migrations ship with a down-migration where possible, to run before an intentional image rollback.
 - Backup bundles record their schema version; restores follow the same rules.
 
 ## Performance and sizing
