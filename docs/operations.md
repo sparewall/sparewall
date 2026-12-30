@@ -41,7 +41,8 @@ discards it, with or without the peer, since a node pushes its own changes
 only once they are confirmed. Over the API, `Rollback` with `pending` set to
 that generation's number discards it only if it still waits, and otherwise
 changes nothing and says `NotPending`. The web UI's "Revert now" and
-answering no to the CLI's "Keep it?" do that.
+answering no to the CLI's "Keep it?" do that. Releases up to 0.14.2 ignore
+`pending`, and may go back a generation instead.
 
 ### A generation the node cannot read
 

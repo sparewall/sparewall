@@ -1133,7 +1133,7 @@ From 1.0.0 on, a document, client or script that works with one release works wi
 Not promised:
 
 - **`provider_options`:** it follows Kea's and Unbound's own versions. Another default provider would be a changed default, so that waits for 2.0.
-- **Events for diagnosis:** the [API guide](api/README.md#what-a-later-release-may-add) says which they are. They may change in any release, in `sparewall events` too.
+- **Events for diagnosis:** those whose description in [`openapi.json`](api/openapi.json) says "For diagnosis". They may change in any release, in `sparewall events` too.
 - **Words for people:** log lines, health messages, and errors' and warnings' text.
 - **The inside of a node:** the files Sparewall writes, the nftables rules and other names in them, the services' and containers' names, and the calls between a pair's nodes, which have a rule of their own (the peer protocol, above).
 - **Security:** if a flaw can only be fixed by breaking one of these promises, the fix comes first, and the release notes say so.
