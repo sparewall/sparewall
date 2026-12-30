@@ -187,7 +187,10 @@ pub fn revision(doc: &Value) -> u32 {
             Value::Array(a) => {
                 for (i, v) in a.iter().enumerate() {
                     if let Some(c) = child(root, node, &i.to_string()) {
-                        rev = rev.max(since_address(root, c, v)).max(walk(root, c, v));
+                        rev = rev
+                            .max(since(c))
+                            .max(since_address(root, c, v))
+                            .max(walk(root, c, v));
                     }
                 }
             }
@@ -468,6 +471,25 @@ mod tests {
         assert_eq!(revision(&doc), 3);
         doc["logging"]["remote"]["provider"] = "syslog".into();
         assert_eq!(revision(&doc), 4);
+    }
+
+    /// A name with one IPv4 address is as old as `dns.records`; the rest
+    /// needs revision 14 (#563).
+    #[test]
+    fn dns_records_beyond_one_ipv4_address_need_revision_14() {
+        let rev = |r: Value| {
+            revision(&serde_json::json!({
+                "schema": 1,
+                "cluster": {"nodes": ["fw1"]},
+                "management": {"network": "mgmt"},
+                "dns": {"enabled": true, "records": {"web": r}},
+            }))
+        };
+        assert_eq!(rev("192.0.2.21".into()), 1);
+        assert_eq!(rev("2001:db8::21".into()), 14);
+        assert_eq!(rev(serde_json::json!(["192.0.2.21"])), 14);
+        assert_eq!(rev(serde_json::json!(["2001:db8::21"])), 14);
+        assert_eq!(rev(serde_json::json!({"alias": "nas"})), 14);
     }
 
     /// Hosts by suffix on a delegated network need revision 6, though

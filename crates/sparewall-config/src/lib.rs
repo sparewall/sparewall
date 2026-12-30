@@ -7,6 +7,7 @@ pub mod caps;
 pub mod devices;
 pub mod filters;
 pub mod identity;
+mod local_names;
 pub mod model;
 pub mod passthrough;
 pub mod path;
@@ -21,6 +22,7 @@ pub mod validate;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub use local_names::{LocalName, local_names};
 pub use model::{Document, SCHEMA_VERSION};
 pub use pointer::pointer;
 pub use validate::{Issue, Severity, validate};

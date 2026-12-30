@@ -44,6 +44,15 @@ describe('union text', () => {
     expect(parseUnion('22')).toEqual({ value: 22 });
   });
 
+  it("reads a DNS record's addresses, or its alias", () => {
+    expect(parseUnion('2001:db8::21')).toEqual({ value: '2001:db8::21' });
+    expect(parseUnion('::1')).toEqual({ value: '::1' });
+    for (const v of [['192.0.2.21', '2001:db8::21'], ['192.0.2.21'], { alias: 'web' }]) {
+      expect(parseUnion(formatUnion(v))).toEqual({ value: v });
+    }
+    expect(formatUnion(['192.0.2.21', '2001:db8::21'])).toBe('192.0.2.21, 2001:db8::21');
+  });
+
   it('reads JSON and plain names, and refuses broken JSON', () => {
     expect(parseUnion('masquerade')).toEqual({ value: 'masquerade' });
     expect(parseUnion('{"snat": "203.0.113.5"}')).toEqual({ value: { snat: '203.0.113.5' } });
