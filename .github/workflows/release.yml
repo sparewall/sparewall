@@ -46,17 +46,17 @@ jobs:
           sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
           echo "$TOKEN" | skopeo login ghcr.io -u "${{ github.actor }}" --password-stdin
           echo "$TOKEN" | cosign login ghcr.io -u "${{ github.actor }}" --password-stdin
-          # Resolve the build's tag to a digest once: the signature check
-          # and every copy below use that digest, so a tag moved in between
-          # cannot publish a manifest whose signature was never checked.
-          built="$IMAGE:sha-$(git rev-parse --short=12 HEAD)"
-          digest=$(skopeo inspect --no-tags "docker://$built" | jq -r .Digest)
-          [[ $digest == sha256:* ]] || { echo "::error::no digest for $built"; exit 1; }
+          v=${TAG#v}
+          # The image the draft was made from, by the digest it recorded,
+          # its signature and version checked (#651). Not by the build's
+          # sha-<commit> tag: another tag's build of the commit moves it.
+          mkdir draft
+          gh release download "$TAG" -D draft -p "sparewall-image-$v.json" \
+            -p SHA256SUMS -p SHA256SUMS.sigstore.json
+          digest=$(cd draft && ../.github/release-image.sh resolve "$v" "$IMAGE" ../cosign.pub)
           src="$IMAGE@$digest"
-          cosign verify --key cosign.pub --new-bundle-format=false "$src" > /dev/null
           # The same manifest under new tags: its signature and SBOM,
           # attached by digest, carry over.
-          v=${TAG#v}
           tags=("$v")
           if [ "$PRERELEASE" != true ]; then
             # stable moves forward only: a backport to an older series
@@ -73,7 +73,7 @@ jobs:
             skopeo copy --all --preserve-digests "docker://$src" "docker://$IMAGE:$t"
             cosign verify --key cosign.pub --new-bundle-format=false "$IMAGE:$t" > /dev/null
             .github/check-sigpolicy.sh "$IMAGE:$t"
-            echo "$built ($digest) is now $IMAGE:$t" >> "$GITHUB_STEP_SUMMARY"
+            echo "$digest is now $IMAGE:$t" >> "$GITHUB_STEP_SUMMARY"
           done
 
       # GitHub marks the release published last as "Latest", which a

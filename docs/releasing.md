@@ -52,6 +52,8 @@ backport to an older series is one on its release branch (see
      and macOS, each on x86_64 and aarch64;
    - SPDX SBOMs of the image and of the CLI (from the dependency list
      cargo-auditable embeds in the binary);
+   - `sparewall-image-VERSION.json`: the digest of the image all of this
+     was made from, which publishing goes by;
    - `SHA256SUMS`, signed with the project key
      (`SHA256SUMS.sigstore.json`).
 
@@ -65,11 +67,14 @@ backport to an older series is one on its release branch (see
 4. Review the draft, edit its notes, and publish it. Publishing runs the
    release workflow: it tags the tested image `VERSION` and, unless it is a
    prerelease, `stable`, so nodes following the stable channel see it.
-   It looks up the build's `sha-<commit>` tag once, then checks the
-   signature on that digest and copies the digest, not the tag, so a
-   moved tag can't publish an image whose signature wasn't checked. A
-   rebuild's promotion does the same, and the release-assets job checks
-   the digest it pulled before building the media.
+   It takes the image the draft was made from, by the digest in
+   `sparewall-image-VERSION.json`, and stops before it moves any tag
+   unless that file is in the signed `SHA256SUMS` and the image has the
+   project's signature and this version (`.github/release-image.sh`).
+   The build's `sha-<commit>` tag has no say: a release candidate's build
+   of the same commit can move it. The release-assets job checks the
+   digest it pulled before building the media, and a rebuild's promotion
+   looks its tag up once and copies the digest it checked.
    `stable` only moves forward: a backport published after a newer
    release leaves it, the Homebrew tap and GitHub's "Latest" release with
    the newer one.

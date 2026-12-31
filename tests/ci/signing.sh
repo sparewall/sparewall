@@ -9,7 +9,11 @@ tmp=$(mktemp -d)
 port=${SIGNING_REGISTRY_PORT:-5000}
 reg=localhost:$port
 name=sw-signing-registry
-cleanup() { podman rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$tmp"; }
+cleanup() {
+  podman rm -f "$name" >/dev/null 2>&1 || true
+  podman rmi -f "$reg/sparewall/sparewall:sha-commit" >/dev/null 2>&1 || true
+  rm -rf "$tmp"
+}
 trap cleanup EXIT
 
 podman run -d --rm --name "$name" -p "$port:5000" quay.io/libpod/registry:2.8.2 >/dev/null
@@ -84,4 +88,57 @@ ref=$(push by-stranger)
 sign_with "$tmp/stranger" "$ref"
 refuses "$old $next" "$ref" || { echo "a signature by neither key was accepted" >&2; exit 1; }
 echo "key overlap: either key accepted, a double signature accepted by each, a stranger's refused"
+# Which image a release publishes (#651): the one its draft was made from,
+# though another signed build of the commit has taken the build's tag.
+release=$root/.github/release-image.sh
+build() { # version [unsigned]: an image with that label as sparewall:sha-commit
+  printf 'FROM scratch\nLABEL org.sparewall.version=%s\nCOPY cosign.pub /\n' "$1" > "$tmp/Containerfile"
+  podman build -q -f "$tmp/Containerfile" -t "$reg/sparewall/sparewall:sha-commit" "$tmp" >/dev/null
+  podman push -q --tls-verify=false --digestfile "$tmp/digest" "$reg/sparewall/sparewall:sha-commit" >/dev/null
+  [ "${2:-}" = unsigned ] || sign_with "$tmp" "$reg/sparewall/sparewall@$(cat "$tmp/digest")"
+  cat "$tmp/digest"
+}
+draft() { # directory version digest: its files, signed
+  mkdir "$1"
+  "$release" record "$2" "$3" > "$1/sparewall-image-$2.json"
+  (cd "$1" && sha256sum -- *.json > SHA256SUMS && cosign sign-blob --yes --key env://COSIGN_PRIVATE_KEY \
+    --signing-config "$tmp/no-tlog.json" --bundle SHA256SUMS.sigstore.json SHA256SUMS 2>/dev/null)
+}
+resolve() { # directory version
+  (cd "$1" && RELEASE_TLS_VERIFY=false RELEASE_IGNORE_TLOG=true \
+    "$release" resolve "$2" "$reg/sparewall/sparewall" "$tmp/cosign.pub" 2>"$tmp/err")
+}
+stops() { # directory version message
+  if resolve "$1" "$2" >"$tmp/out"; then echo "resolved $(cat "$tmp/out"): expected '$3'" >&2; exit 1; fi
+  [ ! -s "$tmp/out" ] || { echo "a digest beside an error: $(cat "$tmp/out")" >&2; exit 1; }
+  grep -qF -- "$3" "$tmp/err" || { echo "expected '$3', got: $(cat "$tmp/err")" >&2; exit 1; }
+}
+final=$(build 1.2.3)
+draft "$tmp/final" 1.2.3 "$final"
+candidate=$(build 1.2.3-rc1)
+[ "$(skopeo inspect --tls-verify=false --format '{{.Digest}}' "docker://$reg/sparewall/sparewall:sha-commit")" = "$candidate" ] \
+  && [ "$candidate" != "$final" ] || { echo "the second build did not take the tag" >&2; exit 1; }
+[ "$(resolve "$tmp/final" 1.2.3)" = "$final" ] \
+  || { echo "the release does not publish its draft's image: $(cat "$tmp/err")" >&2; exit 1; }
+# A draft that recorded the candidate's image.
+draft "$tmp/mixed" 1.2.3 "$candidate"
+stops "$tmp/mixed" 1.2.3 "is version 1.2.3-rc1, not 1.2.3"
+# Another release's file, one changed after it was signed, one missing,
+# and checksums signed by somebody else.
+draft "$tmp/other" 1.2.4 "$final"
+mv "$tmp/other/sparewall-image-1.2.4.json" "$tmp/other/sparewall-image-1.2.3.json"
+stops "$tmp/other" 1.2.3 "isn't the one in SHA256SUMS"
+cp -R "$tmp/final" "$tmp/changed"
+"$release" record 1.2.3 "$candidate" > "$tmp/changed/sparewall-image-1.2.3.json"
+stops "$tmp/changed" 1.2.3 "isn't the one in SHA256SUMS"
+cp -R "$tmp/final" "$tmp/missing"
+rm "$tmp/missing/sparewall-image-1.2.3.json"
+stops "$tmp/missing" 1.2.3 "has no sparewall-image-1.2.3.json"
+COSIGN_PRIVATE_KEY=$(cat "$tmp/stranger/cosign.key") draft "$tmp/forged" 1.2.3 "$final"
+stops "$tmp/forged" 1.2.3 "SHA256SUMS isn't signed with the project's key"
+# An image nobody signed.
+unsigned=$(build 1.2.5 unsigned)
+draft "$tmp/unsigned" 1.2.5 "$unsigned"
+stops "$tmp/unsigned" 1.2.5 "isn't signed with the project's key"
+echo "a release publishes its draft's image, or stops"
 echo "ok: signing path"
