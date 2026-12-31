@@ -112,6 +112,7 @@ MTU (parent and VLAN) and NIC offload overrides are per port.
 - Give each VM a fixed MAC in its domain XML so port matching stays stable.
 - Pass VLANs as a trunk on one virtio interface (OVS `vlan_mode=trunk` with an explicit `trunks` list), with virtio multiqueue enabled.
 - Do not apply libvirt's `clean-traffic` nwfilter: it blocks the extra MACs and addresses that gateway addresses need.
+- VRRP has no authentication. Each node takes adverts only from its peer's address on that network, and only unrouted ones (TTL 255). A host on the same network that forges the peer's address can still make the master step down, so on a network with hosts you don't trust, the switch needs protection against address spoofing.
 - VRRP adverts use link-local multicast, which OVS floods; switch instances to `unicast_peer` if anything in the path filters it.
 - PCI passthrough or SR-IOV remain options where virtio becomes the bottleneck.
 - The image ships the QEMU guest agent, which starts when the domain has its channel (libvirt adds one by default) and never on hardware. Snapshots can then quiesce (`virsh snapshot-create-as --quiesce`), and `virsh domifaddr --source agent` shows the node's addresses. The agent answers only freeze and thaw, fstrim, time, shutdown and read-only queries: `guest-exec`, file access, SSH keys, passwords and suspend are refused, by an allow list in `qemu-guest-agent.service.d/50-sparewall.conf`.
@@ -929,7 +930,7 @@ The coordinator is the single authority: it holds users and tokens, checks every
 | Role | May |
 | --- | --- |
 | `admin` | Everything, including users, tokens, secrets and certificates |
-| `operator` | Change, confirm, roll back and sync configuration; read status |
+| `operator` | Change, confirm, roll back and sync configuration, but for which credentials it uses and where they are sent; read status |
 | `viewer` | Read configuration and status |
 | `monitor` | Verbose health and metrics only |
 

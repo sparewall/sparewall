@@ -73,6 +73,7 @@ fn run(doc: &Document, activation: bool) -> Vec<Issue> {
     v.tls();
     v.secrets();
     if activation {
+        v.text();
         v.unbuilt();
         v.ntp_servers();
     }
@@ -3317,6 +3318,16 @@ impl Validator<'_> {
                 }
             }
         }
+        if let Some(r) = doc.backup.as_ref().and_then(|b| b.repository.as_deref()) {
+            // Neither restic nor the ssh it starts may read it as an option.
+            let host = r
+                .strip_prefix("sftp://")
+                .or_else(|| r.strip_prefix("sftp:"))
+                .unwrap_or(r);
+            if r.trim().is_empty() || r.starts_with('-') || host.starts_with('-') {
+                self.err("backup.repository", "not a restic repository");
+            }
+        }
         if let Some(b) = &doc.backup
             && let Some(r) = &b.retention
         {
@@ -3728,6 +3739,12 @@ impl Validator<'_> {
                                 "needs a secret:<name> reference",
                             );
                         }
+                        if d.provider == crate::providers::LEGO_EXEC {
+                            self.err(
+                                format!("{p}.acme.dns.provider"),
+                                "a certificate's job can't run a program",
+                            );
+                        }
                         if d.provider != "rfc2136" {
                             // lego's settings are environment variables.
                             for k in d.options.keys() {
@@ -3740,6 +3757,11 @@ impl Validator<'_> {
                                         format!("{p}.acme.dns.options.{}", seg(k)),
                                         "a lego provider's options are its environment \
                                          variables, e.g. GCE_PROJECT",
+                                    );
+                                } else if !crate::providers::lego_env_ok(k) {
+                                    self.err(
+                                        format!("{p}.acme.dns.options.{}", seg(k)),
+                                        "not an option a certificate can set",
                                     );
                                 }
                             }
@@ -3760,6 +3782,88 @@ impl Validator<'_> {
                     format!("unknown challenge {other:?}"),
                 ),
             }
+        }
+    }
+
+    /// Names and text go into the files of nft, networkd, Unbound and
+    /// others, where a line break or a quote would end the value it's in.
+    /// Nothing in a document needs one, but for PEM certificates and
+    /// comments, which are text of their own.
+    fn text(&mut self) {
+        let doc = crate::to_value(self.doc);
+        self.text_in(&doc, "", "");
+        let doc = self.doc;
+        for (name, v) in &doc.vpn {
+            for (pn, peer) in &v.peers {
+                // It becomes part of the key file's name.
+                if peer.preshared_key.is_some() && pn.contains('/') {
+                    self.err(
+                        format!("vpn.{}.peers.{}", seg(name), seg(pn)),
+                        "a peer with a preshared key can't have '/' in its name",
+                    );
+                }
+            }
+        }
+        let line = |s: &str| s.chars().any(|c| c.is_whitespace() || c == '"');
+        const NAME: &str = "a DNS name can't hold spaces or quotes";
+        if let Some(d) = &doc.dns {
+            if d.domain.as_deref().is_some_and(line) {
+                self.err("dns.domain", NAME);
+            }
+            for n in d.records.keys().filter(|n| line(n)) {
+                self.err(format!("dns.records.{}", seg(n)), NAME);
+            }
+        }
+        if doc.dns.as_ref().is_some_and(|d| d.domain.is_some())
+            && let Some(d) = &doc.dhcp
+        {
+            for (net, dn) in &d.networks {
+                for (n, r) in &dn.reservations {
+                    if line(r.hostname.as_deref().unwrap_or(n)) {
+                        self.err(format!("dhcp.{}.reservations.{}", seg(net), seg(n)), NAME);
+                    }
+                }
+            }
+        }
+    }
+
+    fn text_in(&mut self, v: &serde_json::Value, path: &str, key: &str) {
+        use serde_json::Value;
+        match v {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    // Checked where each provider's rules are known.
+                    if path.is_empty() && k == "provider_options" {
+                        continue;
+                    }
+                    let at = if path.is_empty() {
+                        seg(k).to_string()
+                    } else {
+                        format!("{path}.{}", seg(k))
+                    };
+                    if k.chars().any(|c| c.is_control() || c == '"') {
+                        self.err(
+                            at.clone(),
+                            "a name can't hold a quote, a line break or another control character",
+                        );
+                    }
+                    self.text_in(v, &at, k);
+                }
+            }
+            Value::Array(a) => {
+                for (i, v) in a.iter().enumerate() {
+                    self.text_in(v, &format!("{path}[{i}]"), key);
+                }
+            }
+            Value::String(s) => {
+                let lines = matches!(key, "ca" | "tls_ca" | "nts_ca" | "comment");
+                if s.chars()
+                    .any(|c| c.is_control() && !(lines && matches!(c, '\n' | '\r' | '\t')))
+                {
+                    self.err(path, "can't hold a line break or another control character");
+                }
+            }
+            _ => {}
         }
     }
 

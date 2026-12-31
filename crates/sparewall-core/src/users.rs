@@ -55,12 +55,28 @@ pub fn user_name_ok(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(c))
 }
 
+/// The longest password a login may carry, in bytes. SHA-crypt's time
+/// grows with the square of the password's length, so a long one would
+/// hold a CPU for seconds or minutes.
+pub const MAX_PASSWORD: usize = 1024;
+
+/// Whether a login's name and password are ones a user could have. Others
+/// are refused before anything counts, hashes or logs them.
+pub fn login_ok(name: &str, password: &str) -> bool {
+    user_name_ok(name) && password.len() <= MAX_PASSWORD
+}
+
 /// Whether a crypt(3) hash takes `password`. Logins check SHA-crypt
 /// hashes (`$5$`, `$6$`), which `sparewall passwd` and `sparewall user`
 /// make; another kind (a locked `!`, or one seeded with the identity)
 /// never matches, though it is checked against [`DUMMY_HASH`] all the
 /// same so that refusing it takes as long as a wrong password.
+///
+/// Slow on purpose, so never call it with the coordinator locked.
 pub fn verify(hash: &str, password: &str) -> bool {
+    if password.len() > MAX_PASSWORD {
+        return false;
+    }
     use sha_crypt::password_hash::PasswordVerifier;
     let sha = hash.starts_with("$5$") || hash.starts_with("$6$");
     let ok = sha_crypt::ShaCrypt::default()
@@ -193,21 +209,33 @@ impl<S: System> Coordinator<S> {
         Ok(true)
     }
 
-    /// Check a password and open a session: the session token (shown
-    /// once) and its record. `None` for a wrong user or password.
-    pub fn login(
+    /// The hash to check a login for `name` against: the user's, or
+    /// [`DUMMY_HASH`] when there is none. The caller checks it with
+    /// [`verify`], outside the coordinator's lock, and then calls
+    /// [`Self::login_verified`].
+    pub fn login_hash(&mut self, name: &str) -> Result<String, Error> {
+        let record = if user_name_ok(name) {
+            self.user_record(name)?
+        } else {
+            None
+        };
+        Ok(record.map_or_else(|| DUMMY_HASH.into(), |r| r.hash))
+    }
+
+    /// Finish a login: with `verified`, the hash its password matched, a
+    /// session for the user, unless the user was removed or its password
+    /// changed in the meantime.
+    pub fn login_verified(
         &mut self,
         name: &str,
-        password: &str,
+        verified: Option<&str>,
     ) -> Result<Option<(String, TokenInfo)>, Error> {
         let record = if user_name_ok(name) {
             self.user_record(name)?
         } else {
             None
         };
-        let hash = record.as_ref().map_or(DUMMY_HASH, |r| r.hash.as_str());
-        let ok = verify(hash, password);
-        let Some(r) = record.filter(|_| ok) else {
+        let Some(r) = record.filter(|r| verified == Some(r.hash.as_str())) else {
             tracing::info!(user = name, "refused a login");
             return Ok(None);
         };

@@ -265,13 +265,13 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
         s.push_str(&passthrough::unbound_server(o));
     }
     if let Some(domain) = &dns.domain {
-        let d = domain.trim_end_matches('.');
+        let d = quoted(domain.trim_end_matches('.'));
         writeln!(s, "    private-domain: \"{d}\"").unwrap();
         writeln!(s, "    local-zone: \"{d}.\" static").unwrap();
     }
     // Reverse records only with a domain, for the names as they are in it.
     for l in sparewall_config::local_names(doc) {
-        let (n, a) = (&l.name, l.address);
+        let (n, a) = (quoted(&l.name), l.address);
         let kind = if a.is_ipv6() { "AAAA" } else { "A" };
         writeln!(s, "    local-data: \"{n}. IN {kind} {a}\"").unwrap();
         if l.reverse && dns.domain.is_some() {
@@ -338,6 +338,12 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
         },
     );
     Ok(())
+}
+
+/// A name for use between quotes: validation refuses the characters this
+/// takes out.
+fn quoted(name: &str) -> String {
+    name.replace(|c: char| c == '"' || c == '\\' || c.is_control(), "_")
 }
 
 /// What Unbound reads only when it starts, so that a change to it

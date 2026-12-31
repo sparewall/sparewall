@@ -160,7 +160,7 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) {
         {
             writeln!(
                 s,
-                "    unicast_src_ip {}\n    unicast_peer {{\n        {}\n    }}",
+                "    unicast_src_ip {}\n    check_unicast_src\n    unicast_peer {{\n        {}\n    }}",
                 own.0.addr(),
                 other.0.addr()
             )

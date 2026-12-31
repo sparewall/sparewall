@@ -178,6 +178,27 @@ roles_are MASTER BACKUP "after VRRP came back"
 vrrp_clear() { status "$1" | jq -e '[.health.checks[] | select(.name == "vrrp")] == []'; }
 for n in fw1 fw2; do wait_for 60 "$n's vrrp check to clear" vrrp_clear "$n"; done
 
+log "VRRP comes only from the peer, unrouted: anyone else's never reaches keepalived"
+# Empty packets of its protocol, from a client and from the peer with a
+# routed packet's TTL. What the node's own rules let through is counted
+# after them.
+at fw1 'printf "table inet vrrpcount {\n chain c {\n type filter hook input priority 10;\n ip protocol vrrp ip ttl 64 counter\n ip protocol vrrp ip ttl 255 counter\n }\n}\n" | sudo nft -f -' \
+    || fail "cannot count VRRP on fw1"
+send='import socket,sys
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, 112)
+s.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, 64)
+for _ in range(5): s.sendto(bytes(8), (sys.argv[1], 0))'
+users1=$(at fw1 "ip -j -4 addr show users" | jq -r '[.[0].addr_info[].local][0]')
+ns users python3 -I -c "$send" "$users1"
+at fw2 "sudo python3 -I - $users1" <<< "$send"
+sleep 3
+vrrp_let_in() { at fw1 'sudo nft -j list table inet vrrpcount' | jq -c '[.nftables[].rule?.expr[]?.counter?.packets // empty]'; }
+read -r routed own < <(vrrp_let_in | jq -r '"\(.[0]) \(.[1])"')
+[ "$routed" = 0 ] || fail "fw1 took $routed VRRP packets that weren't its peer's"
+at fw1 'sudo nft delete table inet vrrpcount' || fail "cannot stop counting VRRP on fw1"
+roles_are MASTER BACKUP "after VRRP from others"
+echo "none taken from others; $own from the peer (a backup sends none)"
+
 log "a connection through the pair"
 dhcp_script
 got_lease() { ns users busybox udhcpc -i eth0 -n -q -t 5 -T 3 -s "$WORK/udhcpc.sh" >/dev/null 2>&1; }

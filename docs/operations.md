@@ -245,7 +245,18 @@ SPAREWALL_TOKEN=$(cat ci.token) sparewall set networks.users.mtu=1400
 | `monitor` | Health (and over HTTPS, verbose health and `/metrics`) |
 | `viewer` | Also read the configuration, history, status and events; validate; check for upgrades |
 | `operator` | Also apply, confirm, roll back, sync and fail over |
-| `admin` | Also secrets, tokens, backups, VPN client configurations, upgrades, acknowledging health checks, and turning `management.anti_lockout` off |
+| `admin` | Also secrets, and in the configuration which credentials are used and where they are sent (see below), tokens, backups, VPN client configurations, upgrades, acknowledging health checks, and turning `management.anti_lockout` off |
+
+Credentials go where the configuration says, so only an `admin` can add
+or change these (an `operator` can remove them, and change the settings
+around them):
+
+- `dns.dynamic.<name>`: `credentials`, `provider` and `options`
+- `blocklists.<name>`: `credentials`, and the `url` of a list that has them
+- `backup`: `repository` and `credentials`
+- `tls.certificates.<name>.acme`: `directory`, `ca`, `dns` and `eab`
+
+A rollback that brings one back needs an `admin` too.
 
 A refused call exits with code 6. Changes made with a token are
 recorded as `token <name>` in the history and in the journal. Revoking
@@ -1659,7 +1670,9 @@ Any other `provider` is a [lego provider](https://go-acme.github.io/lego/dns/)
 code (`gcloud`, `cloudflare`, `route53`...). lego runs the order in its
 container. The credentials secret holds the provider's secret variables
 as `KEY=value` lines, and `options` its other variables, plus lego's own
-(`LEGO_DNS_RESOLVERS`, `LEGO_DNS_PROPAGATION_WAIT`):
+for reaching the CA and the DNS (`LEGO_DNS_RESOLVERS`,
+`LEGO_DNS_PROPAGATION_WAIT`). Its others, such as hooks, and the `exec`
+provider are refused: a certificate's job runs no other program.
 
 ```shell
 printf 'CLOUDFLARE_DNS_API_TOKEN=%s\n' "$TOKEN" | sparewall secret set cloudflare-dns

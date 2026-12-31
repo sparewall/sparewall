@@ -469,3 +469,33 @@ fn files_and_the_description() {
     let r = request(&n, "GET", "/%2e%2e/secret", &[], "");
     assert_ne!(r.body.as_slice(), b"no");
 }
+
+/// A stranger's request gets little room, and a long password no work.
+#[test]
+fn logins_are_small_and_quick_to_refuse() {
+    let Some(n) = start() else { return };
+    let csrf = [("X-Sparewall-Request", "1")];
+    let login = |user: &str, password: &str| {
+        let t0 = Instant::now();
+        let r = call(
+            &n,
+            "org.sparewall.Auth.Login",
+            &csrf,
+            json!({"user": user, "password": password}),
+        );
+        (r.status, t0.elapsed())
+    };
+    assert_eq!(login("nobody", &"a".repeat(64 << 10)).0, 413);
+    let (status, took) = login("nobody", &"a".repeat(8 << 10));
+    assert_eq!(status, 401);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(login("Not A Name", "x").0, 401);
+    // The same without a token for any other call.
+    let r = call(
+        &n,
+        "org.sparewall.Firewall.Validate",
+        &[],
+        json!({"config": {"x": "a".repeat(64 << 10)}}),
+    );
+    assert_eq!(r.status, 413);
+}

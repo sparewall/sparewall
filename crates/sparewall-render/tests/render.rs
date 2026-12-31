@@ -3710,3 +3710,51 @@ fn a_partial_device_cap_replaces_the_networks_both_ways() {
         panic!("nft rejected the ruleset:\n{e}");
     }
 }
+
+/// Adverts are taken from the peer's own address, unrouted, and from
+/// nobody else.
+#[test]
+fn vrrp_only_from_the_peer_on_the_link() {
+    for (node, peer) in [("fw1", "fw2"), ("fw2", "fw1")] {
+        let doc = example("pair.yaml");
+        let r = render(&doc, node).unwrap();
+        let script = &r.files[&format!("{}/{}", Subsystem::Nft.dir(), nft::SCRIPT)];
+        let rules: Vec<&str> = script
+            .lines()
+            .filter(|l| l.contains("\"infra:vrrp\""))
+            .collect();
+        let nets: Vec<_> = doc.networks.values().filter(|n| n.vip.is_some()).collect();
+        assert_eq!(rules.len(), nets.len(), "{rules:?}");
+        for n in nets {
+            let from = format!(
+                "ip saddr {} ip ttl 255 ip protocol vrrp accept",
+                n.addresses[peer].0.addr()
+            );
+            assert!(rules.iter().any(|l| l.contains(&from)), "{from}: {rules:?}");
+        }
+    }
+    let mut doc = example("pair.yaml");
+    doc.cluster.vrrp = Some(serde_json::from_value(serde_json::json!({"unicast": true})).unwrap());
+    let conf = &render(&doc, "fw1").unwrap().files["keepalived/keepalived.conf"];
+    assert!(conf.contains("check_unicast_src"), "{conf}");
+}
+
+/// Validation refuses these names; the renderer keeps them in place all
+/// the same.
+#[test]
+fn a_name_cannot_leave_its_quotes() {
+    let mut doc = example("standalone.yaml");
+    let f = doc.forwards.values().next().expect("a forward").clone();
+    doc.forwards
+        .insert("x\"\n}\n}\ntable inet other {}\n#".into(), f);
+    let r = render(&doc, "fw1").unwrap();
+    let script = &r.files[&format!("{}/{}", Subsystem::Nft.dir(), nft::SCRIPT)];
+    assert!(
+        !script.lines().any(|l| l.starts_with("table inet other")),
+        "{script}"
+    );
+    assert!(
+        script.contains("forward:x__}_}_table inet other {}_#"),
+        "{script}"
+    );
+}

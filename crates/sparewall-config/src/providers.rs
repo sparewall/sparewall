@@ -174,6 +174,37 @@ pub fn switch_warnings(old: &Document, new: &Document) -> Vec<String> {
     out
 }
 
+/// Whether a certificate's job may set the environment variable `name`:
+/// a DNS provider's own, or one of lego's that says how to reach the CA
+/// and the DNS. lego reads the rest of its command line from `LEGO_*`
+/// variables too, commands to run included, and the `exec` provider's
+/// name a program.
+pub fn lego_env_ok(name: &str) -> bool {
+    const ALLOWED: &[&str] = &[
+        "LEGO_CA_CERTIFICATES",
+        "LEGO_CA_SERVER_NAME",
+        "LEGO_CA_SYSTEM_CERT_POOL",
+        "LEGO_CERT_TIMEOUT",
+        "LEGO_DISABLE_CNAME_SUPPORT",
+        "LEGO_EAB",
+        "LEGO_EAB_HMAC",
+        "LEGO_EAB_KID",
+        "LEGO_HTTP_TIMEOUT",
+        "LEGO_IPV4_ONLY",
+        "LEGO_IPV6_ONLY",
+        "LEGO_OVERALL_REQUEST_LIMIT",
+        "LEGO_PREFERRED_CHAIN",
+        "LEGO_PROFILE",
+    ];
+    if name.starts_with("LEGO_") {
+        return name.starts_with("LEGO_DNS_") || ALLOWED.contains(&name);
+    }
+    !name.starts_with("EXEC_")
+}
+
+/// lego's provider that runs a program, which no node has a use for.
+pub const LEGO_EXEC: &str = "exec";
+
 #[cfg(test)]
 mod tests {
     use super::*;

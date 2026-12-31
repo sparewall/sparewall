@@ -237,6 +237,42 @@ fn unbound_value(v: &Value) -> Option<String> {
     }
 }
 
+/// Whether a value is one option's. Unbound takes several options on one
+/// line, so an unquoted `name:` after the first word starts another. (An
+/// IPv6 address isn't one.)
+fn unbound_one_option(s: &str) -> bool {
+    let mut rest = s.trim_start();
+    let mut first = true;
+    while let Some(c) = rest.chars().next() {
+        let end = if c == '"' || c == '\'' {
+            match rest[1..].find(c) {
+                Some(i) => i + 2,
+                None => return false,
+            }
+        } else {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .unwrap_or(rest.len());
+            let word = &rest[..end];
+            if !first
+                && word.parse::<ipnet::IpNet>().is_err()
+                && word.parse::<std::net::IpAddr>().is_err()
+                && word.split_once(':').is_some_and(|(k, _)| {
+                    !k.is_empty()
+                        && k.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+            {
+                return false;
+            }
+            end.max(1)
+        };
+        first = false;
+        rest = rest[end..].trim_start();
+    }
+    true
+}
+
 /// An Unbound clause's options as lines, indented: a list gives the
 /// option once per item.
 fn unbound_lines(opts: &Map<String, Value>, out: &mut String) {
@@ -561,6 +597,9 @@ impl Checker {
                     }
                     Value::String(s) if s.chars().any(char::is_control) => {
                         self.err(&path, "a value can't hold a line break or other control character");
+                    }
+                    Value::String(s) if !unbound_one_option(s) => {
+                        self.err(&path, "holds more than this option's value: give another option its own key");
                     }
                     Value::String(_) | Value::Bool(_) | Value::Number(_) => {}
                     _ => self.err(

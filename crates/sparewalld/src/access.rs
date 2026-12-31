@@ -574,6 +574,74 @@ mod tests {
         }
     }
 
+    /// An operator can't say where credentials are sent, though an admin's
+    /// stay as they are through an operator's other changes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_an_admin_says_where_credentials_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_core, f) = firewall(dir.path());
+        let server = serve(dir.path(), f);
+        let test = async {
+            let mut root = connect(dir.path(), "root.sock").await;
+            let operator = root
+                .create_token("ci", "operator", None)
+                .await
+                .unwrap()
+                .unwrap()
+                .token;
+            let mut c = connect(dir.path(), "api.sock").await;
+            c.bind(&operator).await.unwrap().unwrap();
+            c.apply(&doc(), 0, None, None, None).await.unwrap().unwrap();
+            let mut list = doc();
+            list["blocklists"] = json!({"x": {
+                "url": "https://lists.example/a", "credentials": "secret:x"}});
+            let e = c
+                .apply(&list, 1, None, None, None)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(role_of(e), "operator");
+            let r = root
+                .apply(&list, 1, None, None, None)
+                .await
+                .unwrap()
+                .unwrap();
+            let base = r.generation.id;
+            let mut moved = list.clone();
+            moved["blocklists"]["x"]["url"] = json!("https://other.example/a");
+            let e = c
+                .apply(&moved, base, None, None, None)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(role_of(e), "operator");
+            list["blocklists"]["x"]["refresh"] = json!("2h");
+            let r = c
+                .apply(&list, base, None, None, None)
+                .await
+                .unwrap()
+                .unwrap();
+            let base = r.generation.id;
+            // Dropping a use is anyone's; rolling back to it isn't.
+            let r = c
+                .apply(&doc(), base, None, None, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(r.generation.id > base);
+            let e = c
+                .rollback(Some(base as i64), None, None)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(role_of(e), "operator");
+        };
+        tokio::select! {
+            () = server => unreachable!(),
+            () = test => {}
+        }
+    }
+
     /// docs/api/openapi.json is the description generated from the
     /// interfaces this socket serves (`SPAREWALL_UPDATE_OPENAPI=1`
     /// rewrites it).

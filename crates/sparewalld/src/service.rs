@@ -538,7 +538,18 @@ where
         config: Value,
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<ValidateReply, FirewallError> {
-        let warnings = with_core(&fw.core, &fw.events, move |c| c.validate(config)).await?;
+        // A checker's message quotes what it read, so it goes only to those
+        // who could apply the document.
+        let full = fw.role().is_none_or(|r| r.allows(Role::Operator));
+        let warnings = with_core_raw(&fw.core, &fw.events, move |c| c.validate(config))
+            .await
+            .map_err(|e| match e {
+                Error::Check(m) if !full => {
+                    tracing::info!(error = m, "a viewer's configuration failed the dry run");
+                    FirewallError::invalid(vec!["dry run: this configuration does not load".into()])
+                }
+                e => to_api_error(e),
+            })?;
         Ok(ValidateReply {
             warnings: warnings.iter().map(ToString::to_string).collect(),
             issues: Some(warnings.into_iter().map(api_issue).collect()),
@@ -1348,13 +1359,34 @@ where
             role: "none".into(),
             reason: Some(reason.into()),
         };
+        if !sparewall_core::users::login_ok(&user, &password) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            return Err(refused("wrong user name or password"));
+        }
         let name = user.clone();
         let exists = with_core(&fw.core, &fw.events, move |c| c.user_exists(&name)).await?;
         if !fw.logins.attempt(&user, exists) {
             return Err(refused("too many failed logins; try again later"));
         }
         let name = user.clone();
-        let found = with_core(&fw.core, &fw.events, move |c| c.login(&name, &password)).await?;
+        let hash = with_core(&fw.core, &fw.events, move |c| c.login_hash(&name)).await?;
+        // Off the coordinator's lock, which health checks need, and one at
+        // a time, so that logins can't take every CPU.
+        let verified = {
+            let _turn = fw.logins.turn().await;
+            tokio::task::spawn_blocking(move || {
+                sparewall_core::users::verify(&hash, &password).then_some(hash)
+            })
+            .await
+            .map_err(|e| FirewallError::ApplyFailed {
+                message: e.to_string(),
+            })?
+        };
+        let name = user.clone();
+        let found = with_core(&fw.core, &fw.events, move |c| {
+            c.login_verified(&name, verified.as_deref())
+        })
+        .await?;
         let Some((token, t)) = found else {
             // Slows guessing on one connection; others are not held up.
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -2167,7 +2199,7 @@ fn parse_role(role: &str) -> Result<Role, FirewallError> {
 /// [`Self::NAMES`], emptied when it fills, and are refused the same way
 /// as users meanwhile, so the refusal does not tell which names are users.
 #[derive(Clone, Default)]
-pub struct Logins(Arc<Mutex<LoginCounts>>);
+pub struct Logins(Arc<Mutex<LoginCounts>>, Arc<tokio::sync::Mutex<()>>);
 
 type Counts = std::collections::HashMap<String, (u32, std::time::Instant)>;
 
@@ -2183,6 +2215,11 @@ impl Logins {
     const WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
     /// Names that are not users tracked at once.
     const NAMES: usize = 10_000;
+
+    /// Wait for this login's turn to have its password checked.
+    pub(crate) async fn turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.1.clone().lock_owned().await
+    }
 
     /// Count an attempt for `user` (a user or not, as `exists` says)
     /// before its password is checked, so that attempts made at once

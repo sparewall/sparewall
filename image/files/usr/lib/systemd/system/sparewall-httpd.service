@@ -22,6 +22,10 @@ RuntimeDirectory=sparewall-httpd
 RuntimeDirectoryMode=0750
 UMask=0077
 
+# Its memory is its callers' requests: past this it restarts alone, and
+# the coordinator isn't what the kernel picks.
+MemoryMax=256M
+
 # Sandboxing (design: "Host hardening"). It holds no authority: it talks
 # only to the coordinator's restricted socket, with each caller's token,
 # and serves the UI's files from /usr.

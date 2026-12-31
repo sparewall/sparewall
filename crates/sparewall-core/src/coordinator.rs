@@ -279,6 +279,38 @@ fn bootstrap_generation() -> Generation {
     }
 }
 
+/// What a document does with secrets it sends somewhere: by path, the
+/// secret with the server and options beside it. (Keys for tunnels and
+/// certificates stay on the node, so they aren't here.)
+fn credential_uses(doc: &Document) -> BTreeMap<String, Value> {
+    use serde_json::json;
+    let mut out = BTreeMap::new();
+    for (n, d) in doc.dns.iter().flat_map(|d| &d.dynamic) {
+        out.insert(
+            format!("dns.dynamic.{n}"),
+            json!([d.credentials, d.provider, d.options]),
+        );
+    }
+    for (n, b) in &doc.blocklists {
+        if b.credentials.is_some() {
+            out.insert(format!("blocklists.{n}"), json!([b.credentials, b.url]));
+        }
+    }
+    // The bundle holds every secret, under the repository's password.
+    if let Some(b) = doc.backup.as_ref().filter(|b| b.repository.is_some()) {
+        out.insert("backup".into(), json!([b.credentials, b.repository]));
+    }
+    for (n, c) in doc.tls.iter().flat_map(|t| &t.certificates) {
+        if let Some(a) = &c.acme {
+            out.insert(
+                format!("tls.certificates.{n}.acme"),
+                json!([a.directory, a.ca, a.dns, a.eab]),
+            );
+        }
+    }
+    out
+}
+
 impl<S: System> Coordinator<S> {
     pub fn new(store: Store, sys: S, identity: Identity) -> Self {
         let peer_reads = load_peer_reads(store.root());
@@ -737,6 +769,7 @@ impl<S: System> Coordinator<S> {
         doc.schema = sparewall_config::schema::revision(&sparewall_config::to_value(&doc));
         self.check_peer_reads(&doc)?;
         self.check_anti_lockout(&doc, opts.role)?;
+        self.check_credential_uses(&doc, opts.role)?;
         if let Some(old) = self.active_document()? {
             warnings.extend(sparewall_config::providers::switch_warnings(&old, &doc));
         }
@@ -1106,6 +1139,30 @@ impl<S: System> Coordinator<S> {
                 role: role.as_str().into(),
                 reason: "only an admin may turn off management.anti_lockout".into(),
             });
+        }
+        Ok(())
+    }
+
+    /// Only an admin may say which secret is used as credentials, and for
+    /// what: whoever does can have it sent to a server of theirs, and
+    /// secrets are the admin's. Taking a use away is anyone's.
+    fn check_credential_uses(&self, doc: &Document, role: Option<Role>) -> Result<(), Error> {
+        let Some(role) = role.filter(|r| !r.allows(Role::Admin)) else {
+            return Ok(());
+        };
+        let now = self
+            .active_document()?
+            .map(|d| credential_uses(&d))
+            .unwrap_or_default();
+        for (path, u) in credential_uses(doc) {
+            if now.get(&path) != Some(&u) {
+                return Err(Error::Denied {
+                    role: role.as_str().into(),
+                    reason: format!(
+                        "only an admin may set the credentials {path} uses, or where they are sent"
+                    ),
+                });
+            }
         }
         Ok(())
     }
