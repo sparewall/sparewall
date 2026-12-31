@@ -11,8 +11,8 @@ use futures_util::{StreamExt, pin_mut};
 use serde_json::{Value, json};
 use sparewall_api::{
     ApplyReply, AuthProxy, ClusterProxy, DeviceState, DiagnosticsProxy, DiscoveredDevice,
-    FirewallError, FirewallProxy, Generation, LogEntry, MetricsProxy, Neighbour, QueryReply, Route,
-    RuleHit, SecretsProxy, UpgradeProxy, VpnProxy,
+    FirewallError, FirewallProxy, Generation, HitsReply, LogEntry, MetricsProxy, Neighbour,
+    QueryReply, Route, RuleHit, SecretsProxy, UpgradeProxy, VpnProxy,
 };
 use sparewall_config::{Format, path};
 
@@ -1381,6 +1381,75 @@ fn short_hash(h: &str) -> &str {
     &h[..h.len().min(12)]
 }
 
+/// The newest `lines` hits, over as many calls as that takes: with some
+/// filters a node looks through only so many entries a call (#654). Also
+/// why it stopped, if a later call failed: what was found is still good.
+async fn search_hits(
+    lines: Option<i64>,
+    mut ask: impl AsyncFnMut(Option<i64>, Option<String>) -> Result<HitsReply, Fail>,
+) -> Result<(Vec<RuleHit>, Option<Fail>), Fail> {
+    let wanted = lines.unwrap_or(100);
+    let r = ask(Some(wanted), None).await?;
+    let (mut hits, mut older) = (r.hits, r.older);
+    let t0 = Instant::now();
+    let mut said = false;
+    while let Some(before) = older.take() {
+        let left = wanted - hits.len() as i64;
+        if left <= 0 {
+            break;
+        }
+        if !said && t0.elapsed() > Duration::from_secs(3) {
+            eprintln!("note: searching older entries; --since limits how far back");
+            said = true;
+        }
+        match ask(Some(left), Some(before)).await {
+            Ok(r) => {
+                hits.extend(r.hits);
+                older = r.older;
+            }
+            Err(e) => return Ok((hits, Some(e))),
+        }
+    }
+    Ok((hits, None))
+}
+
+/// Wait for a follow's first reply, which says it has started. It has no
+/// entry; one that comes all the same is returned.
+async fn started<T>(
+    new: &mut Option<impl futures_util::Stream<Item = Result<Option<T>, Fail>> + Unpin>,
+) -> Result<Option<T>, Fail> {
+    match new {
+        Some(s) => s.next().await.transpose().map(Option::flatten),
+        None => Ok(None),
+    }
+}
+
+/// Print what is logged from now on. The follow started before the past
+/// (`seen`) was read, so nothing falls between the two (#655), and what is
+/// in both is printed once.
+async fn follow_on<T: PartialEq>(
+    first: Option<T>,
+    mut new: impl futures_util::Stream<Item = Result<Option<T>, Fail>> + Unpin,
+    mut seen: Vec<T>,
+    mut print: impl FnMut(&T),
+) -> Result<(), Fail> {
+    let mut next = first;
+    loop {
+        if let Some(e) = next {
+            match seen.iter().position(|s| *s == e) {
+                Some(i) => {
+                    seen.swap_remove(i);
+                }
+                None => print(&e),
+            }
+        }
+        next = match new.next().await {
+            Some(r) => r?,
+            None => return Ok(()),
+        };
+    }
+}
+
 fn generation_line(g: &Generation) -> String {
     format!(
         "{:>5}  {:<12}  {:<20}  {:<9}  {}",
@@ -2165,6 +2234,20 @@ impl App {
                 node,
             } => {
                 let units = (!unit.is_empty()).then_some(unit.as_slice());
+                // Followed from before the past is read: see `follow_on`.
+                let mut conn = match follow {
+                    true => Some(self.conn().await?),
+                    false => None,
+                };
+                let mut new = match &mut conn {
+                    Some(c) => Some(Box::pin(
+                        c.follow_logs(units, priority.as_deref(), grep.as_deref(), node.as_deref())
+                            .await?
+                            .map(|r| Ok::<_, Fail>(r??.entry)),
+                    )),
+                    None => None,
+                };
+                let first = started(&mut new).await?;
                 let r = self
                     .conn()
                     .await?
@@ -2190,17 +2273,8 @@ impl App {
                         print_entry(e, self.output);
                     }
                 }
-                if follow {
-                    let mut conn = self.conn().await?;
-                    let stream = conn
-                        .follow_logs(units, priority.as_deref(), grep.as_deref(), node.as_deref())
-                        .await?;
-                    pin_mut!(stream);
-                    while let Some(item) = stream.next().await {
-                        if let Some(e) = item??.entry {
-                            print_entry(&e, self.output);
-                        }
-                    }
+                if let Some(new) = new {
+                    follow_on(first, new, r.entries, |e| print_entry(e, self.output)).await?;
                 }
             }
             Cmd::Hits {
@@ -2214,49 +2288,61 @@ impl App {
                 follow,
                 node,
             } => {
-                let r = self
-                    .conn()
-                    .await?
-                    .hits(
-                        rule.as_deref(),
-                        pair.as_deref(),
-                        addr.as_deref(),
-                        port,
-                        since.as_deref(),
-                        until.as_deref(),
-                        lines,
-                        None,
-                        node.as_deref(),
-                    )
-                    .await??;
-                let structured = matches!(self.output, Some(Output::Json) | Some(Output::Yaml));
-                if structured && !follow {
-                    print_value(
-                        &serde_json::to_value(&r.hits).unwrap_or_default(),
-                        self.output,
-                    );
-                } else {
-                    for h in r.hits.iter().rev() {
-                        print_hit(h, self.output);
-                    }
-                }
-                if follow {
-                    let mut conn = self.conn().await?;
-                    let stream = conn
-                        .follow_hits(
+                let mut conn = match follow {
+                    true => Some(self.conn().await?),
+                    false => None,
+                };
+                let mut new = match &mut conn {
+                    Some(c) => Some(Box::pin(
+                        c.follow_hits(
                             rule.as_deref(),
                             pair.as_deref(),
                             addr.as_deref(),
                             port,
                             node.as_deref(),
                         )
-                        .await?;
-                    pin_mut!(stream);
-                    while let Some(item) = stream.next().await {
-                        if let Some(h) = item??.hit {
-                            print_hit(&h, self.output);
-                        }
+                        .await?
+                        .map(|r| Ok::<_, Fail>(r??.hit)),
+                    )),
+                    None => None,
+                };
+                let first = started(&mut new).await?;
+                let mut past = self.conn().await?;
+                let (hits, stopped) = search_hits(lines, async |limit, before| {
+                    Ok(past
+                        .hits(
+                            rule.as_deref(),
+                            pair.as_deref(),
+                            addr.as_deref(),
+                            port,
+                            since.as_deref(),
+                            until.as_deref(),
+                            limit,
+                            before.as_deref(),
+                            node.as_deref(),
+                        )
+                        .await??)
+                })
+                .await?;
+                if let Some(e) = stopped {
+                    eprintln!(
+                        "note: older entries weren't searched ({}); --until goes further back",
+                        e.message
+                    );
+                }
+                let structured = matches!(self.output, Some(Output::Json) | Some(Output::Yaml));
+                if structured && !follow {
+                    print_value(
+                        &serde_json::to_value(&hits).unwrap_or_default(),
+                        self.output,
+                    );
+                } else {
+                    for h in hits.iter().rev() {
+                        print_hit(h, self.output);
                     }
+                }
+                if let Some(new) = new {
+                    follow_on(first, new, hits, |h| print_hit(h, self.output)).await?;
                 }
             }
             Cmd::Secret(SecretCmd::Set {
@@ -3238,6 +3324,67 @@ mod tests {
         Cli::command().debug_assert();
         let c = Cli::try_parse_from(["sparewall", "ping", "192.0.2.1", "-n", "2", "--from", "lan"]);
         assert!(c.is_ok(), "{:?}", c.err());
+    }
+
+    fn a_hit(usec: i64) -> RuleHit {
+        serde_json::from_value(serde_json::json!({
+            "time": "", "usec": usec, "rule": "users->self:ssh", "packet": "tcp",
+        }))
+        .unwrap()
+    }
+
+    /// #654: a match older than what one call looks through is found.
+    #[tokio::test]
+    async fn hits_are_searched_past_the_first_page() {
+        // Pages as a node gives them: no match, one, then two and more.
+        let pages = [vec![], vec![9], vec![8, 7], vec![6]];
+        let search = async |lines: Option<i64>, fails_at: usize| {
+            let mut asked = vec![];
+            let r = super::search_hits(lines, async |limit, before: Option<String>| {
+                let n: usize = before.map_or(0, |b| b.parse().unwrap());
+                asked.push(limit.unwrap());
+                if n == fails_at {
+                    return Err(super::Fail::other("no"));
+                }
+                Ok(super::HitsReply {
+                    hits: pages[n].iter().map(|u| a_hit(*u)).collect(),
+                    older: (n + 1 < pages.len()).then(|| (n + 1).to_string()),
+                })
+            })
+            .await;
+            r.map(|(h, e)| {
+                let usecs: Vec<i64> = h.iter().map(|h| h.usec).collect();
+                (usecs, e.is_some(), asked)
+            })
+        };
+        let all = search(None, 99).await.unwrap();
+        assert_eq!(all, (vec![9, 8, 7, 6], false, vec![100, 100, 99, 97]));
+        // Only as many as asked for.
+        let some = search(Some(3), 99).await.unwrap();
+        assert_eq!(some, (vec![9, 8, 7], false, vec![3, 3, 2]));
+        // A later page that fails is said; the first one's failure is all.
+        assert_eq!(search(None, 2).await.unwrap().0, [9]);
+        assert!(search(None, 2).await.unwrap().1);
+        assert!(search(None, 0).await.is_err());
+    }
+
+    /// #655: an entry logged while the past was read comes once, whether
+    /// or not the past has it.
+    #[tokio::test]
+    async fn following_neither_misses_nor_repeats() {
+        let mut new = Some(futures_util::stream::iter(
+            [None, Some(3), Some(4), Some(5), Some(5)].map(|u| Ok(u.map(a_hit))),
+        ));
+        let first = super::started(&mut new).await.unwrap();
+        assert!(first.is_none());
+        // Read after the follow started: 3 is in both, 4 isn't, and one of
+        // two entries that look the same.
+        let past = vec![a_hit(5), a_hit(3), a_hit(2)];
+        let mut printed = vec![];
+        super::follow_on(first, new.unwrap(), past, |h| printed.push(h.usec))
+            .await
+            .unwrap();
+        assert_eq!(printed, [4, 5]);
     }
 
     #[test]

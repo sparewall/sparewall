@@ -1535,7 +1535,9 @@ sparewall hits -f                              # and new hits as they come
 A rule matches exactly (`users->self:ssh`, `guests->users:default`,
 `forward:web`). A zone pair, an address or prefix and a port each match
 either end of the packet; with any of them, a call looks at up to 5000
-hits and the next page goes on from there. Over the HTTP API:
+hits and the next page goes on from there. The command goes on by itself
+until it has as many as you asked for or there are no more, which can take
+a while on a node with a long journal: `--since` limits it. Over the HTTP API:
 `org.sparewall.Diagnostics.Hits` and `FollowHits`.
 
 ### The peer's diagnostics
