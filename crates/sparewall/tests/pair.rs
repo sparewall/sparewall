@@ -107,6 +107,8 @@ impl Node {
             .arg(self.dir.join("state"))
             .arg("--socket")
             .arg(self.dir.join("fw.sock"))
+            .arg("--api-socket")
+            .arg(self.dir.join("api.sock"))
             .arg("--identity")
             .arg(self.dir.join("id.yaml"))
             .args(["--fake-system", "--https", "off"])
@@ -140,6 +142,7 @@ impl Node {
             let _ = c.wait();
         }
         let _ = std::fs::remove_file(self.dir.join("fw.sock"));
+        let _ = std::fs::remove_file(self.dir.join("api.sock"));
     }
 
     fn sw(&self, args: &[&str]) -> Output {
@@ -650,5 +653,104 @@ fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
             );
             std::thread::sleep(Duration::from_millis(500));
         }
+    }
+}
+
+/// Ending a divergence by hand keeps one node's configuration, so what
+/// only an admin may change, only an admin may bring in that way.
+#[test]
+fn an_operators_sync_brings_in_no_credentials() {
+    if reexec("an_operators_sync_brings_in_no_credentials") {
+        return;
+    }
+    for a in ["169.254.77.1/30", "169.254.77.2/30"] {
+        assert!(
+            Command::new("ip")
+                .args(["addr", "add", a, "dev", "lo"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert!(
+        Command::new("ip")
+            .args(["link", "set", "lo", "up"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let root = tempfile::tempdir().unwrap();
+    let doc = pair_doc(root.path());
+    let doc = doc.to_str().unwrap();
+    let mut fw1 = Node::new(root.path(), "fw1");
+    let mut fw2 = Node::new(root.path(), "fw2");
+    fw1.ok(&["apply", "-f", doc, "--confirm", "0"]);
+    fw2.ok(&["apply", "-f", doc, "--confirm", "0"]);
+    for n in [&fw1, &fw2] {
+        n.wait("in sync", |s| s["sync"]["state"] == "in-sync");
+    }
+    let change = |n: &Node, set: &[&str]| {
+        let mut args = vec!["set"];
+        args.extend(set);
+        args.extend(["--confirm", "0", "--allow-diverge"]);
+        n.ok(&args);
+    };
+    let unreachable = |n: &Node| {
+        n.wait("peer unreachable", |s| {
+            s["sync"]["state"] == "peer-unreachable"
+        });
+    };
+    // Apart, an admin gives fw1 credentials to use, and fw2 changes too.
+    fw2.stop();
+    unreachable(&fw1);
+    change(
+        &fw1,
+        &[
+            "backup.enabled=true",
+            "backup.repository=rest:https://backup.example.org/fw",
+            "backup.credentials=secret:backup-env",
+        ],
+    );
+    fw1.stop();
+    fw2.start();
+    unreachable(&fw2);
+    change(&fw2, &["networks.users.mtu=1400"]);
+    fw1.start();
+    for n in [&fw1, &fw2] {
+        n.wait("divergence", |s| s["sync"]["state"] == "diverged");
+    }
+
+    let as_operator = |n: &Node, from: &str| {
+        let token = n.ok(&["token", "create", from, "--role", "operator", "-q"]);
+        Command::new(env!("CARGO_BIN_EXE_sparewall"))
+            .args(["sync", "--from", from])
+            .env("SPAREWALL_SOCKET", n.dir.join("api.sock"))
+            .env("SPAREWALL_TOKEN", token.trim())
+            .env("XDG_CONFIG_HOME", &n.dir)
+            .env_remove("SSH_CONNECTION")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    // fw1's, taken by fw2: refused. Given by either node, whatever it
+    // holds: only an admin may, as the other node's can change meanwhile.
+    for (n, from, why) in [
+        (&fw2, "fw1", "only an admin may set"),
+        (&fw1, "fw1", "run `sparewall sync --from fw1` on fw2"),
+        (&fw2, "fw2", "run `sparewall sync --from fw2` on fw1"),
+    ] {
+        let o = as_operator(n, from);
+        let e = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(6), "{}: {e}", n.name);
+        assert!(e.contains(why), "{}: {e}", n.name);
+        assert_eq!(n.status()["sync"]["state"], "diverged", "{}", n.name);
+    }
+    assert_eq!(fw2.ok(&["get", "networks.users.mtu"]).trim(), "1400");
+    // fw2's only takes the credentials away, which an operator may do.
+    let o = as_operator(&fw1, "fw2");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    for n in [&fw1, &fw2] {
+        n.wait("in sync", |s| s["sync"]["state"] == "in-sync");
+        assert_eq!(n.ok(&["get", "networks.users.mtu"]).trim(), "1400");
     }
 }

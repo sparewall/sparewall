@@ -279,6 +279,71 @@ fn bootstrap_generation() -> Generation {
     }
 }
 
+/// What a document does with secrets it sends somewhere: by path, the
+/// secret with the server and options beside it. (Keys for tunnels and
+/// certificates stay on the node, so they aren't here.)
+fn credential_uses(doc: &Document) -> BTreeMap<String, Value> {
+    use serde_json::json;
+    let mut out = BTreeMap::new();
+    for (n, d) in doc.dns.iter().flat_map(|d| &d.dynamic) {
+        out.insert(
+            format!("dns.dynamic.{n}"),
+            json!([d.credentials, d.provider, d.options]),
+        );
+    }
+    for (n, b) in &doc.blocklists {
+        if b.credentials.is_some() {
+            out.insert(format!("blocklists.{n}"), json!([b.credentials, b.url]));
+        }
+    }
+    // The bundle holds every secret, under the repository's password.
+    if let Some(b) = doc.backup.as_ref().filter(|b| b.repository.is_some()) {
+        out.insert("backup".into(), json!([b.credentials, b.repository]));
+    }
+    for (n, c) in doc.tls.iter().flat_map(|t| &t.certificates) {
+        if let Some(a) = &c.acme {
+            out.insert(
+                format!("tls.certificates.{n}.acme"),
+                json!([a.directory, a.ca, a.dns, a.eab]),
+            );
+        }
+    }
+    out
+}
+
+/// Refuse what only an admin may change, for a caller of another `role`
+/// (none is root) who has `doc` replace `old` (none is bootstrap):
+/// an apply, a rollback, or a sync that keeps one node's configuration.
+///
+/// - Turning the anti-lockout rule off (design: "Roles"). Bootstrap
+///   counts as on.
+/// - Which secret is used as credentials, and for what: whoever says so
+///   can have it sent to a server of theirs, and secrets are the
+///   admin's. Taking a use away is anyone's.
+pub fn check_role(doc: &Document, old: Option<&Document>, role: Option<Role>) -> Result<(), Error> {
+    let Some(role) = role.filter(|r| !r.allows(Role::Admin)) else {
+        return Ok(());
+    };
+    let denied = |reason: String| Error::Denied {
+        role: role.as_str().into(),
+        reason,
+    };
+    if old.is_none_or(|d| d.management.anti_lockout) && !doc.management.anti_lockout {
+        return Err(denied(
+            "only an admin may turn off management.anti_lockout".into(),
+        ));
+    }
+    let now = old.map(credential_uses).unwrap_or_default();
+    for (path, u) in credential_uses(doc) {
+        if now.get(&path) != Some(&u) {
+            return Err(denied(format!(
+                "only an admin may set the credentials {path} uses, or where they are sent"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl<S: System> Coordinator<S> {
     pub fn new(store: Store, sys: S, identity: Identity) -> Self {
         let peer_reads = load_peer_reads(store.root());
@@ -736,7 +801,7 @@ impl<S: System> Coordinator<S> {
         // so that both nodes hash it alike.
         doc.schema = sparewall_config::schema::revision(&sparewall_config::to_value(&doc));
         self.check_peer_reads(&doc)?;
-        self.check_anti_lockout(&doc, opts.role)?;
+        check_role(&doc, self.active_document()?.as_ref(), opts.role)?;
         if let Some(old) = self.active_document()? {
             warnings.extend(sparewall_config::providers::switch_warnings(&old, &doc));
         }
@@ -1092,24 +1157,6 @@ impl<S: System> Coordinator<S> {
     /// this node's, waiting for the peer and the admin (they confirm or
     /// roll it back), or the peer's, which only the peer decides (`sync
     /// --from` is the explicit way out).
-    /// Only an admin may turn the anti-lockout rule off (design: "Roles").
-    /// Bootstrap counts as on.
-    fn check_anti_lockout(&self, doc: &Document, role: Option<Role>) -> Result<(), Error> {
-        let Some(role) = role.filter(|r| !r.allows(Role::Admin)) else {
-            return Ok(());
-        };
-        let was_on = self
-            .active_document()?
-            .is_none_or(|d| d.management.anti_lockout);
-        if was_on && !doc.management.anti_lockout {
-            return Err(Error::Denied {
-                role: role.as_str().into(),
-                reason: "only an admin may turn off management.anti_lockout".into(),
-            });
-        }
-        Ok(())
-    }
-
     fn link_change_in_progress(&self, state: &State) -> Result<(), Error> {
         match &state.pending {
             Some(p) if p.decides_link => Err(Error::invalid(format!(

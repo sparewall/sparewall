@@ -4040,3 +4040,83 @@ fn private_answers_from_dns() {
         "does nothing"
     ));
 }
+
+/// Names and text can't end the quotes or the line they're rendered in.
+#[test]
+fn names_and_text_stay_on_their_line() {
+    use serde_json::json;
+    let base = include_str!("../../../examples/standalone.yaml");
+    let errors = |patch: serde_json::Value| error_paths(&edit(base, patch));
+    let before = errors(json!({}));
+    assert!(before.is_empty(), "{before:?}");
+    let fwd = json!({"proto": "tcp", "dport": 8080, "to": "192.0.2.10"});
+    for bad in ["a\nb", "a\"b", "a\tb", "a\u{7f}b"] {
+        let e = errors(json!({"forwards": {bad: fwd.clone()}}));
+        assert!(
+            e.iter().any(|e| e.contains("a name can't hold")),
+            "{bad:?}: {e:?}"
+        );
+    }
+    let e = errors(json!({"forwards": {"a plain name": fwd}}));
+    assert!(!e.iter().any(|e| e.contains("a name can't hold")), "{e:?}");
+    let e = errors(json!({"dns": {"domain": "lan\nx"}}));
+    assert!(e.iter().any(|e| e.starts_with("dns.domain")), "{e:?}");
+    let e = errors(json!({"dns": {"domain": "lan", "records": {"a b": "192.0.2.9"}}}));
+    assert!(e.iter().any(|e| e.starts_with("dns.records")), "{e:?}");
+}
+
+/// One Unbound option holds its own value and no second option.
+#[test]
+fn an_unbound_option_is_one_option() {
+    let base = include_str!("../../../examples/standalone.yaml");
+    let bad = |v: &str| {
+        let d = edit(
+            base,
+            serde_json::json!({"provider_options": {"unbound": {"server": {"x": v}}}}),
+        );
+        error_paths(&d)
+            .iter()
+            .any(|e| e.contains("more than this option"))
+    };
+    for v in [
+        "yes include: \"/x\"",
+        "\"a\"include:/x",
+        "\"open",
+        "1 so-rcvbuf: 4m",
+    ] {
+        assert!(bad(v), "{v}");
+    }
+    for v in [
+        "yes",
+        "fd00::/8 allow",
+        "192.0.2.0/24 fd00::1",
+        "\"example.org. TXT 'v=spf1 include: x'\"",
+        "dead:beef::1",
+    ] {
+        assert!(!bad(v), "{v}");
+    }
+}
+
+/// What a certificate's job may be told (its own variables, and the few
+/// of lego's that say how to reach the CA and the DNS).
+#[test]
+fn a_certificates_job_runs_no_program() {
+    use crate::providers::lego_env_ok;
+    for ok in [
+        "CF_DNS_API_TOKEN",
+        "GCE_PROJECT",
+        "LEGO_DNS_RESOLVERS",
+        "LEGO_EAB_KID",
+    ] {
+        assert!(lego_env_ok(ok), "{ok}");
+    }
+    for no in [
+        "LEGO_DEPLOY_HOOK",
+        "LEGO_PATH",
+        "LEGO_SERVER",
+        "LEGO_DNS",
+        "EXEC_PATH",
+    ] {
+        assert!(!lego_env_ok(no), "{no}");
+    }
+}

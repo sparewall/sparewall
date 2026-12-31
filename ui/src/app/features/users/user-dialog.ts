@@ -24,6 +24,8 @@ export interface UserResult {
   password: string;
 }
 
+const MAX_PASSWORD = 1024;
+
 /** Adding a user, or changing one's role or password. */
 @Component({
   selector: 'app-user-dialog',
@@ -80,6 +82,12 @@ export class UserDialog {
       when: () => this.adding || !!this.data.passwordOnly,
     });
     minLength(p.password, 8, { message: 'At least 8 characters.' });
+    // The most a login takes, in UTF-8 (sparewall-core users.rs).
+    validate(p.password, ({ value }) =>
+      new TextEncoder().encode(value()).length > MAX_PASSWORD
+        ? { kind: 'long', message: `At most ${MAX_PASSWORD} bytes.` }
+        : undefined,
+    );
     validate(p.again, ({ value, valueOf }) =>
       value() === valueOf(p.password)
         ? undefined

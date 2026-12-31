@@ -35,7 +35,8 @@ table inet sparewall {
 		meta l4proto ipv6-icmp icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, mld-listener-query, mld2-listener-report } ip6 saddr fe80::/10 accept comment "ipv6-link-local"
 		meta nfproto ipv6 drop
 		icmp type echo-request limit rate over 50/second burst 100 packets drop comment "icmp-flood"
-		iifname { "users", "wan" } ip protocol vrrp accept comment "infra:vrrp"
+		iifname "users" ip saddr 192.0.2.2 ip ttl 255 ip protocol vrrp accept comment "infra:vrrp"
+		iifname "wan" ip saddr 10.0.10.2 ip ttl 255 ip protocol vrrp accept comment "infra:vrrp"
 		iifname "sync" ip saddr 10.255.0.1 udp dport 51871 accept comment "infra:sync-tunnel"
 		iifname "swsync" accept comment "infra:sync-peer"
 		iifname "sync" drop comment "infra:sync-isolation"

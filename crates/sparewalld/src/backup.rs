@@ -24,18 +24,23 @@ const TIMER: &str = "sparewall-backup";
 const DEFAULT_SCHEDULE: &str = "hourly";
 
 /// `KEY=value` lines (blank lines and `#` comments skipped, `export`
-/// allowed) as environment variables; `what` names them in errors.
+/// allowed) as environment variables; `what` names them in errors, which
+/// give a line's number and never any of its text: that may be the secret.
 pub(crate) fn credentials_env(what: &str, text: &str) -> Result<Vec<(String, String)>, String> {
     text.lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| {
+        .enumerate()
+        .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
+        .map(|(i, l)| {
             let (k, v) = l
                 .split_once('=')
-                .ok_or_else(|| format!("{what} are KEY=value lines"))?;
+                .ok_or_else(|| format!("{what} are KEY=value lines; line {} isn't", i + 1))?;
             let k = k.trim().trim_start_matches("export ").trim();
             if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                return Err(format!("{what}: bad variable name {k:?}"));
+                return Err(format!(
+                    "{what}: line {} has no variable name before the =",
+                    i + 1
+                ));
             }
             Ok((k.to_string(), v.trim().to_string()))
         })
@@ -465,6 +470,11 @@ mod tests {
         );
         assert!(credentials_env("c", "no equals sign").is_err());
         assert!(credentials_env("c", "BAD-NAME=1").is_err());
+        // Another secret, put here by mistake or not, stays out of the error.
+        for text in ["A=1\nc2VjcmV0/a+b=", "c2VjcmV0/a+b", "k:c2VjcmV0/a+b=="] {
+            let e = credentials_env("c", text).unwrap_err();
+            assert!(!e.contains("c2VjcmV0") && e.contains("line "), "{e}");
+        }
     }
 
     use std::sync::Mutex;

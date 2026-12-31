@@ -21,7 +21,11 @@ impl Ini {
             .last_mut()
             .expect("section before set")
             .1
-            .push((key.to_string(), value.to_string()));
+            // A value is one line, whatever validation let through.
+            .push((
+                key.to_string(),
+                value.to_string().replace(char::is_control, " "),
+            ));
         self
     }
 

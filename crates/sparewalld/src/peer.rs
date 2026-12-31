@@ -22,8 +22,10 @@ use sparewall_api::{
     PeerGeneration, PeerProxy, PeerSecret, PeerSecretsProxy, PushReply, PutSecretsReply,
     RosenpassKeyReply, UpgradeReply,
 };
+use sparewall_core::coordinator::check_role;
 use sparewall_core::pair::{NodeView, SyncState, adopt_peer_base, push_plan, sync_state};
 use sparewall_core::secrets::{ADMIN_PASSWORD, SecretClass, SecretInfo, SharedSecret};
+use sparewall_core::tokens::Role;
 use sparewall_core::{Check, Error, Generation, Level, PeerGate};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{Notify, broadcast};
@@ -1483,11 +1485,46 @@ pub async fn push_first(
     }
 }
 
+/// Why a sync the admin asked for didn't happen.
+#[derive(Debug)]
+pub enum SyncError {
+    /// The caller's role doesn't allow it.
+    Denied(Error),
+    Failed(String),
+}
+
+impl From<Error> for SyncError {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::Denied { .. } => SyncError::Denied(e),
+            e => SyncError::Failed(e.to_string()),
+        }
+    }
+}
+
+impl From<String> for SyncError {
+    fn from(e: String) -> Self {
+        SyncError::Failed(e)
+    }
+}
+
+impl From<&str> for SyncError {
+    fn from(e: &str) -> Self {
+        SyncError::Failed(e.into())
+    }
+}
+
+/// Root (no role) or an admin, whom [`check_role`] refuses nothing.
+fn is_admin(role: Option<Role>) -> bool {
+    role.is_none_or(|r| r.allows(Role::Admin))
+}
+
 /// `sync --from <node>`: take the peer's active generation.
 pub async fn take_from_peer(
     core: &Core,
     events: &broadcast::Sender<Value>,
-) -> Result<Generation, String> {
+    role: Option<Role>,
+) -> Result<Generation, SyncError> {
     let (doc, live, node) = with_core_raw(core, events, |c| {
         Ok((
             c.active_document()?,
@@ -1511,10 +1548,14 @@ pub async fn take_from_peer(
     let g2 = g.clone();
     // This node asked for it, through the tunnel it is reached by.
     with_core_raw(core, events, move |c| {
+        if !is_admin(role) {
+            let new = sparewall_config::from_value(f.config.clone())
+                .map_err(|e| Error::invalid(e.to_string()))?;
+            check_role(&new, c.active_document()?.as_ref(), role)?;
+        }
         c.adopt(&g2, f.config, PeerGate::Immediate)
     })
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
     Ok(g)
 }
 
@@ -1550,11 +1591,28 @@ async fn adopt_common_base(
     .map_err(|e| e.to_string())
 }
 
+/// Refuse to have `peer` take this node's configuration for a caller who
+/// isn't an admin. What only an admin may change is judged by what the
+/// peer runs at that moment, which only the peer knows: there, the same
+/// sync takes this node's, checked as it is adopted.
+pub fn may_give(role: Option<Role>, node: &str, peer: &str) -> Result<(), Error> {
+    if is_admin(role) {
+        return Ok(());
+    }
+    Err(Error::Denied {
+        role: role.map_or("none", |r| r.as_str()).into(),
+        reason: format!(
+            "only an admin may have {peer} take {node}'s configuration from here: run `sparewall sync --from {node}` on {peer}"
+        ),
+    })
+}
+
 /// `sync --from <this node>`: make the peer adopt this node's generation.
+/// Only for a caller [`may_give`] allows.
 pub async fn give_to_peer(
     core: &Core,
     events: &broadcast::Sender<Value>,
-) -> Result<Generation, String> {
+) -> Result<Generation, SyncError> {
     let (doc, live, node, active) = with_core_raw(core, events, |c| {
         Ok((
             c.active_document()?,

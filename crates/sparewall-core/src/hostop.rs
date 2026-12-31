@@ -300,6 +300,7 @@ impl HostOp {
                         "--rm",
                         "--pull=never",
                         "--network=host",
+                        "--cap-drop=all",
                         "--env-file",
                     ]
                     .map(String::from),
@@ -448,6 +449,24 @@ pub fn lego_args(
 /// Whether `args` are what [`lego_args`] makes for some checked values:
 /// they are read back, each value checked, and rebuilt to compare, so no
 /// other option (a hook that runs a command, say) gets through.
+/// Whether lego's environment file sets only what a certificate may. The
+/// error never shows a line: it may be a secret.
+pub(crate) fn lego_env_allowed(env: &[u8]) -> Result<(), String> {
+    let text = std::str::from_utf8(env).map_err(|_| "lego's environment is not text")?;
+    for (i, l) in text.lines().enumerate() {
+        let ok = l.is_empty()
+            || l.split_once('=')
+                .is_some_and(|(k, _)| sparewall_config::providers::lego_env_ok(k.trim()));
+        if !ok {
+            return Err(format!(
+                "line {} of lego's environment isn't a setting it may have",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn lego_args_allowed(args: &[String]) -> Result<(), String> {
     let refuse = || Err(format!("not a lego order: {args:?}"));
     let value = |a: &str| {
@@ -481,6 +500,7 @@ fn lego_args_allowed(args: &[String]) -> Result<(), String> {
         && provider
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
+        && provider != sparewall_config::providers::LEGO_EXEC
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
@@ -870,6 +890,20 @@ mod tests {
             *image = "ghcr.io/sparewall/kea:sha-1".into();
         }
         assert!(refused(kea).contains("lego runs in"));
+    }
+
+    #[test]
+    fn lego_gets_only_a_certificates_settings() {
+        lego_env_allowed(b"CF_DNS_API_TOKEN=a=b\nLEGO_DNS_RESOLVERS=192.0.2.1\n").unwrap();
+        for bad in [
+            "A=1\nLEGO_PRE_HOOK=/x",
+            "EXEC_PATH=/x",
+            " LEGO_PATH=/x",
+            "topsecret",
+        ] {
+            let e = lego_env_allowed(bad.as_bytes()).unwrap_err();
+            assert!(e.contains("line ") && !e.contains("topsecret"), "{e}");
+        }
     }
 
     /// lego's arguments are one order as lego_args makes it: no other

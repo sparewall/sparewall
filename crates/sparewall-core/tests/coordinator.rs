@@ -3716,37 +3716,56 @@ fn users_log_in_to_sessions() {
 
     t.c.user_set("alice", Role::Operator, NOT_A_PASSWORD)
         .unwrap();
-    assert!(t.c.login("alice", "wrong").unwrap().is_none());
-    assert!(t.c.login("bob", "not a password").unwrap().is_none());
-    assert!(t.c.login("../x", "not a password").unwrap().is_none());
-    let (tok, s) = t.c.login("alice", "not a password").unwrap().unwrap();
+    assert!(login(&mut t.c, "alice", "wrong").unwrap().is_none());
+    assert!(login(&mut t.c, "bob", "not a password").unwrap().is_none());
+    assert!(login(&mut t.c, "../x", "not a password").unwrap().is_none());
+    let (tok, s) = login(&mut t.c, "alice", "not a password").unwrap().unwrap();
     assert_eq!((s.user.as_deref(), s.role), (Some("alice"), Role::Operator));
     assert!(s.name.starts_with("session-") && s.expires.is_some());
     assert_eq!(t.c.token_use(&tok).unwrap().unwrap().hash, s.hash);
 
+    // Its password changed, or the user removed, while it was checked: no
+    // session for the old one.
+    let checked = t.c.login_hash("alice").unwrap();
+    let new = NOT_A_PASSWORD.replace("$6$", "$5$");
+    t.c.user_set("alice", Role::Operator, &new).unwrap();
+    assert!(
+        t.c.login_verified("alice", Some(&checked))
+            .unwrap()
+            .is_none()
+    );
+    t.c.user_set("bob", Role::Operator, NOT_A_PASSWORD).unwrap();
+    let checked = t.c.login_hash("bob").unwrap();
+    assert!(t.c.user_remove("bob").unwrap());
+    assert!(t.c.login_verified("bob", Some(&checked)).unwrap().is_none());
+
     // A new password (or role) ends the session.
     t.c.user_set("alice", Role::Viewer, NOT_A_PASSWORD).unwrap();
     assert!(current(&root, &s.hash).unwrap().is_none());
-    let (_, s) = t.c.login("alice", "not a password").unwrap().unwrap();
+    let (_, s) = login(&mut t.c, "alice", "not a password").unwrap().unwrap();
     assert_eq!(s.role, Role::Viewer);
 
     // Removed: a tombstone, which the peer receives, and no sessions.
     assert!(t.c.user_remove("alice").unwrap());
     assert!(current(&root, &s.hash).unwrap().is_none());
-    assert!(t.c.login("alice", "not a password").unwrap().is_none());
+    assert!(
+        login(&mut t.c, "alice", "not a password")
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(t.c.users().unwrap().len(), 1);
     assert!(
         t.c.cluster_secrets()
             .unwrap()
             .iter()
-            .any(|s| s.info.name == "user.alice" && s.info.version == 3)
+            .any(|s| s.info.name == "user.alice" && s.info.version == 4)
     );
     assert!(!t.c.user_remove("alice").unwrap());
 
     // admin is the admin password, and stays an admin.
     t.c.user_set("admin", Role::Admin, NOT_A_PASSWORD).unwrap();
     assert_eq!(t.c.system().admin_password.as_deref(), Some(NOT_A_PASSWORD));
-    let (_, s) = t.c.login("admin", "not a password").unwrap().unwrap();
+    let (_, s) = login(&mut t.c, "admin", "not a password").unwrap().unwrap();
     assert_eq!(s.role, Role::Admin);
     assert!(t.c.user_set("admin", Role::Viewer, NOT_A_PASSWORD).is_err());
     assert!(t.c.user_remove("admin").is_err());
@@ -3758,7 +3777,7 @@ fn users_log_in_to_sessions() {
     );
     t.c.user_set("carol", Role::Viewer, NOT_A_PASSWORD).unwrap();
     t.c.user_set("carol", Role::Admin, "").unwrap();
-    let (_, s2) = t.c.login("carol", "not a password").unwrap().unwrap();
+    let (_, s2) = login(&mut t.c, "carol", "not a password").unwrap().unwrap();
     assert_eq!(s2.role, Role::Admin, "role changed, password kept");
     // A change from the peer ends sessions here too.
     t.c.users_changed(&["admin-password".into()]).unwrap();
@@ -4356,7 +4375,7 @@ fn api_tokens_follow_the_pair() {
     // Sessions stay with the node that signed the user in.
     const HASH: &str = "$6$saltsaltsaltsalt$xBi0h9JAwekg0C/DjMgN2QuqkLmpxS6oSlGvlfbpVmNU6BoD2CIlyMob7DONgVGP/f3HoIdRtnZQ3hEVYIRer.";
     a.c.user_set("alice", Role::Viewer, HASH).unwrap();
-    let (stok, _) = a.c.login("alice", "not a password").unwrap().unwrap();
+    let (stok, _) = login(&mut a.c, "alice", "not a password").unwrap().unwrap();
     assert!(
         !a.c.cluster_secrets()
             .unwrap()
@@ -4895,4 +4914,15 @@ fn status_says_what_each_schedule_is_doing() {
     let mut plain = doc.clone();
     plain.policy.get_mut("users->wan").unwrap().rules.clear();
     assert_eq!(C::schedule_status(&plain, at("2026-12-08T04:00:00Z")), None);
+}
+
+/// Log in as the daemon does: fetch the hash, check it, finish.
+fn login<S: sparewall_core::system::System>(
+    c: &mut Coordinator<S>,
+    name: &str,
+    password: &str,
+) -> Result<Option<(String, sparewall_core::tokens::TokenInfo)>, sparewall_core::Error> {
+    let hash = c.login_hash(name)?;
+    let ok = sparewall_core::users::verify(&hash, password);
+    c.login_verified(name, ok.then_some(hash.as_str()))
 }

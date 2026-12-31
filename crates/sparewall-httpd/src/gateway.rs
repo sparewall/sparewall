@@ -28,6 +28,11 @@ pub type Body = UnsyncBoxBody<Bytes, Infallible>;
 
 /// The largest request body taken (a configuration document).
 const MAX_BODY: usize = 4 << 20;
+/// And of a login, or of a call that carries no token.
+const MAX_ANONYMOUS_BODY: usize = 16 << 10;
+/// How long a request's body may take to arrive.
+const BODY_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+const ANONYMOUS_BODY_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The HTTP API's description, generated from the interfaces.
 const OPENAPI: &str = include_str!("../../../docs/api/openapi.json");
@@ -312,60 +317,27 @@ impl Gateway {
         if method == LOGIN && !has_csrf_header(&req) {
             return unauthenticated(&format!("a login must carry the {CSRF_HEADER} header"));
         }
-        let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
-            Ok(b) => b.to_bytes(),
-            Err(e) if e.is::<http_body_util::LengthLimitError>() => {
-                return refusal(
-                    413,
-                    TOO_LARGE,
-                    json!({}),
-                    &format!("the request is over {MAX_BODY} bytes"),
-                );
-            }
-            Err(e) => {
-                return refusal(
-                    400,
-                    "org.varlink.service.InvalidParameter",
-                    json!({"parameter": "parameters"}),
-                    &format!("cannot read the request: {e}"),
-                );
-            }
+        // Only a call whose token is good gets a document's room and time.
+        // Any other is still a stranger's: it gets little of both, and no
+        // connection to the coordinator until it has all arrived.
+        let token = match &creds {
+            Credentials::Bearer(t) | Credentials::Session(t) if method != LOGIN => Some(t.clone()),
+            _ => None,
         };
-        let params: Value = if body.iter().all(u8::is_ascii_whitespace) {
-            json!({})
-        } else {
-            match serde_json::from_slice(&body) {
-                Ok(v @ Value::Object(_)) => v,
-                Ok(_) => {
-                    return refusal(
-                        400,
-                        "org.varlink.service.InvalidParameter",
-                        json!({"parameter": "parameters"}),
-                        "the parameters are a JSON object",
-                    );
-                }
-                Err(e) => {
-                    return refusal(
-                        400,
-                        "org.varlink.service.InvalidParameter",
-                        json!({"parameter": "parameters"}),
-                        &format!("invalid JSON: {e}"),
-                    );
-                }
+        let mut req = Some(req);
+        let mut early = None;
+        if token.is_none() {
+            let req = req.take().expect("not read yet");
+            match parameters(req, MAX_ANONYMOUS_BODY, ANONYMOUS_BODY_TIME).await {
+                Ok(v) => early = Some(v),
+                Err(r) => return *r,
             }
-        };
-
+        }
         let mut conn = match zlink::tokio::unix::connect(&self.api_socket).await {
             Ok(c) => c,
             Err(e) => return connection_error(e),
         };
-        let token = match &creds {
-            Credentials::Bearer(t) | Credentials::Session(t) => Some(t.clone()),
-            Credentials::None => None,
-        };
-        if let Some(t) = &token
-            && method != LOGIN
-        {
+        if let Some(t) = &token {
             let bind = json!({"token": t});
             let call = Call::new(DynMethod {
                 method: "org.sparewall.Auth.Bind",
@@ -385,6 +357,15 @@ impl Gateway {
                 Err(e) => return connection_error(e),
             }
         }
+
+        let params = match (early, req) {
+            (Some(v), _) => v,
+            (None, Some(req)) => match parameters(req, MAX_BODY, BODY_TIME).await {
+                Ok(v) => v,
+                Err(r) => return *r,
+            },
+            (None, None) => unreachable!("the body is read once"),
+        };
 
         let call = Call::new(DynMethod {
             method,
@@ -524,6 +505,66 @@ fn stream(conn: zlink::Connection<zlink::tokio::unix::Stream>) -> Response<Body>
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
+}
+
+/// A call's parameters: its body, a JSON object of at most `max` bytes
+/// that arrives within `limit`.
+async fn parameters(
+    req: Request<Incoming>,
+    max: usize,
+    limit: std::time::Duration,
+) -> Result<Value, Box<Response<Body>>> {
+    let read = Limited::new(req.into_body(), max).collect();
+    let Ok(read) = tokio::time::timeout(limit, read).await else {
+        return Err(Box::new(refusal(
+            408,
+            "org.varlink.service.InvalidParameter",
+            json!({"parameter": "parameters"}),
+            "the request took too long to arrive",
+        )));
+    };
+    let body = match read {
+        Ok(b) => b.to_bytes(),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+            return Err(Box::new(refusal(
+                413,
+                TOO_LARGE,
+                json!({}),
+                &format!("the request is over {max} bytes"),
+            )));
+        }
+        Err(e) => {
+            return Err(Box::new(refusal(
+                400,
+                "org.varlink.service.InvalidParameter",
+                json!({"parameter": "parameters"}),
+                &format!("cannot read the request: {e}"),
+            )));
+        }
+    };
+    Ok(if body.iter().all(u8::is_ascii_whitespace) {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v @ Value::Object(_)) => v,
+            Ok(_) => {
+                return Err(Box::new(refusal(
+                    400,
+                    "org.varlink.service.InvalidParameter",
+                    json!({"parameter": "parameters"}),
+                    "the parameters are a JSON object",
+                )));
+            }
+            Err(e) => {
+                return Err(Box::new(refusal(
+                    400,
+                    "org.varlink.service.InvalidParameter",
+                    json!({"parameter": "parameters"}),
+                    &format!("invalid JSON: {e}"),
+                )));
+            }
+        }
+    })
 }
 
 #[cfg(test)]

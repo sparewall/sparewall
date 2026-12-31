@@ -90,6 +90,7 @@ pub(crate) fn render(doc: &Document, out: &mut Rendered) {
             let scheme = if remote.tls { "https" } else { "http" };
             format!("{scheme}://{}", remote.destination)
         };
+        let url = url.replace(char::is_control, " ");
         let s = format!("{}[Upload]\nURL={url}\n", crate::HEADER);
         out.add(Subsystem::Logging, UPLOAD_CONF, s);
         out.meta.services.insert(

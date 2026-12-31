@@ -367,6 +367,9 @@ impl<S: System> Coordinator<S> {
 
     /// One secret from the peer; whether it changed anything here.
     fn receive_secret(&mut self, s: SharedSecret) -> Result<bool, Error> {
+        if !name_ok(&s.info.name) {
+            return Err(Error::invalid("not a secret's name"));
+        }
         let have = self.secret_info(&s.info.name)?;
         let gone = self.secret_tombstone(&s.info.name)?;
         if s.removed {

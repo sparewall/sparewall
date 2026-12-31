@@ -24,8 +24,14 @@ pub const ANTI_LOCKOUT_PORTS: &[u16] = &[22, 443];
 /// DHCP and NTP. TCP 53 too.
 pub const WAN_NEVER_UDP: &[u16] = &[53, 67, 123];
 
+///
+/// Validation refuses quotes and control characters; should one get this
+/// far, it still can't end the string.
 fn q(s: &str) -> String {
-    format!("\"{s}\"")
+    format!(
+        "\"{}\"",
+        s.replace(|c: char| c == '"' || c.is_control(), "_")
+    )
 }
 
 fn set_lit<I: IntoIterator<Item = String>>(items: I) -> String {
@@ -1259,12 +1265,23 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
     }
     // Infrastructure the firewall itself needs.
     if pair {
-        let vrrp_ifs: Vec<String> = out.meta.vip_links.clone();
-        if !vrrp_ifs.is_empty() {
+        // VRRP has no authentication, so adverts are taken only from the
+        // peer's address on that network, and only with the TTL they are
+        // sent with: a router has lowered a routed packet's, whatever
+        // address it claims.
+        for (name, net) in doc.networks.iter().filter(|(_, n)| n.vip.is_some()) {
+            let Some(i) = doc.network_iface(name) else {
+                continue;
+            };
+            let from = doc
+                .peer_of(node)
+                .and_then(|p| net.addresses.get(p))
+                .map(|a| format!(" ip saddr {}", a.0.addr()))
+                .unwrap_or_default();
             writeln!(
                 input,
-                "iifname {} ip protocol vrrp accept comment \"infra:vrrp\"",
-                ifset(&vrrp_ifs)
+                "iifname {}{from} ip ttl 255 ip protocol vrrp accept comment \"infra:vrrp\"",
+                q(i)
             )
             .unwrap();
         }

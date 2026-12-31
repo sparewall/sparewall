@@ -75,7 +75,8 @@ describe('PairCard (#313)', () => {
         {
           provide: Session,
           useValue: {
-            can: (w: string) => w === 'viewer' || (w === 'operator' && who !== 'viewer'),
+            can: (w: string) =>
+              w === 'viewer' || (w === 'operator' && who !== 'viewer') || w === who,
           },
         },
       ],
@@ -172,7 +173,7 @@ describe('PairCard (#313)', () => {
   it('offers sync only to a diverged pair, either way, and runs it', async () => {
     let r = await render(sync());
     expect(r.button("Take fw2's")).toBeUndefined();
-    r = await render(sync({ state: 'diverged', peer_active: 6 }));
+    r = await render(sync({ state: 'diverged', peer_active: 6 }), 'MASTER', 'admin');
     expect(r.button("Keep this node's (generation 7)")).toBeDefined();
     await r.click("Take fw2's (generation 6)");
     expect(r.asked()).toContain(
@@ -180,6 +181,13 @@ describe('PairCard (#313)', () => {
     );
     expect(r.calls).toEqual([['org.sparewall.Firewall.Sync', { from_node: 'fw2' }]]);
     expect(r.el.textContent).toContain("Both nodes run fw2's configuration: generation 9 here.");
+  });
+
+  it("leaves keeping this node's to an admin, and says where an operator can", async () => {
+    const r = await render(sync({ state: 'diverged', peer_active: 6 }));
+    expect(r.button("Take fw2's")).toBeDefined();
+    expect(r.button("Keep this node's")).toBeUndefined();
+    expect(r.el.textContent).toContain("take it on fw2's Status page");
   });
 
   it('offers a viewer neither', async () => {

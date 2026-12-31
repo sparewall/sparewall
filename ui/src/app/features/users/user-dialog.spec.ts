@@ -54,6 +54,15 @@ describe('UserDialog', () => {
     expect(close).not.toHaveBeenCalled();
   });
 
+  it('takes no password longer than a login does, in bytes', async () => {
+    const most = 'é'.repeat(512);
+    await fill(adding, ['dave', most, most]);
+    expect(close).toHaveBeenCalledWith({ name: 'dave', role: 'viewer', password: most });
+    const el = await fill(adding, ['dave', most + 'a', most + 'a']);
+    expect(el.textContent).toContain('At most 1024 bytes.');
+    expect(close).not.toHaveBeenCalled();
+  });
+
   it('changes a role without asking for a password', async () => {
     await fill({ name: 'carol', role: 'operator', taken: [] }, []);
     expect(close).toHaveBeenCalledWith({ name: 'carol', role: 'operator', password: '' });

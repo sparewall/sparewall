@@ -183,6 +183,42 @@ dhcp_script
 got_lease() { ns users busybox udhcpc -i eth0 -n -q -t 5 -T 3 -s "$WORK/udhcpc.sh" >/dev/null 2>&1; }
 ns users ip addr flush dev eth0
 wait_for 120 "a DHCP lease from the pair" got_lease
+
+log "VRRP comes only from the peer, unrouted: nothing else reaches keepalived"
+# Empty packets of its protocol, each wrong in one way: a client's with a
+# local packet's TTL, and the peer's with a routed one's. Counted as they
+# arrive, and again after the node's own rules.
+users1=$(at fw1 'ip -j -4 addr show users' | jq -r '[.[0].addr_info[].local][0]')
+users2=$(at fw2 'ip -j -4 addr show users' | jq -r '[.[0].addr_info[].local][0]')
+client=$(ns users ip -j -4 addr show dev eth0 | jq -r '[.[0].addr_info[].local][0]')
+at fw1 'sudo nft -f -' <<NFT || fail "cannot count VRRP on fw1"
+table inet vrrpcount {
+    chain arrived {
+        type filter hook prerouting priority -500;
+        ip protocol vrrp ip saddr $client ip ttl 255 counter
+        ip protocol vrrp ip saddr $users2 ip ttl 64 counter
+    }
+    chain taken {
+        type filter hook input priority 500;
+        ip protocol vrrp ip saddr $client counter
+        ip protocol vrrp ip saddr $users2 ip ttl 64 counter
+    }
+}
+NFT
+send='import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, 112)
+s.bind((sys.argv[1], 0))
+s.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, int(sys.argv[3]))
+for _ in range(5): s.sendto(bytes(8), (sys.argv[2], 0))'
+ns users python3 -I -c "$send" "$client" "$users1" 255
+at fw2 "sudo python3 -I - $users2 $users1 64" <<< "$send"
+sleep 1
+counted() { at fw1 "sudo nft -j list chain inet vrrpcount $1" | jq -c '[.nftables[].rule?.expr[]?.counter?.packets | values]'; }
+[ "$(counted arrived)" = '[5,5]' ] || fail "the test packets did not all reach fw1: $(counted arrived)"
+[ "$(counted taken)" = '[0,0]' ] || fail "fw1 took VRRP packets from a client, or routed ones: $(counted taken)"
+at fw1 'sudo nft delete table inet vrrpcount' || fail "cannot stop counting VRRP on fw1"
+roles_are MASTER BACKUP "after VRRP from others"
+
 ns guests ip addr flush dev eth0
 ns guests ip addr add 198.51.100.10/24 dev eth0
 ns guests ip route replace default via 198.51.100.1

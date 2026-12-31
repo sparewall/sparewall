@@ -515,6 +515,7 @@ fn prepare(
             let mut env = Vec::new();
             std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, 1 << 20), &mut env)
                 .map_err(|e| e.to_string())?;
+            crate::hostop::lego_env_allowed(&env)?;
             let name = format!("{id}.env");
             let copy = private.join(&name);
             prepared.private.push(copy.clone());
@@ -1349,6 +1350,11 @@ impl System for Linux {
     }
 
     fn install_key(&mut self, file: &str, content: &[u8], group: &str) -> Result<(), Error> {
+        if file.contains('/') || file.starts_with('.') {
+            return Err(Error::Internal(format!(
+                "{file:?} is not a key file's name"
+            )));
+        }
         // WireGuard keys go where networkd may read them (see KEY_DIR).
         let dir = PathBuf::from(sparewall_render::KEY_DIR);
         fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;

@@ -245,7 +245,24 @@ SPAREWALL_TOKEN=$(cat ci.token) sparewall set networks.users.mtu=1400
 | `monitor` | Health (and over HTTPS, verbose health and `/metrics`) |
 | `viewer` | Also read the configuration, history, status and events; validate; check for upgrades |
 | `operator` | Also apply, confirm, roll back, sync and fail over |
-| `admin` | Also secrets, tokens, backups, VPN client configurations, upgrades, acknowledging health checks, and turning `management.anti_lockout` off |
+| `admin` | Also secrets, and in the configuration which credentials are used and where they are sent (see below), tokens, backups, VPN client configurations, upgrades, acknowledging health checks, and turning `management.anti_lockout` off |
+
+Credentials go where the configuration says, so only an `admin` can add
+or change these (an `operator` can remove them, and change the settings
+around them):
+
+- `dns.dynamic.<name>`: `credentials`, `provider` and `options`
+- `blocklists.<name>`: `credentials`, and the `url` of a list that has them
+- `backup`: `repository` and `credentials`
+- `tls.certificates.<name>.acme`: `directory`, `ca`, `dns` and `eab`
+
+A rollback that brings one back needs an `admin` too, and so does a
+`sync --from` that would. An `operator` runs that sync on the node that
+takes the other's configuration; only an `admin` can have the other node
+take this one's.
+
+A password can have up to 1,024 bytes; `sparewall passwd`, `sparewall
+user` and the web UI refuse a longer one, and so does every login.
 
 A refused call exits with code 6. Changes made with a token are
 recorded as `token <name>` in the history and in the journal. Revoking
@@ -350,7 +367,7 @@ it.
 People open `https://<node>/` and sign in as one of the users above.
 The UI has these pages:
 
-- **Status:** the node's status and health, updated as they change. Checks that need attention come first, the failed ones before the degraded, and the passing ones are folded below. A check that stays degraded until someone has seen it (`selinux`, and `upgrade` after a failed scheduled upgrade) has an Acknowledge button for admins, as `sparewall health ack` does: it shows what is acknowledged, and records who did. It applies to the node serving the page. A Backups card shows the schedule, the repository and the last run (the `backup` check), with a link to the backup's logs when it failed; an admin can back up now and see the bundle, its digest, the snapshot and the secrets sealed in it. Restoring stays on the console (`sparewall restore`). The Logs page takes a unit (`/logs?unit=sparewall-backup.service`). On a pair, a Pair card shows both nodes' generations and the sync state. An operator can hand the gateway to the peer from the master, as `sparewall failover` does: offered while the pair is in sync and the peer reachable, and otherwise saying why not. To a peer whose health is degraded it asks first, and then does as `--allow-degraded`. When the pair has diverged, an operator can end it by keeping either node's configuration, as `sparewall sync` does.
+- **Status:** the node's status and health, updated as they change. Checks that need attention come first, the failed ones before the degraded, and the passing ones are folded below. A check that stays degraded until someone has seen it (`selinux`, and `upgrade` after a failed scheduled upgrade) has an Acknowledge button for admins, as `sparewall health ack` does: it shows what is acknowledged, and records who did. It applies to the node serving the page. A Backups card shows the schedule, the repository and the last run (the `backup` check), with a link to the backup's logs when it failed; an admin can back up now and see the bundle, its digest, the snapshot and the secrets sealed in it. Restoring stays on the console (`sparewall restore`). The Logs page takes a unit (`/logs?unit=sparewall-backup.service`). On a pair, a Pair card shows both nodes' generations and the sync state. An operator can hand the gateway to the peer from the master, as `sparewall failover` does: offered while the pair is in sync and the peer reachable, and otherwise saying why not. To a peer whose health is degraded it asks first, and then does as `--allow-degraded`. When the pair has diverged, an operator can end it by taking the peer's configuration, and an admin by keeping either node's, as `sparewall sync` does.
 - **History:** the generations, from which an operator can roll back. Any generation, and on the Configuration page the running one, can be exported as YAML or JSON: the file `sparewall export` writes, byte for byte, named `sparewall-<node>-gen<N>.yaml` (or `.json`), with secrets by reference only.
 - **Configuration:** a form built from the document's schema. It shows
   one section at a time (`/config/<section>`, so a section can be
@@ -1659,7 +1676,9 @@ Any other `provider` is a [lego provider](https://go-acme.github.io/lego/dns/)
 code (`gcloud`, `cloudflare`, `route53`...). lego runs the order in its
 container. The credentials secret holds the provider's secret variables
 as `KEY=value` lines, and `options` its other variables, plus lego's own
-(`LEGO_DNS_RESOLVERS`, `LEGO_DNS_PROPAGATION_WAIT`):
+for reaching the CA and the DNS (`LEGO_DNS_RESOLVERS`,
+`LEGO_DNS_PROPAGATION_WAIT`). Its others, such as hooks, and the `exec`
+provider are refused: a certificate's job runs no other program.
 
 ```shell
 printf 'CLOUDFLARE_DNS_API_TOKEN=%s\n' "$TOKEN" | sparewall secret set cloudflare-dns
