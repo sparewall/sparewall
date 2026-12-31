@@ -261,6 +261,11 @@ A rollback that brings one back needs an `admin` too, and so does a
 takes the other's configuration; only an `admin` can have the other node
 take this one's.
 
+An `operator` also decides who can reach the management interface, with
+`management.sources`, `management.listen`, the policies and raw rules.
+`management.anti_lockout` guards against cutting off your own access by
+mistake, not against an `operator` who means to.
+
 A password can have up to 1,024 bytes; `sparewall passwd`, `sparewall
 user` and the web UI refuse a longer one, and so does every login.
 
