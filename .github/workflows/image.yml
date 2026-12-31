@@ -744,7 +744,12 @@ jobs:
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          DIGEST: ${{ steps.image.outputs.digest }}
         run: |
+          # The image this draft is made from: publishing takes this one
+          # (release.yml).
+          v=${GITHUB_REF_NAME#v}
+          .github/release-image.sh record "$v" "$DIGEST" > "assets/sparewall-image-$v.json"
           cd assets
           sha256sum -- * > SHA256SUMS
           # And each split file whole, for whoever joins its pieces.
