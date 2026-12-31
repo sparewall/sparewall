@@ -75,6 +75,9 @@ policy:
   servers->wan: { action: accept, nat: { snat: 203.0.113.5 } }
 forwards:
   echo-in: { proto: tcp, dport: 7000, dst: 203.0.113.5, to: 198.51.100.10 }
+  # No dst, on the port the nodes' own traffic uses in the tests: it must
+  # not catch the backup's, which leaves through the master (#616).
+  any-in: { proto: tcp, dport: 7002, to: 198.51.100.10, to_port: 7000 }
 dhcp:
   users: { pool: 192.0.2.100-192.0.2.199 }
 # Remote access on the WAN gateway address (tests/vm/vpn.sh). The client
