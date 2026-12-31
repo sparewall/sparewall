@@ -263,8 +263,8 @@ enum Adverts {
     /// How they are sent changed, or every network's VRID: both nodes hold
     /// the same addresses on the same networks.
     Split,
-    /// No shared network stays where it was (its port, VLAN or, with
-    /// unicast adverts, node addresses).
+    /// No shared network stays where it was: its port, its VLAN, or the
+    /// nodes' addresses, the only ones the firewall takes adverts from.
     Moved,
 }
 
@@ -295,8 +295,9 @@ fn adverts(old: &Value, new: &Value) -> Adverts {
         return Adverts::Split;
     }
     let stays = |(o, n): &(&Value, &Value)| {
-        ["vrid", "port", "vlan"].iter().all(|k| o[k] == n[k])
-            && (!unicast(new) || o["addresses"] == n["addresses"])
+        ["vrid", "port", "vlan", "addresses"]
+            .iter()
+            .all(|k| o[k] == n[k])
     };
     if shared.iter().any(stays) {
         Adverts::Heard

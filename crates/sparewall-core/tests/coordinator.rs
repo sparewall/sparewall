@@ -1235,18 +1235,29 @@ fn a_change_that_splits_vrrp_takes_no_window() {
     assert!(e.to_string().contains("confirm window"), "{e}");
     t.c.rollback(None, "admin").unwrap();
     // Every shared network elsewhere: a window is still worth having.
-    let mut v = pair_example();
+    // So is one with other node addresses, which adverts are taken from.
+    let mut vlans = pair_example();
+    let mut swapped = pair_example();
     for (i, n) in shared.iter().enumerate() {
-        v["networks"][n]["vlan"] = json!(3001 + i);
+        vlans["networks"][n]["vlan"] = json!(3001 + i);
+        let a = swapped["networks"][n]["addresses"].as_object_mut().unwrap();
+        let (one, two) = (a["fw1"].clone(), a["fw2"].clone());
+        a.insert("fw1".into(), two);
+        a.insert("fw2".into(), one);
     }
-    match t.c.apply(v, &opts(1, Some(60))) {
-        Ok(r) => assert!(
-            r.warnings.iter().any(|w| w.contains("neither node hears")),
-            "{:?}",
-            r.warnings
-        ),
-        Err(e) => panic!("{e}"),
+    let warned = |r: &sparewall_core::ApplyResult| {
+        r.warnings.iter().any(|w| w.contains("neither node hears"))
+    };
+    for v in [vlans, swapped.clone()] {
+        let r = t.c.apply(v, &opts(1, Some(60))).unwrap();
+        assert!(warned(&r), "{:?}", r.warnings);
+        t.c.rollback(None, "admin").unwrap();
     }
+    // Not when one network keeps them.
+    let first = &shared[0];
+    swapped["networks"][first] = pair_example()["networks"][first].clone();
+    let r = t.c.apply(swapped, &opts(1, Some(60))).unwrap();
+    assert!(!warned(&r), "{:?}", r.warnings);
     t.c.rollback(None, "admin").unwrap();
     // Without a window it goes through, and to the peer at once.
     t.c.apply(unicast, &opts(1, None)).unwrap();
