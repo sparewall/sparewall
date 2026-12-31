@@ -131,6 +131,10 @@ pub struct Page {
     /// The query's start, as the first page read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<i64>,
+    /// The query's end, or when the first page was read: a source with
+    /// nothing on it yet has no cursor to keep newer entries out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
 }
 
 impl Page {
@@ -240,14 +244,22 @@ impl Query {
         }
     }
 
-    /// The times as instants, checked. The start is the first page's on
-    /// every later one, so `-1h` doesn't move while one pages back.
+    /// The times as instants, checked. Both are the first page's on every
+    /// later one, so `-1h` doesn't move while one pages back.
     async fn fix_times(&mut self) -> Result<(), FirewallError> {
         if self.page.since.is_none() {
             self.page.since = instant("since", self.since.as_deref()).await?;
         }
         self.since = self.page.since.map(at);
-        self.until = instant("until", self.until.as_deref()).await?.map(at);
+        if self.page.until.is_some() {
+            self.until = self.page.until.map(at);
+        } else {
+            let until = instant("until", self.until.as_deref()).await?;
+            self.until = until.map(at);
+            // Not for this read: a clock set back leaves entries from
+            // later than now, which the newest page shows.
+            self.page.until = until.or_else(|| Some(jiff::Timestamp::now().as_microsecond()));
+        }
         Ok(())
     }
 
@@ -492,6 +504,7 @@ pub fn merge(q: &Query, units: Read, denials: Read) -> LogsReply {
         units: next(&q.page.units, &units, taken(false), q.limit),
         selinux: next(&q.page.selinux, &denials, taken(true), q.limit),
         since: q.page.since,
+        until: q.page.until,
     };
     let done = page.units == Pos::Done && page.selinux == Pos::Done;
     LogsReply {
@@ -841,6 +854,28 @@ b"}}"#));
         );
     }
 
+    #[tokio::test]
+    async fn a_source_with_nothing_shown_yet_keeps_the_first_pages_end() {
+        // The denials had no entry on the first page: only its end keeps
+        // what is logged since from showing up on the second.
+        let mut first = q(&[]);
+        first.fix_times().await.unwrap();
+        assert_eq!(first.until, None, "the newest page has no end");
+        let end = first.page.until.unwrap();
+        let mut second = q(&[]);
+        second.page = Page {
+            units: Pos::After("s=1".into()),
+            ..first.page.clone()
+        };
+        second.fix_times().await.unwrap();
+        assert_eq!(second.page.until, Some(end));
+        assert!(
+            second
+                .selinux_args(false)
+                .contains(&format!("--until={}", at(end)))
+        );
+    }
+
     #[test]
     fn instants_from_systemd_analyze() {
         let out = |v: &str| format!("  Original form: -1h\n   UNIX seconds: @{v}\n");
@@ -965,6 +1000,7 @@ b"}}"#));
             units: Pos::After("u0".into()),
             selinux: Pos::Start,
             since: Some(7),
+            until: Some(20),
         };
         let r = merge(
             &q,
@@ -974,8 +1010,8 @@ b"}}"#));
         let next = Page::parse(r.older.as_deref().unwrap()).unwrap();
         assert_eq!(next.units, Pos::After("u7".into()));
         assert_eq!(next.selinux, Pos::Start);
-        // The start goes along, as the first page fixed it.
-        assert_eq!(next.since, Some(7));
+        // The times go along, as the first page fixed them.
+        assert_eq!((next.since, next.until), (Some(7), Some(20)));
         // Both read out, all shown: nothing older.
         q.limit = 10;
         let r = merge(
