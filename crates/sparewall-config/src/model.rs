@@ -965,7 +965,8 @@ pub struct Forward {
     pub proto: String,
     /// Port(s) on the firewall.
     pub dport: Match,
-    /// Original destination; default any address of the arriving zone.
+    /// Original destination; default any of the firewall's own addresses.
+    /// Needed for another address that is routed to the firewall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst: Option<Match>,
     /// Allowed sources.

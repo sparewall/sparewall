@@ -537,6 +537,16 @@ ns inet python3 "$HERE/echo.py" client 203.0.113.5 > fwd.log 2>&1 &
 fwd_echoes() { tail -1 fwd.log | grep -qE '^[0-9]+$' && echo "$(tail -1 fwd.log)"; }
 sleep 3
 fwd_before=$(fwd_echoes) || fail "no echoes through the forward on 203.0.113.5: $(cat fwd.log)"
+# A forward without dst (forwards.any-in) takes what is sent to any of the
+# firewall's own addresses. That it leaves the backup's own traffic alone
+# (#616) is what `egress` checks: it uses the same port.
+for a in 203.0.113.1 203.0.113.5; do
+    got=$(ns inet timeout 5 bash -c "exec 3<>/dev/tcp/$a/7002; echo hello >&3; head -1 <&3") \
+        || fail "the forward without dst does not answer on $a"
+    [ "$got" = hello ] || fail "the forward without dst answered '$got' on $a, not the echo server"
+done
+src=$(egress fw2) || fail "the backup cannot reach the outside on a forwarded port"
+[ "$src" = 203.0.113.1 ] || fail "the backup reached the outside as $src, not 203.0.113.1"
 # The servers network reaches the WAN as 203.0.113.5 (policy servers->wan).
 ns inet python3 -c 'import socket
 s = socket.create_server(("0.0.0.0", 7002))

@@ -891,6 +891,31 @@ fn forward_destination_refused_from_other_zones() {
     assert_nft_ok(&r);
 }
 
+/// Without `dst`, a forward takes only what is sent to the firewall's own
+/// addresses: the backup's own traffic arrives on the master's WAN too, on
+/// its way out (#616).
+#[test]
+fn a_forward_without_dst_takes_only_the_firewalls_own_addresses() {
+    let mut doc = paired();
+    let mut f = doc.forwards.values().next().unwrap().clone();
+    f.dst = None;
+    f.hairpin.clear();
+    doc.forwards.insert("any".into(), f);
+    let r = render(&doc, "fw1").unwrap();
+    let nft = &r.files[&format!("{}/{}", Subsystem::Nft.dir(), nft::SCRIPT)];
+    let rules: Vec<&str> = nft
+        .lines()
+        .filter(|l| l.contains("dnat ip to") && l.contains("\"forward:"))
+        .collect();
+    assert!(rules.iter().any(|l| l.contains("\"forward:any\"")), "{nft}");
+    for l in rules {
+        let any = l.contains("\"forward:any\"");
+        assert_eq!(l.contains(" fib daddr type local "), any, "{l}");
+        assert_eq!(l.contains(" ip daddr "), !any, "{l}");
+    }
+    assert_nft_ok(&r);
+}
+
 #[test]
 fn failback_is_on_request_unless_a_preempt_delay_is_set() {
     use sparewall_render::keepalived::{preferred, priority};

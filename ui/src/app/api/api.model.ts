@@ -413,7 +413,8 @@ export interface Schemas {
   "Document.Forward": {
     /** Port(s) on the firewall. */
     "dport": Schemas["Document.Match"];
-    /** Original destination; default any address of the arriving zone. */
+    /** Original destination; default any of the firewall's own addresses.
+     * Needed for another address that is routed to the firewall. */
     "dst"?: Schemas["Document.Match"] | null;
     /** Zone the connections arrive from. Default `wan`. */
     "from"?: string | null;

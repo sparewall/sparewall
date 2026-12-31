@@ -1094,7 +1094,14 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
                         .collect(),
                 }
             };
-            for (s, d) in cross(&addr("saddr", &f.src), &addr("daddr", &f.dst)) {
+            // Without `dst`, only what is sent to the firewall itself. In a
+            // pair, the backup's own traffic arrives here too, on its way
+            // out through the master (#616).
+            let dst = match &f.dst {
+                None => vec![Some("fib daddr type local".to_string())],
+                d => addr("daddr", d),
+            };
+            for (s, d) in cross(&addr("saddr", &f.src), &dst) {
                 let mut parts = vec![format!("iifname {}", ifset(&ifs))];
                 parts.extend(s);
                 parts.extend(d);

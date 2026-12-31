@@ -1235,7 +1235,7 @@
                 "type": "null"
               }
             ],
-            "description": "Original destination; default any address of the arriving zone."
+            "description": "Original destination; default any of the firewall's own addresses.\nNeeded for another address that is routed to the firewall."
           },
           "from": {
             "description": "Zone the connections arrive from. Default `wan`.",
