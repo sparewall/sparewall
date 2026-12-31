@@ -1735,7 +1735,7 @@ impl<S: System> Coordinator<S> {
         let state = self.store.state()?;
         let replace = self.store.exists(g.id);
         if replace && self.store.meta(g.id)?.hash == g.hash {
-            return Ok(());
+            return self.kept_by_the_peer(g.id);
         }
         // As in `receive`: a different local generation with this id
         // never ran here.
@@ -1760,6 +1760,18 @@ impl<S: System> Coordinator<S> {
         // Not pruned here: a push stores history before the generation it
         // leads to, and pruning between could remove a base that one
         // needs (review of #461). The receive that runs it prunes.
+        self.kept_by_the_peer(g.id)
+    }
+
+    /// Generation `id` is in the peer's history, so it was kept, whatever
+    /// became of a local one with that number (review of #671). The receive
+    /// of a generation that runs needs no such thing: see
+    /// `Store::try_set_state`.
+    fn kept_by_the_peer(&self, id: u64) -> Result<(), Error> {
+        let mut state = self.store.state()?;
+        if state.reverted.remove(&id) {
+            self.store.set_state(&state)?;
+        }
         Ok(())
     }
 

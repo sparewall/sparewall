@@ -362,7 +362,7 @@ pub fn restore(
         .and_then(|d| serde_json::from_slice::<State>(&d).ok())
         .map(|s| s.reverted)
         .unwrap_or_default();
-    reverted.remove(&m.active);
+    reverted.retain(|id| *id != m.active && m.generations.contains(id));
     let st = State {
         rejected: None,
         active: m.active,

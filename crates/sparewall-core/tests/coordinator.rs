@@ -475,6 +475,48 @@ fn reverted_generations_are_remembered() {
     let state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fresh.path().join("state.json")).unwrap()).unwrap();
     assert_eq!(state["reverted"], json!([2, 3, 6]));
+    // One of only some generations has their marks (4, 5 and 6 here).
+    let (bundle, _) = t.c.backup(&src, 3).unwrap();
+    let some = sparewall_core::backup::manifest(&bundle)
+        .unwrap()
+        .generations;
+    let fresh = tempfile::tempdir().unwrap();
+    sparewall_core::backup::restore(&bundle, fresh.path(), None, None).unwrap();
+    let state = Store::open(fresh.path()).unwrap().state().unwrap();
+    assert!(!some.contains(&2) && !some.contains(&3), "{some:?}");
+    assert_eq!(state.reverted.into_iter().collect::<Vec<_>>(), [6]);
+}
+
+/// Review of #671: a generation the peer kept isn't shown as reverted
+/// because a local one with its number was, also when both are the same.
+#[test]
+fn the_peers_history_replaces_a_reverted_mark() {
+    for local in [1400, 1300] {
+        let mut a = pair_node("fw1");
+        let mut b = pair_node("fw2");
+        a.c.apply(pair_example(), &opts(0, None)).unwrap();
+        let g1 = a.c.generation(1).unwrap();
+        b.c.receive(&g1, a.c.document_value(1).unwrap(), PeerGate::Immediate)
+            .unwrap();
+        let mut v = pair_example();
+        v["networks"]["users"]["mtu"] = json!(local);
+        b.c.apply(v.clone(), &opts(1, Some(600))).unwrap();
+        b.c.rollback(None, "admin").unwrap();
+        assert!(b.c.state().unwrap().reverted.contains(&2));
+        for mtu in [1300, 1200] {
+            v["networks"]["users"]["mtu"] = json!(mtu);
+            let base = a.c.active().unwrap();
+            a.c.apply(v.clone(), &opts(base, None)).unwrap();
+        }
+        let g2 = a.c.generation(2).unwrap();
+        b.c.receive_history(&g2, a.c.document_value(2).unwrap())
+            .unwrap();
+        assert!(b.c.state().unwrap().reverted.is_empty(), "{local}");
+        let g3 = a.c.generation(3).unwrap();
+        b.c.receive(&g3, a.c.document_value(3).unwrap(), PeerGate::Immediate)
+            .unwrap();
+        assert!(b.c.state().unwrap().reverted.is_empty(), "{local}");
+    }
 }
 
 /// Issue #5: the live firewall drifts after a successful apply (rules
