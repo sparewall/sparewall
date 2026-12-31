@@ -1898,7 +1898,10 @@ downtime). In a pair the master runs it, whichever node you start it on:
 
 Started on the standby, the command shows the master's progress until the
 standby reboots; follow the rest with `sparewall status` or the master's
-journal. A failed gate before the handover stops the upgrade and the
+journal. The command exits 0 once a node is rebooting into the new image, or
+when there was nothing to do, 1 when the upgrade stopped, and 5 when it lost
+the connection before the end: the upgrade goes on without it, so see how it
+went on the nodes. A failed gate before the handover stops the upgrade and the
 master keeps the addresses. After the handover, a failure gives them back
 to the master. A downloaded image that was never applied is discarded at
 the next reboot. `bootc rollback` and a reboot return a node to its
