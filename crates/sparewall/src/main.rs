@@ -878,6 +878,13 @@ fn backup_password(file: Option<&Path>) -> Result<String, Fail> {
 /// characters, the most crypt(3) uses: a longer one would be cut short
 /// when PAM re-hashes the password, and never match.
 fn hash_password(password: &str) -> Result<String, Fail> {
+    // A longer one would be refused at every login.
+    let max = sparewall_core::users::MAX_PASSWORD;
+    if password.len() > max {
+        return Err(Fail::usage(format!(
+            "the password is over {max} bytes, the longest a login takes"
+        )));
+    }
     use sha_crypt::password_hash::CustomizedPasswordHasher;
     let mut salt = [0u8; 12];
     getrandom::fill(&mut salt).map_err(|e| Fail::other(format!("random salt: {e}")))?;
@@ -3445,6 +3452,10 @@ mod tests {
                 .is_ok()
         );
         assert_ne!(h, hash_password("correct horse").unwrap(), "salted");
+        // Bytes, not characters: what a login takes, and no more.
+        let max = sparewall_core::users::MAX_PASSWORD;
+        assert!(hash_password(&"é".repeat(max / 2)).is_ok());
+        assert!(hash_password(&format!("{}a", "é".repeat(max / 2))).is_err());
     }
 
     #[test]

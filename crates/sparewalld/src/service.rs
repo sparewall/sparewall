@@ -814,19 +814,30 @@ where
                 ),
             });
         }
+        let role = fw.role();
         if in_doubt && from_node == node {
+            // Keep nothing for a caller who may not give it either.
+            if let Err(crate::peer::SyncError::Denied(e)) =
+                crate::peer::may_give(&fw.core, &fw.events, role).await
+            {
+                return Err(to_api_error(e));
+            }
             with_core(&fw.core, &fw.events, |c| c.keep_in_doubt_here()).await?;
         }
         let result = if from_node == peer {
-            crate::peer::take_from_peer(&fw.core, &fw.events).await
+            crate::peer::take_from_peer(&fw.core, &fw.events, role).await
         } else if from_node == node {
-            crate::peer::give_to_peer(&fw.core, &fw.events).await
+            crate::peer::give_to_peer(&fw.core, &fw.events, role).await
         } else {
             return Err(FirewallError::NotSupported {
                 message: format!("{from_node} is neither {node} nor its peer {peer}"),
             });
         };
         let g = result.map_err(|e| {
+            let e = match e {
+                crate::peer::SyncError::Denied(e) => return to_api_error(e),
+                crate::peer::SyncError::Failed(e) => e,
+            };
             if e.contains("timed out") || e.contains("refused") || e.contains("unreachable") {
                 FirewallError::PeerUnreachable { peer: peer.clone() }
             } else {

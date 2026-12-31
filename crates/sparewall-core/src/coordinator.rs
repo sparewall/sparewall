@@ -311,6 +311,39 @@ fn credential_uses(doc: &Document) -> BTreeMap<String, Value> {
     out
 }
 
+/// Refuse what only an admin may change, for a caller of another `role`
+/// (none is root) who has `doc` replace `old` (none is bootstrap):
+/// an apply, a rollback, or a sync that keeps one node's configuration.
+///
+/// - Turning the anti-lockout rule off (design: "Roles"). Bootstrap
+///   counts as on.
+/// - Which secret is used as credentials, and for what: whoever says so
+///   can have it sent to a server of theirs, and secrets are the
+///   admin's. Taking a use away is anyone's.
+pub fn check_role(doc: &Document, old: Option<&Document>, role: Option<Role>) -> Result<(), Error> {
+    let Some(role) = role.filter(|r| !r.allows(Role::Admin)) else {
+        return Ok(());
+    };
+    let denied = |reason: String| Error::Denied {
+        role: role.as_str().into(),
+        reason,
+    };
+    if old.is_none_or(|d| d.management.anti_lockout) && !doc.management.anti_lockout {
+        return Err(denied(
+            "only an admin may turn off management.anti_lockout".into(),
+        ));
+    }
+    let now = old.map(credential_uses).unwrap_or_default();
+    for (path, u) in credential_uses(doc) {
+        if now.get(&path) != Some(&u) {
+            return Err(denied(format!(
+                "only an admin may set the credentials {path} uses, or where they are sent"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl<S: System> Coordinator<S> {
     pub fn new(store: Store, sys: S, identity: Identity) -> Self {
         let peer_reads = load_peer_reads(store.root());
@@ -768,8 +801,7 @@ impl<S: System> Coordinator<S> {
         // so that both nodes hash it alike.
         doc.schema = sparewall_config::schema::revision(&sparewall_config::to_value(&doc));
         self.check_peer_reads(&doc)?;
-        self.check_anti_lockout(&doc, opts.role)?;
-        self.check_credential_uses(&doc, opts.role)?;
+        check_role(&doc, self.active_document()?.as_ref(), opts.role)?;
         if let Some(old) = self.active_document()? {
             warnings.extend(sparewall_config::providers::switch_warnings(&old, &doc));
         }
@@ -1125,48 +1157,6 @@ impl<S: System> Coordinator<S> {
     /// this node's, waiting for the peer and the admin (they confirm or
     /// roll it back), or the peer's, which only the peer decides (`sync
     /// --from` is the explicit way out).
-    /// Only an admin may turn the anti-lockout rule off (design: "Roles").
-    /// Bootstrap counts as on.
-    fn check_anti_lockout(&self, doc: &Document, role: Option<Role>) -> Result<(), Error> {
-        let Some(role) = role.filter(|r| !r.allows(Role::Admin)) else {
-            return Ok(());
-        };
-        let was_on = self
-            .active_document()?
-            .is_none_or(|d| d.management.anti_lockout);
-        if was_on && !doc.management.anti_lockout {
-            return Err(Error::Denied {
-                role: role.as_str().into(),
-                reason: "only an admin may turn off management.anti_lockout".into(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Only an admin may say which secret is used as credentials, and for
-    /// what: whoever does can have it sent to a server of theirs, and
-    /// secrets are the admin's. Taking a use away is anyone's.
-    fn check_credential_uses(&self, doc: &Document, role: Option<Role>) -> Result<(), Error> {
-        let Some(role) = role.filter(|r| !r.allows(Role::Admin)) else {
-            return Ok(());
-        };
-        let now = self
-            .active_document()?
-            .map(|d| credential_uses(&d))
-            .unwrap_or_default();
-        for (path, u) in credential_uses(doc) {
-            if now.get(&path) != Some(&u) {
-                return Err(Error::Denied {
-                    role: role.as_str().into(),
-                    reason: format!(
-                        "only an admin may set the credentials {path} uses, or where they are sent"
-                    ),
-                });
-            }
-        }
-        Ok(())
-    }
-
     fn link_change_in_progress(&self, state: &State) -> Result<(), Error> {
         match &state.pending {
             Some(p) if p.decides_link => Err(Error::invalid(format!(

@@ -256,7 +256,11 @@ around them):
 - `backup`: `repository` and `credentials`
 - `tls.certificates.<name>.acme`: `directory`, `ca`, `dns` and `eab`
 
-A rollback that brings one back needs an `admin` too.
+A rollback that brings one back needs an `admin` too, and so does a
+`sync --from` that would bring one to the other node.
+
+A password can have up to 1,024 bytes; `sparewall passwd`, `sparewall
+user` and the web UI refuse a longer one, and so does every login.
 
 A refused call exits with code 6. Changes made with a token are
 recorded as `token <name>` in the history and in the journal. Revoking

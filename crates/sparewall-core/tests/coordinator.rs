@@ -3724,6 +3724,21 @@ fn users_log_in_to_sessions() {
     assert!(s.name.starts_with("session-") && s.expires.is_some());
     assert_eq!(t.c.token_use(&tok).unwrap().unwrap().hash, s.hash);
 
+    // Its password changed, or the user removed, while it was checked: no
+    // session for the old one.
+    let checked = t.c.login_hash("alice").unwrap();
+    let new = NOT_A_PASSWORD.replace("$6$", "$5$");
+    t.c.user_set("alice", Role::Operator, &new).unwrap();
+    assert!(
+        t.c.login_verified("alice", Some(&checked))
+            .unwrap()
+            .is_none()
+    );
+    t.c.user_set("bob", Role::Operator, NOT_A_PASSWORD).unwrap();
+    let checked = t.c.login_hash("bob").unwrap();
+    assert!(t.c.user_remove("bob").unwrap());
+    assert!(t.c.login_verified("bob", Some(&checked)).unwrap().is_none());
+
     // A new password (or role) ends the session.
     t.c.user_set("alice", Role::Viewer, NOT_A_PASSWORD).unwrap();
     assert!(current(&root, &s.hash).unwrap().is_none());
@@ -3743,7 +3758,7 @@ fn users_log_in_to_sessions() {
         t.c.cluster_secrets()
             .unwrap()
             .iter()
-            .any(|s| s.info.name == "user.alice" && s.info.version == 3)
+            .any(|s| s.info.name == "user.alice" && s.info.version == 4)
     );
     assert!(!t.c.user_remove("alice").unwrap());
 
