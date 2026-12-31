@@ -6,6 +6,7 @@
 //! session, and the coordinator checks it against that role.
 
 mod gateway;
+mod logins;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,6 +64,7 @@ async fn run(args: Args) -> Result<(), String> {
     let gw = Arc::new(Gateway {
         api_socket: args.api_socket,
         ui: args.ui,
+        logins: Default::default(),
     });
     if let Some(path) = args.listen.strip_prefix("unix:") {
         let _ = std::fs::remove_file(path);

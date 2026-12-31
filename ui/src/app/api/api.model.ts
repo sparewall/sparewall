@@ -909,7 +909,7 @@ export interface Schemas {
     /** Member networks. */
     "networks"?: Array<string>;
   };
-  /** A Varlink error: its name and parameters, and a message in words. The HTTP status follows the error (422 ValidationFailed, 409 Conflict, NotPending and ConfirmTimeout, 401 PermissionDenied without credentials and 403 with them, 404 NotFound, MethodNotFound and InterfaceNotFound, 503 PeerUnreachable and ServiceUnavailable, 400 NotSupported, InvalidParameter and malformed calls, 500 the rest; the gateway's own: 502 Unavailable, 404 NotFound, 405 MethodNotAllowed, 413 TooLarge). A later release may add errors: go by the status for one you don't know. */
+  /** A Varlink error: its name and parameters, and a message in words. The HTTP status follows the error (422 ValidationFailed, 409 Conflict, NotPending and ConfirmTimeout, 401 PermissionDenied without credentials and 403 with them, 404 NotFound, MethodNotFound and InterfaceNotFound, 503 PeerUnreachable and ServiceUnavailable, 400 NotSupported, InvalidParameter and malformed calls, 500 the rest; the gateway's own: 502 Unavailable, 404 NotFound, 405 MethodNotAllowed, 413 TooLarge, 429 TooManyLogins). A later release may add errors: go by the status for one you don't know. */
   "Error": {
     "error": "org.sparewall.Firewall.ApplyFailed";
     "message"?: string;
@@ -998,6 +998,13 @@ export interface Schemas {
     "message"?: string;
     /** The request body is over the gateway's limit. */
     "parameters": Record<string, unknown>;
+  } | {
+    "error": "org.sparewall.Httpd.TooManyLogins";
+    "message"?: string;
+    /** Too many failed logins from the caller's address: password logins from it are refused for `retry_after` more seconds. Sessions and tokens go on working. */
+    "parameters": {
+      "retry_after": number;
+    };
   } | {
     "error": "org.sparewall.Httpd.Unavailable";
     "message"?: string;
@@ -1576,7 +1583,7 @@ export interface Calls {
     role: "admin";
     streams: false;
   };
-  /** Check a user's password and open a session of 12 hours; the connection is bound to it. Failed logins are rate-limited per user. */
+  /** Check a user's password and open a session of 12 hours; the connection is bound to it. After five failed logins in 15 minutes, a user's next ones take a few seconds longer. */
   "org.sparewall.Auth.Login": {
     parameters: {
       "password": string;

@@ -785,7 +785,7 @@ pub struct LoginReply {
 pub trait AuthProxy {
     /// Check a user's password and open a session; the connection is
     /// bound to it, and its token binds others (`Bind`) until it ends.
-    /// Failed logins are rate-limited per user.
+    /// After a few failed logins, a user's next ones take longer.
     async fn login(
         &mut self,
         user: &str,

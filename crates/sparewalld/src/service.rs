@@ -1012,8 +1012,8 @@ where
                 message: "API tokens are made with sparewall token".into(),
             });
         }
+        let admin_password = name == ADMIN_PASSWORD;
         let info = with_core(&fw.core, &fw.events, move |c| {
-            let admin_password = name == ADMIN_PASSWORD;
             if admin_password {
                 if !sparewall_config::identity::password_hash_ok(&value) {
                     return Err(Error::invalid(format!(
@@ -1037,6 +1037,9 @@ where
             Ok(info)
         })
         .await?;
+        if admin_password {
+            fw.logins.forget(sparewall_core::users::ADMIN_USER);
+        }
         fw.sync.notify_one();
         Ok(SecretSetReply {
             secret: api_secret(&info),
@@ -1355,7 +1358,8 @@ where
     }
 
     /// Check a user's password and open a session of 12 hours; the
-    /// connection is bound to it. Failed logins are rate-limited per user.
+    /// connection is bound to it. After five failed logins in 15 minutes,
+    /// a user's next ones take a few seconds longer.
     async fn login(
         &mut self,
         user: String,
@@ -1372,8 +1376,8 @@ where
         }
         let name = user.clone();
         let exists = with_core(&fw.core, &fw.events, move |c| c.user_exists(&name)).await?;
-        if !fw.logins.attempt(&user, exists) {
-            return Err(refused("too many failed logins; try again later"));
+        if fw.logins.waits(&user, exists) {
+            tokio::time::sleep(Logins::DELAY).await;
         }
         let name = user.clone();
         let hash = with_core(&fw.core, &fw.events, move |c| c.login_hash(&name)).await?;
@@ -1399,7 +1403,7 @@ where
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             return Err(refused("wrong user name or password"));
         };
-        fw.logins.succeeded(&user);
+        fw.logins.forget(&user);
         if let Some(s) = &fw.session {
             *s.lock().unwrap_or_else(|p| p.into_inner()) = Some(Principal::of(&t));
         }
@@ -1438,10 +1442,14 @@ where
         #[zlink(state)] fw: &mut Shared,
     ) -> Result<Empty, FirewallError> {
         let role = parse_role(&role)?;
+        let (user, new_password) = (name.clone(), !password_hash.is_empty());
         with_core(&fw.core, &fw.events, move |c| {
             c.user_set(&name, role, &password_hash)
         })
         .await?;
+        if new_password {
+            fw.logins.forget(&user);
+        }
         fw.sync.notify_one();
         Ok(Empty {})
     }
@@ -2197,14 +2205,17 @@ fn parse_role(role: &str) -> Result<Role, FirewallError> {
     })
 }
 
-/// Login attempts per user name, to refuse guessing (design: "Password
-/// logins are rate-limited"). Shared by every connection.
+/// Login attempts per user name, to slow guessing at one from many
+/// addresses: the web server blocks an address after a few (#667), and
+/// here a user's logins past [`Self::LIMIT`] wait [`Self::DELAY`] each. A
+/// refusal instead would let anyone lock a user out. Shared by every
+/// connection.
 ///
 /// Users' counts are kept apart from other names' so that a flood of
-/// made-up names, which no one can log in as, cannot lock out a user or
-/// grow the table without end: other names share a table of
-/// [`Self::NAMES`], emptied when it fills, and are refused the same way
-/// as users meanwhile, so the refusal does not tell which names are users.
+/// made-up names, which no one can log in as, cannot grow the table
+/// without end: other names share a table of [`Self::NAMES`], emptied when
+/// it fills, and wait the same way as users meanwhile, so the wait does not
+/// tell which names are users.
 #[derive(Clone, Default)]
 pub struct Logins(Arc<Mutex<LoginCounts>>, Arc<tokio::sync::Mutex<()>>);
 
@@ -2217,9 +2228,12 @@ pub struct LoginCounts {
 }
 
 impl Logins {
-    /// Attempts allowed in a [`Self::WINDOW`].
+    /// Attempts in a [`Self::WINDOW`] that don't wait.
     const LIMIT: u32 = 5;
     const WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+    /// How long each further one waits before its password is checked. Not
+    /// in turn: a user mustn't queue behind someone who guesses.
+    pub(crate) const DELAY: std::time::Duration = std::time::Duration::from_secs(3);
     /// Names that are not users tracked at once.
     const NAMES: usize = 10_000;
 
@@ -2230,9 +2244,9 @@ impl Logins {
 
     /// Count an attempt for `user` (a user or not, as `exists` says)
     /// before its password is checked, so that attempts made at once
-    /// cannot pass the limit together; `false` when it is refused.
-    /// [`Self::succeeded`] forgets the count.
-    pub(crate) fn attempt(&self, user: &str, exists: bool) -> bool {
+    /// cannot pass the limit together; whether it has to wait.
+    /// [`Self::forget`] ends the count.
+    pub(crate) fn waits(&self, user: &str, exists: bool) -> bool {
         let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let t = if exists { &mut m.users } else { &mut m.others };
         let now = std::time::Instant::now();
@@ -2251,14 +2265,12 @@ impl Logins {
         if e.1.elapsed() > Self::WINDOW {
             *e = (0, now);
         }
-        if e.0 >= Self::LIMIT {
-            return false;
-        }
-        e.0 += 1;
-        true
+        e.0 = e.0.saturating_add(1);
+        e.0 > Self::LIMIT
     }
 
-    pub(crate) fn succeeded(&self, user: &str) {
+    /// `user` logged in, or has a new password.
+    pub(crate) fn forget(&self, user: &str) {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())

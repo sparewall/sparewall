@@ -10,6 +10,7 @@
 use std::convert::Infallible;
 use std::path::{Component, Path, PathBuf};
 
+use crate::logins::{self, Logins};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http_body_util::combinators::UnsyncBoxBody;
@@ -20,7 +21,8 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sparewall_api::openapi::{
-    CSRF_HEADER, METHOD_NOT_ALLOWED, NOT_FOUND, SESSION_COOKIE, TOO_LARGE, UNAVAILABLE, http_status,
+    CSRF_HEADER, METHOD_NOT_ALLOWED, NOT_FOUND, SESSION_COOKIE, TOO_LARGE, TOO_MANY_LOGINS,
+    UNAVAILABLE, http_status,
 };
 use zlink::Call;
 
@@ -46,6 +48,8 @@ pub struct Gateway {
     pub api_socket: PathBuf,
     /// The UI's static files; it may be missing.
     pub ui: PathBuf,
+    /// Addresses with failed logins.
+    pub logins: Logins,
 }
 
 fn full(b: impl Into<Bytes>) -> Body {
@@ -69,6 +73,24 @@ fn refusal(status: u16, error: &str, parameters: Value, message: &str) -> Respon
         status,
         &json!({"error": error, "parameters": parameters, "message": message}),
     )
+}
+
+/// The answer to a login from an address that has to wait.
+fn blocked(wait: std::time::Duration) -> Response<Body> {
+    let secs = wait.as_secs_f64().ceil() as u64;
+    let long = match secs {
+        ..=60 => "a minute".to_string(),
+        s => format!("{} minutes", s.div_ceil(60)),
+    };
+    let mut r = refusal(
+        429,
+        TOO_MANY_LOGINS,
+        json!({"retry_after": secs}),
+        &format!("too many failed logins from this address; try again in {long}"),
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+    r
 }
 
 fn unauthenticated(reason: &str) -> Response<Body> {
@@ -317,6 +339,11 @@ impl Gateway {
                 &format!("{method} does not stream, so it takes no ?more=true"),
             );
         }
+        let from = req
+            .headers()
+            .get(header::FORWARDED)
+            .and_then(|v| v.to_str().ok())
+            .and_then(logins::client);
         let creds = match credentials(&req) {
             Ok(c) => c,
             Err(reason) => return unauthenticated(&reason),
@@ -340,6 +367,17 @@ impl Gateway {
             match parameters(req, MAX_ANONYMOUS_BODY, ANONYMOUS_BODY_TIME).await {
                 Ok(v) => early = Some(v),
                 Err(r) => return *r,
+            }
+        }
+        // Before the password goes to be checked. Without the coordinator's
+        // word for the address there's nothing to count by.
+        let mut attempt = None;
+        if method == LOGIN
+            && let Some(ip) = from
+        {
+            match self.logins.start(ip) {
+                Ok(a) => attempt = Some(a),
+                Err(wait) => return blocked(wait),
             }
         }
         let mut conn = match zlink::tokio::unix::connect(&self.api_socket).await {
@@ -387,7 +425,14 @@ impl Gateway {
                 Err(e) => connection_error(e),
             };
         }
-        let reply = match conn.call_method::<_, Value, DynError>(&call, vec![]).await {
+        let answer = conn.call_method::<_, Value, DynError>(&call, vec![]).await;
+        if let Some(a) = attempt {
+            match &answer {
+                Ok((Err(e), _)) if http_status(&e.error, &e.parameters) == 401 => drop(a),
+                _ => a.not_wrong(),
+            }
+        }
+        let reply = match answer {
             Ok((Ok(r), _)) => r.into_parameters().unwrap_or_else(|| json!({})),
             Ok((Err(e), _)) => return error_response(e),
             Err(e) => return connection_error(e),

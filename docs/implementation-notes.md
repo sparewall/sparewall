@@ -481,8 +481,11 @@ Where the implementation departs from, or settles open questions in,
   password is set again. Sessions are tokens in the node's token store,
   tied to the user and ending after 12 hours. They are not synced, so
   after a failover the UI asks for the password again. Failed logins are
-  counted per user name in memory, at most five in 15 minutes, and each
-  failure answers a second late.
+  counted in memory, by address in `sparewall-httpd` (#667), which has the
+  client's from the `Forwarded` header that the coordinator's listener
+  sets, and by user name in the coordinator, which only delays a login,
+  since a refusal would let anyone lock a user out. Each failure answers a
+  second late.
 - **Kea pings an address before offering it** (its open-source
   `ping_check` hook, #52): one echo request, a 200 ms timeout, and no
   ping for an address leased in the last 60 s. An answer means a host is

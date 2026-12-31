@@ -532,6 +532,74 @@ fn tokens_and_statuses() {
     assert_eq!(r.json()["parameters"], json!({}));
 }
 
+/// #667: wrong passwords block the address they come from, not the user.
+#[test]
+fn failed_logins_block_their_address() {
+    let Some(n) = start() else { return };
+    let set_user = || {
+        root_call(&n, async |c| {
+            c.set_user("alice", "operator", NOT_A_PASSWORD)
+                .await
+                .unwrap()
+                .unwrap()
+        })
+    };
+    set_user();
+    let login = |from: &str, password: &str| {
+        // As the coordinator puts it.
+        let from = format!("for={from};proto=https");
+        let headers = [("X-Sparewall-Request", "1"), ("Forwarded", from.as_str())];
+        let params = json!({"user": "alice", "password": password});
+        call(&n, "org.sparewall.Auth.Login", &headers, params)
+    };
+    let right = "not a password";
+    let session = login("192.0.2.7", right);
+    assert_eq!(session.status, 200, "{}", session.json());
+    let cookie = session.header("set-cookie").unwrap().to_string();
+    let cookie = cookie.split(';').next().unwrap();
+    // At once, so that the test doesn't take a second for each.
+    std::thread::scope(|s| {
+        for _ in 0..5 {
+            s.spawn(|| assert_eq!(login("192.0.2.7", "no").status, 401));
+        }
+    });
+
+    let r = login("192.0.2.7", right);
+    assert_eq!(r.status, 429, "{}", r.json());
+    assert_eq!(r.json()["error"], "org.sparewall.Httpd.TooManyLogins");
+    let wait = r.json()["parameters"]["retry_after"].as_u64().unwrap();
+    assert!((800..=900).contains(&wait), "{wait}");
+    assert_eq!(r.header("retry-after"), Some(wait.to_string().as_str()));
+
+    // The user can log in from elsewhere, if a little later, and what's
+    // open at the blocked address goes on.
+    let t0 = Instant::now();
+    assert_eq!(login("192.0.2.8", right).status, 200);
+    assert!(t0.elapsed() >= Duration::from_secs(3));
+    let bearer = format!("Bearer {}", token(&n, "op", "operator"));
+    let from = ("Forwarded", "for=192.0.2.7;proto=https");
+    for auth in [
+        vec![("Authorization", bearer.as_str()), from],
+        vec![("Cookie", cookie), ("X-Sparewall-Request", "1"), from],
+    ] {
+        let r = call(&n, "org.sparewall.Firewall.History", &auth, json!({}));
+        assert_eq!(r.status, 200, "{}", r.json());
+    }
+
+    // A new password ends the user's wait, not the address's block.
+    std::thread::scope(|s| {
+        for i in 0..5 {
+            let from = format!("198.51.100.{i}");
+            s.spawn(move || assert_eq!(login(&from, "no").status, 401));
+        }
+    });
+    set_user();
+    let t0 = Instant::now();
+    assert_eq!(login("192.0.2.9", right).status, 200);
+    assert!(t0.elapsed() < Duration::from_secs(3));
+    assert_eq!(login("192.0.2.7", right).status, 429);
+}
+
 #[test]
 fn browser_sessions() {
     let Some(n) = start() else { return };

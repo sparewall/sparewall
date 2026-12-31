@@ -51,6 +51,13 @@ describe('Login', () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
+  it('says how long a blocked address has to wait', async () => {
+    const error = 'org.sparewall.Httpd.TooManyLogins';
+    signIn.mockRejectedValue(new CallFailed(429, { error, parameters: { retry_after: 700 } }));
+    const el = await fill('alice', 'secret');
+    expect(el.querySelector('[role=alert]')?.textContent).toContain('Try again in 12 minutes.');
+  });
+
   it('shows and hides the password', async () => {
     const fixture = TestBed.createComponent(Login);
     await fixture.whenStable();

@@ -34,8 +34,11 @@ pub const METHOD_NOT_ALLOWED: &str = "org.sparewall.Httpd.MethodNotAllowed";
 /// The gateway's own error, for a request body over its limit.
 pub const TOO_LARGE: &str = "org.sparewall.Httpd.TooLarge";
 
-/// The gateway's own errors: name, status and description. They have no
-/// parameters.
+/// Password logins from the caller's address are refused for a while.
+pub const TOO_MANY_LOGINS: &str = "org.sparewall.Httpd.TooManyLogins";
+
+/// The gateway's own errors: name, status and description. Only
+/// [`TOO_MANY_LOGINS`] has a parameter.
 const GATEWAY_ERRORS: &[(&str, u16, &str)] = &[
     (
         UNAVAILABLE,
@@ -48,6 +51,12 @@ const GATEWAY_ERRORS: &[(&str, u16, &str)] = &[
         TOO_LARGE,
         413,
         "The request body is over the gateway's limit.",
+    ),
+    (
+        TOO_MANY_LOGINS,
+        429,
+        "Too many failed logins from the caller's address: password logins from it \
+         are refused for `retry_after` more seconds. Sessions and tokens go on working.",
     ),
 ];
 
@@ -150,10 +159,12 @@ pub fn document(idls: &[&str], opts: &Options) -> Result<Value, String> {
         hoist(d, &mut schemas);
     }
     for (name, _, description) in GATEWAY_ERRORS {
-        errors.push((
-            (*name).into(),
-            json!({"type": "object", "description": description}),
-        ));
+        let mut params = json!({"type": "object", "description": description});
+        if *name == TOO_MANY_LOGINS {
+            params["required"] = json!(["retry_after"]);
+            params["properties"] = json!({"retry_after": {"type": "integer"}});
+        }
+        errors.push(((*name).into(), params));
     }
     errors.sort_by(|a, b| a.0.cmp(&b.0));
     let names: Vec<&String> = errors.iter().map(|(n, _)| n).collect();
@@ -195,7 +206,7 @@ pub fn document(idls: &[&str], opts: &Options) -> Result<Value, String> {
                             ServiceUnavailable, 400 \
                             NotSupported, InvalidParameter and malformed calls, 500 the rest; \
                             the gateway's own: 502 Unavailable, 404 NotFound, 405 \
-                            MethodNotAllowed, 413 TooLarge). A later release may add errors: go by \
+                            MethodNotAllowed, 413 TooLarge, 429 TooManyLogins). A later release may add errors: go by \
                             the status for one you don't know.",
             "type": "object",
             "required": ["error"],
@@ -607,6 +618,7 @@ error MethodNotFound (method: string)
                 METHOD_NOT_ALLOWED,
                 NOT_FOUND,
                 TOO_LARGE,
+                TOO_MANY_LOGINS,
                 UNAVAILABLE,
                 "org.varlink.service.MethodNotFound"
             ])
@@ -674,5 +686,6 @@ error MethodNotFound (method: string)
         assert_eq!(http_status(UNAVAILABLE, &Value::Null), 502);
         assert_eq!(http_status(METHOD_NOT_ALLOWED, &Value::Null), 405);
         assert_eq!(http_status(TOO_LARGE, &Value::Null), 413);
+        assert_eq!(http_status(TOO_MANY_LOGINS, &Value::Null), 429);
     }
 }
