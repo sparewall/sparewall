@@ -325,7 +325,8 @@ few minutes. Make such a change on its own, with nothing else pending.
 While the peer is unreachable, changes are refused unless you pass
 `--allow-diverge`. Resolve divergence with
 `sparewall sync --from <node>`: the other node's diverged generation is
-kept on disk, not lost.
+kept on disk, not lost. An `operator` runs it on the node that takes the
+other's configuration; an `admin`, on either.
 
 ## Replacing an existing gateway
 

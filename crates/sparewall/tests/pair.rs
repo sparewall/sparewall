@@ -657,8 +657,7 @@ fn pair_holds_secrets_and_changes_until_a_post_quantum_key() {
 }
 
 /// Ending a divergence by hand keeps one node's configuration, so what
-/// only an admin may change, only an admin may bring in that way, from
-/// either side.
+/// only an admin may change, only an admin may bring in that way.
 #[test]
 fn an_operators_sync_brings_in_no_credentials() {
     if reexec("an_operators_sync_brings_in_no_credentials") {
@@ -733,12 +732,18 @@ fn an_operators_sync_brings_in_no_credentials() {
             .output()
             .unwrap()
     };
-    // fw1's, given by fw1 or taken by fw2: refused, and nothing moves.
-    for n in [&fw1, &fw2] {
-        let o = as_operator(n, "fw1");
+    // fw1's, taken by fw2: refused. Given by either node, whatever it
+    // holds: only an admin may, as the other node's can change meanwhile.
+    for (n, from, why) in [
+        (&fw2, "fw1", "only an admin may set"),
+        (&fw1, "fw1", "run `sparewall sync --from fw1` on fw2"),
+        (&fw2, "fw2", "run `sparewall sync --from fw2` on fw1"),
+    ] {
+        let o = as_operator(n, from);
         let e = String::from_utf8_lossy(&o.stderr);
         assert_eq!(o.status.code(), Some(6), "{}: {e}", n.name);
-        assert!(e.contains("only an admin may set"), "{}: {e}", n.name);
+        assert!(e.contains(why), "{}: {e}", n.name);
+        assert_eq!(n.status()["sync"]["state"], "diverged", "{}", n.name);
     }
     assert_eq!(fw2.ok(&["get", "networks.users.mtu"]).trim(), "1400");
     // fw2's only takes the credentials away, which an operator may do.

@@ -1591,43 +1591,28 @@ async fn adopt_common_base(
     .map_err(|e| e.to_string())
 }
 
-/// Whether a caller with `role` may have the peer take this node's
-/// configuration: compared with the peer's, as if it were applied there.
-pub async fn may_give(
-    core: &Core,
-    events: &broadcast::Sender<Value>,
-    role: Option<Role>,
-) -> Result<(), SyncError> {
+/// Refuse to have `peer` take this node's configuration for a caller who
+/// isn't an admin. What only an admin may change is judged by what the
+/// peer runs at that moment, which only the peer knows: there, the same
+/// sync takes this node's, checked as it is adopted.
+pub fn may_give(role: Option<Role>, node: &str, peer: &str) -> Result<(), Error> {
     if is_admin(role) {
         return Ok(());
     }
-    let (doc, live, node) = with_core_raw(core, events, |c| {
-        Ok((
-            c.active_document()?,
-            c.live_document()?,
-            c.node().to_string(),
-        ))
+    Err(Error::Denied {
+        role: role.map_or("none", |r| r.as_str()).into(),
+        reason: format!(
+            "only an admin may have {peer} take {node}'s configuration from here: run `sparewall sync --from {node}` on {peer}"
+        ),
     })
-    .await?;
-    let doc = doc.ok_or("this node is not paired")?;
-    let (own, peer, _) = tunnel_addrs(&doc, &node).ok_or("this node is not paired")?;
-    let link = Link { own, peer };
-    let h = hello(link, &node).await?;
-    refuse_held(Some(&doc), &node, &h)?;
-    let mut conn = connect(link).await?;
-    still_clear(core, events, live.as_ref(), reads_of(&h)).await?;
-    let f = bounded("fetch", CALL_TIMEOUT, conn.fetch(None)).await?;
-    let theirs = sparewall_config::from_value(f.config).map_err(|e| e.to_string())?;
-    Ok(check_role(&doc, Some(&theirs), role)?)
 }
 
 /// `sync --from <this node>`: make the peer adopt this node's generation.
+/// Only for a caller [`may_give`] allows.
 pub async fn give_to_peer(
     core: &Core,
     events: &broadcast::Sender<Value>,
-    role: Option<Role>,
 ) -> Result<Generation, SyncError> {
-    may_give(core, events, role).await?;
     let (doc, live, node, active) = with_core_raw(core, events, |c| {
         Ok((
             c.active_document()?,

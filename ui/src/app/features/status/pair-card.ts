@@ -65,6 +65,12 @@ export function failoverBlocked(role: string | undefined, sync: SyncState): stri
               } @else if (y.peer_health === 'degraded') {
                 <p class="hint">{{ y.peer }}'s health is degraded: see its Status page.</p>
               }
+              @if (y.state === 'diverged' && !canGive()) {
+                <p class="hint">
+                  To keep this node's configuration, take it on {{ y.peer }}'s Status page, or ask
+                  an admin.
+                </p>
+              }
             }
           </mat-card-content>
           @if (canAct()) {
@@ -74,9 +80,11 @@ export function failoverBlocked(role: string | undefined, sync: SyncState): stri
                 Hand the gateway to {{ y.peer }}
               </button>
               @if (y.state === 'diverged') {
-                <button matButton [disabled]="busy()" (click)="keep(y, node())">
-                  Keep this node's (generation {{ y.active }})
-                </button>
+                @if (canGive()) {
+                  <button matButton [disabled]="busy()" (click)="keep(y, node())">
+                    Keep this node's (generation {{ y.active }})
+                  </button>
+                }
                 <button matButton [disabled]="busy()" (click)="keep(y, y.peer)">
                   Take {{ y.peer }}'s (generation {{ y.peer_active }})
                 </button>
@@ -107,6 +115,8 @@ export class PairCard {
   /** This node's version (#389). */
   readonly version = input<string | undefined>();
   protected readonly canAct = computed(() => this.session.can('operator'));
+  /** Only an admin has the peer take this node's configuration (peer.rs may_give). */
+  protected readonly canGive = computed(() => this.session.can('admin'));
   /** "In sync, at generation 9." and, when the nodes differ, where each is. */
   protected readonly summary = computed(() => {
     const y = this.sync();
