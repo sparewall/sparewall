@@ -477,6 +477,53 @@ vm 'sudo sparewall logs -u selinux -n 5 -o json' | jq -e 'type == "array"' >/dev
 if vm 'sudo sparewall logs -u sshd -n 1' >/dev/null 2>&1; then
     fail "sparewall logs read a unit outside Sparewall's"
 fi
+# Page by page with a start time, every entry since it and none from
+# before (#653): 250 after it, five before. As root, OBJECT_SYSTEMD_UNIT
+# files an entry under a unit; as sparewalld's, with the fields of a hit.
+paging() { # name count
+    vm "sudo python3 -I - $1 $2" <<'EOF'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.connect("/run/systemd/journal/socket")
+for i in range(int(sys.argv[2])):
+    s.send(f"MESSAGE=paging-{sys.argv[1]}-{i}\nPRIORITY=6\nOBJECT_SYSTEMD_UNIT=sparewalld.service\n"
+           f"TARGET=sparewall::rules\nF_RULE=paging:{sys.argv[1]}\nF_PACKET={i}\n".encode())
+EOF
+}
+all_pages() { # method params: the entries of every page, one a line
+    local before=null r pages=0
+    while :; do
+        r=$(jq -nc --argjson p "$2" --argjson b "$before" '$p + {limit: 100} + (if $b then {before: $b} else {} end)' \
+            | vm "curl -sfk -X POST -H 'Authorization: Bearer $WEB' -H 'Content-Type: application/json' \
+                -d @- https://localhost/call/org.sparewall.Diagnostics.$1") || return 1
+        jq -c '(.entries // .hits)[]' <<<"$r"
+        before=$(jq -c '.older // null' <<<"$r")
+        [ "$before" != null ] || return 0
+        pages=$((pages + 1))
+        [ $pages -lt 50 ] || return 1
+    done
+}
+paging old 5
+sleep 2
+since=$(vm 'date +@%s')
+sleep 1
+paging new 250
+sleep 2
+got=$(all_pages Logs "{\"units\": [\"sparewalld\"], \"since\": \"$since\"}" | jq -r .message) \
+    || fail "cannot page through the logs with a start time"
+[ "$(grep '^paging-new-' <<<"$got" | sort -u | wc -l)" = 250 ] \
+    || fail "paging back shows $(grep -c '^paging-new-' <<<"$got") of 250 entries since the start"
+! grep -q '^paging-old-' <<<"$got" || fail "paging back goes past the start time"
+got=$(all_pages Hits "{\"since\": \"$since\"}" | jq -r 'select(.rule | startswith("paging:")) | "\(.rule) \(.packet)"') \
+    || fail "cannot page through the hits with a start time"
+[ "$(grep '^paging:new ' <<<"$got" | sort -u | wc -l)" = 250 ] \
+    || fail "paging back shows $(grep -c '^paging:new ' <<<"$got") of 250 hits since the start"
+! grep -q '^paging:old ' <<<"$got" || fail "paging back through the hits goes past the start time"
+for m in Logs Hits; do
+    r=$(vm "curl -sk -o /dev/null -w '%{http_code}' -X POST -H 'Authorization: Bearer $WEB' -H 'Content-Type: application/json' \
+        -d '{\"since\": \"garbage\"}' https://localhost/call/org.sparewall.Diagnostics.$m")
+    [ "$r" = 422 ] || fail "$m with a start time that isn't one answers $r, not 422"
+done
 # Following: a token created meanwhile is logged by sparewalld.
 vm "timeout 20 curl -sNk -X POST -H 'Authorization: Bearer $WEB' -H 'Content-Type: application/json' \
     -d '{\"units\": [\"sparewalld\"]}' 'https://localhost/call/org.sparewall.Diagnostics.FollowLogs?more=true' \

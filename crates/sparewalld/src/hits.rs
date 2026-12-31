@@ -11,6 +11,7 @@
 use std::net::IpAddr;
 
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparewall_api::{FirewallError, HitsReply, LogEntry, RuleHit};
 
@@ -29,7 +30,17 @@ pub struct Query {
     pub since: Option<String>,
     pub until: Option<String>,
     pub limit: usize,
+    pub page: Page,
+}
+
+/// Where the next page goes on from, and the start the first one fixed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    #[serde(default)]
     pub pos: Pos,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
 }
 
 fn label_ok(s: &str) -> bool {
@@ -82,12 +93,12 @@ impl Query {
             Some(n) if (1..=journal::MAX_LIMIT as i64).contains(&n) => n as usize,
             Some(_) => return Err(invalid(format!("limit: 1 to {}", journal::MAX_LIMIT))),
         };
-        let pos = match before {
-            None => Pos::Start,
+        let page = match before {
+            None => Page::default(),
             Some(b) => {
-                let p: Pos = serde_json::from_str(&b)
+                let p: Page = serde_json::from_str(&b)
                     .map_err(|_| invalid("before: not a page from a reply's older"))?;
-                if let Pos::After(c) = &p
+                if let Pos::After(c) = &p.pos
                     && (c.is_empty() || c.len() > 512 || c.chars().any(char::is_control))
                 {
                     return Err(invalid("before: not a page from a reply's older"));
@@ -103,7 +114,7 @@ impl Query {
             since,
             until,
             limit,
-            pos,
+            page,
         })
     }
 
@@ -127,15 +138,8 @@ impl Query {
             a.push(format!("F_RULE={r}"));
         }
         if !follow {
-            if let Some(s) = &self.since {
-                a.push(format!("--since={s}"));
-            }
-            if let Some(u) = &self.until {
-                a.push(format!("--until={u}"));
-            }
-            if let Pos::After(c) = &self.pos {
-                a.push(format!("--after-cursor={c}"));
-            }
+            let (since, until) = (self.since.as_deref(), self.until.as_deref());
+            journal::range_args(&mut a, since, until, &self.page.pos);
         }
         a
     }
@@ -232,19 +236,30 @@ pub fn page(q: &Query, read: &[(LogEntry, String)]) -> HitsReply {
     };
     HitsReply {
         hits,
-        older: (pos != Pos::Done).then(|| serde_json::to_string(&pos).unwrap_or_default()),
+        older: (pos != Pos::Done).then(|| {
+            let since = q.page.since;
+            serde_json::to_string(&Page { pos, since }).unwrap_or_default()
+        }),
     }
 }
 
 pub async fn hits(q: &Query) -> Result<HitsReply, FirewallError> {
-    if q.pos == Pos::Done {
+    if q.page.pos == Pos::Done {
         return Ok(HitsReply {
             hits: vec![],
             older: None,
         });
     }
-    let read = journal::read(q.args(false), false).await?;
-    Ok(page(q, &read))
+    let mut q = q.clone();
+    if q.page.since.is_none() {
+        q.page.since = journal::instant("since", q.since.as_deref()).await?;
+    }
+    q.since = q.page.since.map(journal::at);
+    q.until = journal::instant("until", q.until.as_deref())
+        .await?
+        .map(journal::at);
+    let read = journal::read(q.args(false), false, q.page.since).await?;
+    Ok(page(&q, &read))
 }
 
 type Hits =
@@ -390,14 +405,20 @@ mod tests {
         all.limit = 6;
         let r = page(&all, &read);
         assert_eq!(r.hits.len(), 6);
-        assert_eq!(r.older.as_deref(), Some(r#"{"after":"c5"}"#));
+        assert_eq!(r.older.as_deref(), Some(r#"{"pos":{"after":"c5"}}"#));
+        // With a start, as the first page fixed it.
+        all.page.since = Some(3);
+        let older = page(&all, &read).older.unwrap();
+        assert_eq!(older, r#"{"pos":{"after":"c5"},"since":3}"#);
+        let next = Query::new(None, None, None, None, None, None, None, Some(older)).unwrap();
+        assert_eq!(next.page.since, Some(3));
         // Filtered here: two of three 443s fill a page of two, after the
         // second (the fourth entry looked at).
         let mut https = q(None, None, None, Some(443));
         https.limit = 2;
         let r = page(&https, &read);
         assert_eq!(r.hits.iter().map(|h| h.usec).collect::<Vec<_>>(), [10, 8]);
-        assert_eq!(r.older.as_deref(), Some(r#"{"after":"c8"}"#));
+        assert_eq!(r.older.as_deref(), Some(r#"{"pos":{"after":"c8"}}"#));
         // Fewer than a scan read, all looked at: nothing older.
         https.limit = 10;
         let r = page(&https, &read);

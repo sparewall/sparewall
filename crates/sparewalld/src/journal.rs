@@ -17,7 +17,7 @@ use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparewall_api::{FirewallError, LogEntry, LogsReply};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 /// The units one may read: Sparewall's own, and its providers'. A name
 /// with `@*` stands for every instance.
@@ -128,6 +128,13 @@ pub struct Page {
     pub units: Pos,
     #[serde(default)]
     pub selinux: Pos,
+    /// The query's start, as the first page read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    /// The query's end, or when the first page was read: a source with
+    /// nothing on it yet has no cursor to keep newer entries out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
 }
 
 impl Page {
@@ -237,6 +244,25 @@ impl Query {
         }
     }
 
+    /// The times as instants, checked. Both are the first page's on every
+    /// later one, so `-1h` doesn't move while one pages back.
+    async fn fix_times(&mut self) -> Result<(), FirewallError> {
+        if self.page.since.is_none() {
+            self.page.since = instant("since", self.since.as_deref()).await?;
+        }
+        self.since = self.page.since.map(at);
+        if self.page.until.is_some() {
+            self.until = self.page.until.map(at);
+        } else {
+            let until = instant("until", self.until.as_deref()).await?;
+            self.until = until.map(at);
+            // Not for this read: a clock set back leaves entries from
+            // later than now, which the newest page shows.
+            self.page.until = until.or_else(|| Some(jiff::Timestamp::now().as_microsecond()));
+        }
+        Ok(())
+    }
+
     /// Filters both reads share: priority, the times, and where the
     /// source goes on from.
     fn common(&self, out: &mut Vec<String>, follow: bool, pos: &Pos) {
@@ -244,16 +270,7 @@ impl Query {
             out.push(format!("--priority={p}"));
         }
         if !follow {
-            if let Some(s) = &self.since {
-                out.push(format!("--since={s}"));
-            }
-            if let Some(u) = &self.until {
-                out.push(format!("--until={u}"));
-            }
-            // Newest first, so "after" is older.
-            if let Pos::After(c) = pos {
-                out.push(format!("--after-cursor={c}"));
-            }
+            range_args(out, self.since.as_deref(), self.until.as_deref(), pos);
         }
     }
 
@@ -301,6 +318,71 @@ pub(crate) fn base_args(follow: bool, limit: usize) -> Vec<String> {
         a.push(format!("--lines={limit}"));
     }
     a
+}
+
+/// The times, and where to go on from. journalctl refuses a start beside
+/// a cursor (#653): a later page has only the cursor, and [`read`] stops
+/// at the start.
+pub(crate) fn range_args(
+    out: &mut Vec<String>,
+    since: Option<&str>,
+    until: Option<&str>,
+    pos: &Pos,
+) {
+    if let Some(u) = until {
+        out.push(format!("--until={u}"));
+    }
+    match pos {
+        // Newest first, so "after" is older.
+        Pos::After(c) => out.push(format!("--after-cursor={c}")),
+        _ => out.extend(since.map(|s| format!("--since={s}"))),
+    }
+}
+
+/// An instant in microseconds, as journalctl and systemd-analyze read it.
+pub(crate) fn at(usec: i64) -> String {
+    format!(
+        "@{}.{:06}",
+        usec.div_euclid(1_000_000),
+        usec.rem_euclid(1_000_000)
+    )
+}
+
+/// The instant a time means now, in microseconds: systemd's own reading
+/// of it, which is journalctl's too.
+pub(crate) async fn instant(name: &str, time: Option<&str>) -> Result<Option<i64>, FirewallError> {
+    let Some(time) = time else { return Ok(None) };
+    let out = tokio::process::Command::new("systemd-analyze")
+        .args(["timestamp", "--", time])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(READ_TIMEOUT, out)
+        .await
+        .map_err(|_| unavailable("reading a time took too long".into()))?
+        .map_err(|e| unavailable(format!("systemd-analyze: {e}")))?;
+    if !out.status.success() {
+        return Err(invalid(format!("{name}: {time:?} is not a time")));
+    }
+    unix_usec(&String::from_utf8_lossy(&out.stdout))
+        .map(Some)
+        .ok_or_else(|| unavailable(format!("systemd-analyze: no instant for {time:?}")))
+}
+
+/// The microseconds in `systemd-analyze timestamp`'s `UNIX seconds:`
+/// line, which leaves out a fraction's trailing zeros.
+fn unix_usec(out: &str) -> Option<i64> {
+    let v = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("UNIX seconds: @"))?;
+    let (secs, frac) = v.split_once('.').unwrap_or((v, ""));
+    if frac.len() > 6 {
+        return None;
+    }
+    let secs: i64 = secs.parse().ok()?;
+    let frac: i64 = format!("{frac:0<6}").parse().ok()?;
+    secs.checked_mul(1_000_000)?.checked_add(frac)
 }
 
 /// `text` as a PCRE2 pattern that matches it literally.
@@ -421,6 +503,8 @@ pub fn merge(q: &Query, units: Read, denials: Read) -> LogsReply {
     let page = Page {
         units: next(&q.page.units, &units, taken(false), q.limit),
         selinux: next(&q.page.selinux, &denials, taken(true), q.limit),
+        since: q.page.since,
+        until: q.page.until,
     };
     let done = page.units == Pos::Done && page.selinux == Pos::Done;
     LogsReply {
@@ -434,51 +518,123 @@ pub fn merge(q: &Query, units: Read, denials: Read) -> LogsReply {
     }
 }
 
+fn unavailable(message: String) -> FirewallError {
+    FirewallError::ServiceUnavailable {
+        service: "journal".into(),
+        message,
+    }
+}
+
+/// What journalctl said went wrong. Not what it says of a journal file it
+/// passes over, since the others are read.
+fn complaint(stderr: &str) -> Option<String> {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("Journal file "))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("; "))
+}
+
+/// The entries journalctl prints, newest first, down to `since`.
 pub(crate) async fn read(
     args: Vec<String>,
     selinux: bool,
+    since: Option<i64>,
 ) -> Result<Vec<(LogEntry, String)>, FirewallError> {
-    let unavailable = |m: String| FirewallError::ServiceUnavailable {
-        service: "journal".into(),
-        message: m,
-    };
-    let child = tokio::process::Command::new("journalctl")
+    tokio::time::timeout(READ_TIMEOUT, read_all(args, selinux, since))
+        .await
+        .map_err(|_| unavailable("reading the journal took too long".into()))?
+}
+
+async fn read_all(
+    args: Vec<String>,
+    selinux: bool,
+    since: Option<i64>,
+) -> Result<Vec<(LogEntry, String)>, FirewallError> {
+    let failed = |e: std::io::Error| unavailable(format!("journalctl: {e}"));
+    let mut child = tokio::process::Command::new("journalctl")
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| unavailable(format!("journalctl: {e}")))?;
-    let out = tokio::time::timeout(READ_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| unavailable("reading the journal took too long".into()))?
-        .map_err(|e| unavailable(format!("journalctl: {e}")))?;
-    // 1 with no output: nothing matched the pattern.
-    if !out.status.success() && !(out.status.code() == Some(1) && out.stdout.is_empty()) {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(unavailable(format!("journalctl: {}", err.trim())));
+        .map_err(failed)?;
+    let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(unavailable("journalctl: no output".into()));
+    };
+    let entries = async {
+        let mut stdout = BufReader::new(stdout);
+        let (mut entries, mut line, mut any) = (Vec::new(), Vec::new(), false);
+        while stdout.read_until(b'\n', &mut line).await? > 0 {
+            any = true;
+            if let Some(e) = parse_at(&String::from_utf8_lossy(&line), selinux) {
+                if since.is_some_and(|s| e.0.usec < s) {
+                    // Past the start: the rest is older.
+                    return Ok((entries, any, true));
+                }
+                entries.push(e);
+            }
+            line.clear();
+        }
+        Ok::<_, std::io::Error>((entries, any, false))
+    };
+    let mut said = Vec::new();
+    // Stderr beside it, so that neither pipe fills up; dropped once the
+    // start is reached, as journalctl is.
+    let (entries, any, stopped) = {
+        let errors = stderr.read_to_end(&mut said);
+        tokio::pin!(entries, errors);
+        let mut errors_done = false;
+        loop {
+            tokio::select! {
+                r = &mut entries => {
+                    let r = r.map_err(failed)?;
+                    if !r.2 && !errors_done {
+                        errors.await.map_err(failed)?;
+                    }
+                    break r;
+                }
+                r = &mut errors, if !errors_done => {
+                    r.map_err(failed)?;
+                    errors_done = true;
+                }
+            }
+        }
+    };
+    if stopped {
+        return Ok(entries);
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| parse_at(l, selinux))
-        .collect())
+    let status = child.wait().await.map_err(failed)?;
+    let said = complaint(&String::from_utf8_lossy(&said));
+    // 1 with nothing said: nothing matched the pattern.
+    if !status.success() && !(status.code() == Some(1) && !any && said.is_none()) {
+        return Err(unavailable(format!(
+            "journalctl: {}",
+            said.unwrap_or_else(|| status.to_string())
+        )));
+    }
+    Ok(entries)
 }
 
 /// Entries for `q`, newest first.
 pub async fn logs(q: &Query) -> Result<LogsReply, FirewallError> {
+    let mut q = q.clone();
+    q.fix_times().await?;
+    let since = q.page.since;
     let (units, selinux) = q.wants();
     let u = if units && q.page.units != Pos::Done {
-        Some(read(q.unit_args(false), false).await?)
+        Some(read(q.unit_args(false), false, since).await?)
     } else {
         None
     };
     let d = if selinux && q.page.selinux != Pos::Done {
-        Some(read(q.selinux_args(false), true).await?)
+        Some(read(q.selinux_args(false), true, since).await?)
     } else {
         None
     };
-    Ok(merge(q, u, d))
+    Ok(merge(&q, u, d))
 }
 
 static FOLLOWERS: AtomicUsize = AtomicUsize::new(0);
@@ -638,7 +794,6 @@ mod tests {
                 "--unit=sparewalld.service",
                 "--unit=sparewall-run@*.service",
                 "--priority=warning",
-                "--since=-1h",
                 "--after-cursor=s=1;i=2",
                 "--case-sensitive=false",
                 "--grep=a\\.b \\(c\\)",
@@ -683,6 +838,99 @@ b"}}"#));
         // Only denials: every unit's entries are left out.
         assert_eq!(super::tests::q(&["selinux"]).wants(), (false, true));
         assert_eq!(super::tests::q(&[]).wants(), (true, true));
+    }
+
+    #[test]
+    fn a_later_page_has_the_cursor_and_no_start() {
+        let args = |pos: Pos| {
+            let mut a = Vec::new();
+            range_args(&mut a, Some("@5.000000"), Some("@9.000000"), &pos);
+            a
+        };
+        assert_eq!(args(Pos::Start), ["--until=@9.000000", "--since=@5.000000"]);
+        assert_eq!(
+            args(Pos::After("s=1".into())),
+            ["--until=@9.000000", "--after-cursor=s=1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_with_nothing_shown_yet_keeps_the_first_pages_end() {
+        // The denials had no entry on the first page: only its end keeps
+        // what is logged since from showing up on the second.
+        let mut first = q(&[]);
+        first.fix_times().await.unwrap();
+        assert_eq!(first.until, None, "the newest page has no end");
+        let end = first.page.until.unwrap();
+        let mut second = q(&[]);
+        second.page = Page {
+            units: Pos::After("s=1".into()),
+            ..first.page.clone()
+        };
+        second.fix_times().await.unwrap();
+        assert_eq!(second.page.until, Some(end));
+        assert!(
+            second
+                .selinux_args(false)
+                .contains(&format!("--until={}", at(end)))
+        );
+    }
+
+    #[test]
+    fn instants_from_systemd_analyze() {
+        let out = |v: &str| format!("  Original form: -1h\n   UNIX seconds: @{v}\n");
+        assert_eq!(unix_usec(&out("1700000000")), Some(1_700_000_000_000_000));
+        assert_eq!(
+            unix_usec(&out("1700000000.12")),
+            Some(1_700_000_000_120_000)
+        );
+        assert_eq!(unix_usec(&out("x")), None);
+        assert_eq!(unix_usec(""), None);
+        assert_eq!(at(1_700_000_000_120_000), "@1700000000.120000");
+    }
+
+    #[test]
+    fn only_errors_count_as_complaints() {
+        assert_eq!(complaint("\n"), None);
+        assert_eq!(
+            complaint("Journal file /x is truncated, ignoring file.\n"),
+            None
+        );
+        assert_eq!(
+            complaint("Failed to parse timestamp: garbage\n").as_deref(),
+            Some("Failed to parse timestamp: garbage")
+        );
+    }
+
+    /// With the machine's own journalctl, where it has one: what it
+    /// refuses is an error, and a pattern that matches nothing is not.
+    #[tokio::test]
+    async fn journalctl_errors_are_not_an_empty_list() {
+        if std::process::Command::new("journalctl")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let run = |extra: &[&str]| {
+            let mut a = base_args(false, 1);
+            a.extend(extra.iter().map(|s| s.to_string()));
+            read(a, false, None)
+        };
+        assert!(run(&["--since=garbage"]).await.is_err());
+        assert!(
+            run(&["--since=-1h", "--after-cursor=s=1;i=2"])
+                .await
+                .is_err()
+        );
+        let none = run(&["--since=-1s", "--grep=sparewall-no-such-entry-[z]{40}"]).await;
+        assert_eq!(none.unwrap().len(), 0);
+        assert!(instant("since", Some("garbage")).await.is_err());
+        assert_eq!(
+            instant("since", Some("@1700000000.5")).await.unwrap(),
+            Some(1_700_000_000_500_000)
+        );
     }
 
     #[test]
@@ -751,6 +999,8 @@ b"}}"#));
         q.page = Page {
             units: Pos::After("u0".into()),
             selinux: Pos::Start,
+            since: Some(7),
+            until: Some(20),
         };
         let r = merge(
             &q,
@@ -760,6 +1010,8 @@ b"}}"#));
         let next = Page::parse(r.older.as_deref().unwrap()).unwrap();
         assert_eq!(next.units, Pos::After("u7".into()));
         assert_eq!(next.selinux, Pos::Start);
+        // The times go along, as the first page fixed them.
+        assert_eq!((next.since, next.until), (Some(7), Some(20)));
         // Both read out, all shown: nothing older.
         q.limit = 10;
         let r = merge(
