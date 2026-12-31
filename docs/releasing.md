@@ -163,19 +163,25 @@ one, and that a signature by any other key is refused.
    and never learns the new key. Check each node with
    `sudo jq '.transports.docker["ghcr.io/sparewall"]' /etc/containers/policy.json`,
    and add the path by hand where it is missing.
-4. **Sign with the new key.** Put the new private key and password in
+4. **Sign with both keys.** Put the new private key and password in
    `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD`, and the new public half in
-   the top-level `cosign.pub`. Every later release is signed with it, and
-   so is each rebuild. A node still on a release from before step 2
-   refuses these. Upgrade it to the step 2 release first
-   (`sparewall upgrade --image ghcr.io/sparewall/sparewall:VERSION`).
-   To spare nodes that step, sign the images with both keys for a while:
-   run `.github/sign-image.sh` once per key, since legacy-format
-   signatures add up on the image's `.sig` tag.
+   the top-level `cosign.pub`. Keep the old key as a second pair of
+   secrets, and run `.github/sign-image.sh` once per key, since
+   legacy-format signatures add up on the image's `.sig` tag. Every later
+   image of the same major version, rebuilds included, carries both
+   signatures: a node on a release from before step 2 trusts only the old
+   key, and can go [straight to the latest
+   release](design.md#what-1x-promises).
 5. **Drop the old key** from `keyPaths` and from the image once every
-   supported release trusts the new one. For a leaked key, take each
-   step in successive patch releases without waiting, and drop the old
-   key in the very next one.
+   supported release trusts the new one. Go on signing with it until the
+   next major version, whose gate can require the step 2 release.
+
+**A leaked key** can't wait for that. Take each step in successive patch
+releases, sign with the new key only from step 4 on, and drop the old key
+in the very next release. A node on a release from before step 2 then
+refuses the new images. Upgrade it to the step 2 release first
+(`sparewall upgrade --image ghcr.io/sparewall/sparewall:VERSION`), and say
+so in the release notes: it's the promise's exception for security.
 
 ## Release branches
 

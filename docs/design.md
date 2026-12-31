@@ -1135,8 +1135,8 @@ From 1.0.0 on, a document, client or script that works with one release works wi
 - **A newer CLI with an older node** of the same major version works, for what that node has. A command that needs more fails with an error that says so, and changes nothing.
 - **Metrics:** names, labels and units, and [some rules' names](operations.md#metrics-to-rely-on) as the `rule` label has them. A label may gain values.
 - **Health checks** keep their names. What one looks at may change, and a release may add one. A new one can be degraded on a node that was `ok` before, so `sparewall health --strict` may then exit 7.
-- **Upgrades:** within a major version, a node goes [straight to the latest release](operations.md#upgrades), and a pair can run two 1.x releases while it's upgraded.
-- **Backups:** a bundle made by a 1.x release can be restored on every later one.
+- **Upgrades:** within a major version, a node goes [straight to the latest release](operations.md#upgrades), and a pair can run two 1.x releases while it's upgraded. A planned change of the signing key doesn't add a stop: later 1.x images are signed with the old key too ([releasing.md](releasing.md#the-signing-key)).
+- **Backups:** a bundle made by a 1.x release can be restored on every later 1.x release.
 - **Certificates by `http-01`:** the challenge is answered on port 80 of the WAN address, and the certificate is issued and renewed, as long as the name leads to that address, port 80 there can be reached from outside, and the CA accepts the order. Which program answers it, and whether port 80 is open at other times, may change; the setting's description says what a release does.
 
 Not promised:
