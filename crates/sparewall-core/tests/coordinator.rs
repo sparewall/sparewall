@@ -431,6 +431,52 @@ fn rollback_discards_a_pending_change() {
     assert!(t.c.state().unwrap().pending.is_none());
 }
 
+/// Issue #664: a change that was discarded, or that nobody confirmed, is
+/// known as such for good, also once later changes were kept.
+#[test]
+fn reverted_generations_are_remembered() {
+    let mut t = setup();
+    let mtu = |n: u32| {
+        let mut v = example();
+        v["networks"]["users"]["mtu"] = json!(n);
+        v
+    };
+    let reverted = |t: &T| -> Vec<u64> { t.c.state().unwrap().reverted.into_iter().collect() };
+    t.c.apply(example(), &opts(0, None)).unwrap();
+    // Discarded, with the unconfirmed change it was made on.
+    t.c.apply(mtu(1400), &opts(1, Some(600))).unwrap();
+    t.c.apply(mtu(1401), &opts(2, Some(600))).unwrap();
+    assert!(reverted(&t).is_empty());
+    t.c.rollback(None, "admin").unwrap();
+    assert_eq!(reverted(&t), [2, 3]);
+    // Kept, on top of one that waited: neither was reverted.
+    t.c.apply(mtu(1402), &opts(1, Some(600))).unwrap();
+    t.c.apply(mtu(1403), &opts(4, Some(600))).unwrap();
+    t.c.confirm(5).unwrap();
+    assert_eq!(reverted(&t), [2, 3]);
+    // Not confirmed in time.
+    t.c.apply(mtu(1404), &opts(5, Some(1))).unwrap();
+    t.c.tick(i64::MAX).unwrap();
+    assert_eq!(t.c.active().unwrap(), 5);
+    assert_eq!(reverted(&t), [2, 3, 6]);
+    // A rollback of what was kept isn't one.
+    t.c.rollback(None, "admin").unwrap();
+    assert_eq!(reverted(&t), [2, 3, 6]);
+    // A backup has it too.
+    let out = tempfile::tempdir().unwrap();
+    let src = sparewall_core::backup::Sources {
+        leases: None,
+        out_dir: out.path().join("backups"),
+        image_digest: None,
+    };
+    let (bundle, _) = t.c.backup(&src, 20).unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    sparewall_core::backup::restore(&bundle, fresh.path(), None, None).unwrap();
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fresh.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["reverted"], json!([2, 3, 6]));
+}
+
 /// Issue #5: the live firewall drifts after a successful apply (rules
 /// flushed, chains kept). Health, the applied hash and pair sync all see
 /// it; reloading the generation (what a sparewalld restart does) clears it.

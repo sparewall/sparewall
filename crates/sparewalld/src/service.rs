@@ -427,13 +427,26 @@ pub fn api_generation(g: &Generation, confirmed: bool) -> sparewall_api::Generat
         author: g.author.clone(),
         applied: g.created.clone(),
         confirmed,
+        reverted: Some(false),
         summary: g.summary.clone(),
+    }
+}
+
+/// A stored generation, with what became of it.
+fn listed(c: &Coordinator<Box<dyn System>>, g: &Generation) -> sparewall_api::Generation {
+    sparewall_api::Generation {
+        reverted: Some(c.state().is_ok_and(|s| s.reverted.contains(&g.id))),
+        ..api_generation(g, is_confirmed(c, g.id))
     }
 }
 
 fn is_confirmed(c: &Coordinator<Box<dyn System>>, id: u64) -> bool {
     c.state()
-        .map(|s| s.pending.is_none_or(|p| p.id != id) && id <= s.active.max(s.confirmed))
+        .map(|s| {
+            s.pending.is_none_or(|p| p.id != id)
+                && id <= s.active.max(s.confirmed)
+                && !s.reverted.contains(&id)
+        })
         .unwrap_or(false)
 }
 
@@ -714,7 +727,7 @@ where
             let g = c.generation(id)?;
             Ok(ConfigReply {
                 config: c.document_value(id)?,
-                generation: api_generation(&g, is_confirmed(c, id)),
+                generation: listed(c, &g),
             })
         })
         .await
@@ -766,10 +779,8 @@ where
         with_core(&fw.core, &fw.events, move |c| {
             let gens = c.history(limit.map(|l| l.max(0) as usize))?;
             Ok(HistoryReply {
-                generations: gens
-                    .iter()
-                    .map(|g| api_generation(g, is_confirmed(c, g.id)))
-                    .collect(),
+                generations: gens.iter().map(|g| listed(c, g)).collect(),
+                active: Some(c.active()? as i64),
             })
         })
         .await
