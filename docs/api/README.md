@@ -39,7 +39,7 @@ LF). There are seven, and any other method refuses `?more=true` with a
 
 | Method | `?more=true` | It ends |
 | --- | --- | --- |
-| `Firewall.Subscribe` | needed | when you close the connection |
+| `Firewall.Subscribe` | optional; without it, you only get the first event | when you close the connection |
 | `Diagnostics.FollowLogs`, `FollowHits` | needed | when you close the connection |
 | `Diagnostics.Capture` | optional | after the record with `end`, which says why |
 | `Diagnostics.Ping`, `Traceroute`, `Lookup` | optional | after the record with `exit`, the tool's exit status |
@@ -50,8 +50,9 @@ LF). There are seven, and any other method refuses `?more=true` with a
 - **An error comes as the last record,** also when the call is refused at
   once, since the status is 200 by then. It looks like the body of any
   other [error](#errors): a record with `error` is one, and no reply has
-  that field. Only what the gateway itself refuses before it asks the
-  node, such as a missing token, has a status of its own.
+  that field. A call refused before the stream starts has a status of
+  its own, as for a wrong or expired token. One with no token at all is
+  refused in the stream.
 - **A connection that closes without a last record** was cut: the node
   went down, or restarted. A stream that ends by itself says so.
 

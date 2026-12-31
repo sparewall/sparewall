@@ -7699,14 +7699,14 @@
     },
     "/call/org.sparewall.Firewall.Subscribe": {
       "post": {
-        "description": "Events as they happen: applied and rolled-back generations, peer and health changes, upgrade steps. The first reply confirms the subscription.",
+        "description": "Events as they happen: applied and rolled-back generations, peer and health changes, upgrade steps. The first reply confirms the subscription; without `more` it is the only one.",
         "operationId": "Firewall.Subscribe",
         "parameters": [
           {
             "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq). The connection closes after the last record, which is an error if the call failed.",
             "in": "query",
             "name": "more",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "boolean"
             }
@@ -7727,6 +7727,19 @@
         "responses": {
           "200": {
             "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "event": {
+                      "$ref": "#/components/schemas/Event"
+                    }
+                  },
+                  "required": [
+                    "event"
+                  ],
+                  "type": "object"
+                }
+              },
               "application/json-seq": {
                 "schema": {
                   "description": "One record: a reply, or, as the last one, an error.",

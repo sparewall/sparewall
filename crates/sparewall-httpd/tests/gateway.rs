@@ -360,6 +360,22 @@ fn stream_records_are_as_described() {
         assert!(holds(&d, &record(subscribe), r), "{r:#}");
     }
 
+    // Without a stream, the first event only.
+    let r = call(&n, subscribe, &[("Authorization", &operator)], json!({}));
+    assert_eq!(r.status, 200, "{}", r.json());
+    assert_eq!(r.json(), got[0]);
+    let plain = "/responses/200/content/application~1json/schema";
+    let plain = d["paths"][format!("/call/{subscribe}")]["post"].pointer(plain);
+    assert!(holds(&d, plain.unwrap(), &r.json()));
+
+    // A token that's no good has a status; none at all, a record.
+    let path = format!("/call/{subscribe}?more=true");
+    let bad = [("Authorization", "Bearer swt_nope")];
+    assert_eq!(request(&n, "POST", &path, &bad, "").status, 401);
+    let r = request(&n, "POST", &path, &[], "");
+    assert_eq!(r.status, 200);
+    assert!(String::from_utf8_lossy(&r.body).contains("PermissionDenied"));
+
     // Errors: refused for the role, a parameter the node doesn't know, and
     // one it doesn't like.
     let follow = "org.sparewall.Diagnostics.FollowLogs";
