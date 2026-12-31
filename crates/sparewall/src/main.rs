@@ -1383,9 +1383,11 @@ fn short_hash(h: &str) -> &str {
 
 /// The newest `lines` hits, over as many calls as that takes: with some
 /// filters a node looks through only so many entries a call (#654). Also
-/// why it stopped, if a later call failed: what was found is still good.
+/// why it stopped, if a later call failed or can't be made: what was found
+/// is still good. `since`: a start time was given.
 async fn search_hits(
     lines: Option<i64>,
+    since: bool,
     mut ask: impl AsyncFnMut(Option<i64>, Option<String>) -> Result<HitsReply, Fail>,
 ) -> Result<(Vec<RuleHit>, Option<Fail>), Fail> {
     let wanted = lines.unwrap_or(100);
@@ -1397,6 +1399,15 @@ async fn search_hits(
         let left = wanted - hits.len() as i64;
         if left <= 0 {
             break;
+        }
+        // Before 0.16.0 a node finds nothing on a later page with a start
+        // time, and doesn't say so (#653). One that can has the time in
+        // where to go on from.
+        let has_since =
+            |b: &str| serde_json::from_str::<Value>(b).is_ok_and(|p| p["since"].is_i64());
+        if since && !has_since(&before) {
+            let why = "with --since that takes a node with 0.16.0 or later";
+            return Ok((hits, Some(Fail::other(why))));
         }
         if !said && t0.elapsed() > Duration::from_secs(3) {
             eprintln!("note: searching older entries; --since limits how far back");
@@ -2308,7 +2319,7 @@ impl App {
                 };
                 let first = started(&mut new).await?;
                 let mut past = self.conn().await?;
-                let (hits, stopped) = search_hits(lines, async |limit, before| {
+                let (hits, stopped) = search_hits(lines, since.is_some(), async |limit, before| {
                     Ok(past
                         .hits(
                             rule.as_deref(),
@@ -3340,7 +3351,7 @@ mod tests {
         let pages = [vec![], vec![9], vec![8, 7], vec![6]];
         let search = async |lines: Option<i64>, fails_at: usize| {
             let mut asked = vec![];
-            let r = super::search_hits(lines, async |limit, before: Option<String>| {
+            let r = super::search_hits(lines, false, async |limit, before: Option<String>| {
                 let n: usize = before.map_or(0, |b| b.parse().unwrap());
                 asked.push(limit.unwrap());
                 if n == fails_at {
@@ -3366,6 +3377,32 @@ mod tests {
         assert_eq!(search(None, 2).await.unwrap().0, [9]);
         assert!(search(None, 2).await.unwrap().1);
         assert!(search(None, 0).await.is_err());
+    }
+
+    /// An older node ends a search with a start time at its first page
+    /// (#653), and says there is nothing more.
+    #[tokio::test]
+    async fn an_older_nodes_search_that_stops_short_is_said() {
+        for (older, since, said) in [
+            (r#"{"pos":{"after":"s=1"}}"#, true, true),
+            (r#"{"pos":{"after":"s=1"}}"#, false, false),
+            (
+                r#"{"pos":{"after":"s=1"},"since":1798758336000000}"#,
+                true,
+                false,
+            ),
+        ] {
+            let (hits, stopped) = super::search_hits(None, since, async |_, before| {
+                Ok(super::HitsReply {
+                    hits: vec![],
+                    older: before.is_none().then(|| older.to_string()),
+                })
+            })
+            .await
+            .unwrap();
+            assert!(hits.is_empty());
+            assert_eq!(stopped.is_some(), said, "{older} {since}");
+        }
     }
 
     /// #655: an entry logged while the past was read comes once, whether
