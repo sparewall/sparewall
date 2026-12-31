@@ -254,6 +254,57 @@ fn link_change(old: &Value, new: &Value) -> bool {
     paired(old) && sync_link(old) != sync_link(new)
 }
 
+/// What a change does to the VRRP adverts between a node that runs it and
+/// a peer that doesn't yet (#663): while neither hears the other, both
+/// hold the gateway addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Adverts {
+    Heard,
+    /// How they are sent changed, or every network's VRID: both nodes hold
+    /// the same addresses on the same networks.
+    Split,
+    /// No shared network stays where it was (its port, VLAN or, with
+    /// unicast adverts, node addresses).
+    Moved,
+}
+
+fn adverts(old: &Value, new: &Value) -> Adverts {
+    let unicast = |d: &Value| d["cluster"]["vrrp"]["unicast"].as_bool().unwrap_or(false);
+    // The networks with a gateway address in both: each is a VRRP instance,
+    // and one the peer still hears holds all of them (the sync group).
+    let shared: Vec<(&Value, &Value)> = old["networks"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, o)| (o, &new["networks"][name]))
+        .filter(|(o, n)| {
+            [o, n]
+                .iter()
+                .all(|v| !v["vip"].is_null() && !v["vrid"].is_null())
+        })
+        .collect();
+    let pair = |d: &Value| {
+        d["cluster"]["nodes"]
+            .as_array()
+            .is_some_and(|n| n.len() > 1)
+    };
+    if !pair(old) || !pair(new) || shared.is_empty() {
+        return Adverts::Heard;
+    }
+    if unicast(old) != unicast(new) || shared.iter().all(|(o, n)| o["vrid"] != n["vrid"]) {
+        return Adverts::Split;
+    }
+    let stays = |(o, n): &(&Value, &Value)| {
+        ["vrid", "port", "vlan"].iter().all(|k| o[k] == n[k])
+            && (!unicast(new) || o["addresses"] == n["addresses"])
+    };
+    if shared.iter().any(stays) {
+        Adverts::Heard
+    } else {
+        Adverts::Moved
+    }
+}
+
 /// Whether a pending change's window has closed (#417): its revert
 /// started, or its deadline passed. No confirmation, the admin's or the
 /// peer's, takes it then: one would stop the retries of a failed revert
@@ -830,6 +881,33 @@ impl<S: System> Coordinator<S> {
                 dry_run: opts.dry_run,
                 staged: false,
             });
+        }
+        // The peer runs what was last confirmed until this is confirmed too.
+        let peer_runs = match &state.pending {
+            Some(p) => self.document_value(p.revert_to)?,
+            None => old_value.clone(),
+        };
+        let window = opts.confirm_seconds.unwrap_or(0) > 0;
+        match adverts(&peer_runs, &new_value) {
+            Adverts::Split if window => {
+                return Err(Error::invalid(
+                    "a change to cluster.vrrp.unicast, or to every network's vrid, can't wait \
+                     for confirmation: the peer gets it once it's confirmed, and until then \
+                     neither node hears the other and both hold the gateway addresses. Apply \
+                     it without a confirm window (sparewall --confirm 0)",
+                ));
+            }
+            Adverts::Split if opts.dry_run => warnings.push(
+                "cluster.vrrp: apply this without a confirm window (0 seconds). The peer gets a \
+                 change once it's confirmed, and until then neither node would hear the other"
+                    .into(),
+            ),
+            Adverts::Moved if window || opts.dry_run => warnings.push(
+                "networks: until this is confirmed, the peer runs the old configuration, neither \
+                 node hears the other, and both hold the gateway addresses"
+                    .into(),
+            ),
+            _ => {}
         }
         self.dry_run(&doc, &rendered, Some(&old_rendered))?;
 
