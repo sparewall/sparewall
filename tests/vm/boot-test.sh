@@ -522,7 +522,7 @@ got=$(all_pages Hits "{\"since\": \"$since\"}" | jq -r 'select(.rule | startswit
 for m in Logs Hits; do
     r=$(vm "curl -sk -o /dev/null -w '%{http_code}' -X POST -H 'Authorization: Bearer $WEB' -H 'Content-Type: application/json' \
         -d '{\"since\": \"garbage\"}' https://localhost/call/org.sparewall.Diagnostics.$m")
-    [ "$r" = 400 ] || fail "$m with a start time that isn't one answers $r, not 400"
+    [ "$r" = 422 ] || fail "$m with a start time that isn't one answers $r, not 422"
 done
 # Following: a token created meanwhile is logged by sparewalld.
 vm "timeout 20 curl -sNk -X POST -H 'Authorization: Bearer $WEB' -H 'Content-Type: application/json' \
