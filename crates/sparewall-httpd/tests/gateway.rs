@@ -1,12 +1,10 @@
 //! sparewall-httpd against a real sparewalld (with its fake system
 //! adapter), over HTTP.
 
-use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -26,7 +24,7 @@ impl Drop for Kill {
 
 struct Node {
     dir: tempfile::TempDir,
-    port: u16,
+    http: PathBuf,
     _procs: Vec<Kill>,
 }
 
@@ -39,22 +37,6 @@ fn wait_for(p: &Path) {
             p.display()
         );
         std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// A free port that no other test here was given: it's free again until
-/// the server listens on it, and the tests run at once.
-fn free_port() -> u16 {
-    static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
-    loop {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        if GIVEN.lock().unwrap().insert(port) {
-            return port;
-        }
     }
 }
 
@@ -86,41 +68,34 @@ fn start() -> Option<Node> {
         .unwrap();
     let d = Kill(d);
     wait_for(&dir.path().join("api.sock"));
+    // A socket of its own, where a port could go to another test or
+    // process before httpd listens on it.
+    let http = dir.path().join("http.sock");
     std::fs::create_dir(dir.path().join("ui")).unwrap();
-    // Another process may still take the port first: then the next one.
-    let (port, h) = (0..5)
-        .find_map(|_| listen(&me, dir.path()))
-        .expect("httpd found no port to listen on");
-    Some(Node {
-        dir,
-        port,
-        _procs: vec![d, h],
-    })
-}
-
-/// httpd on a port of its own, once it answers; `None` if it exited.
-fn listen(httpd: &Path, dir: &Path) -> Option<(u16, Kill)> {
-    let port = free_port();
-    let h = Command::new(httpd)
-        .args(["--listen", &format!("tcp:127.0.0.1:{port}")])
-        .args(["--api-socket", dir.join("api.sock").to_str().unwrap()])
-        .args(["--ui", dir.join("ui").to_str().unwrap()])
+    let h = Command::new(&me)
+        .args(["--listen", &format!("unix:{}", http.display())])
+        .args([
+            "--api-socket",
+            dir.path().join("api.sock").to_str().unwrap(),
+        ])
+        .args(["--ui", dir.path().join("ui").to_str().unwrap()])
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let mut h = Kill(h);
+    let h = Kill(h);
     let t0 = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        if h.0.try_wait().unwrap().is_some() {
-            return None;
-        }
+    while UnixStream::connect(&http).is_err() {
         assert!(
             t0.elapsed() < Duration::from_secs(10),
             "httpd did not start"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    Some((port, h))
+    Some(Node {
+        dir,
+        http,
+        _procs: vec![d, h],
+    })
 }
 
 struct Reply {
@@ -142,7 +117,7 @@ impl Reply {
 }
 
 fn request(n: &Node, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Reply {
-    let mut s = TcpStream::connect(("127.0.0.1", n.port)).unwrap();
+    let mut s = UnixStream::connect(&n.http).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: fw1\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -329,7 +304,7 @@ fn tokens_and_statuses() {
     assert_eq!(r.json()["parameters"], json!({}));
 
     // Subscribe streams JSON text sequence records.
-    let mut s = TcpStream::connect(("127.0.0.1", n.port)).unwrap();
+    let mut s = UnixStream::connect(&n.http).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     write!(
         s,
