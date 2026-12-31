@@ -5565,7 +5565,7 @@
         "operationId": "Diagnostics.Capture",
         "parameters": [
           {
-            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq) until the connection closes.",
+            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq). The connection closes after the last record, which is an error if the call failed.",
             "in": "query",
             "name": "more",
             "required": false,
@@ -5657,35 +5657,49 @@
               },
               "application/json-seq": {
                 "schema": {
-                  "properties": {
-                    "bytes": {
-                      "description": "The capture's size so far, in bytes.",
-                      "format": "int64",
-                      "type": "integer"
+                  "description": "One record: a reply, or, as the last one, an error.",
+                  "oneOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "error"
+                        ]
+                      },
+                      "properties": {
+                        "bytes": {
+                          "description": "The capture's size so far, in bytes.",
+                          "format": "int64",
+                          "type": "integer"
+                        },
+                        "data": {
+                          "description": "The next of the pcap's bytes, in base64: empty in the last reply of a stream.",
+                          "type": "string"
+                        },
+                        "end": {
+                          "description": "Why it ended, in the last reply: `time` (its time limit), `size` (its size limit; the packet past it is left out) or `stopped` (tcpdump stopped, the interface gone, say).",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "packets": {
+                          "description": "Packets captured so far.",
+                          "format": "int64",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "data",
+                        "bytes",
+                        "packets"
+                      ],
+                      "title": "Reply",
+                      "type": "object"
                     },
-                    "data": {
-                      "description": "The next of the pcap's bytes, in base64: empty in the last reply of a stream.",
-                      "type": "string"
-                    },
-                    "end": {
-                      "description": "Why it ended, in the last reply: `time` (its time limit), `size` (its size limit; the packet past it is left out) or `stopped` (tcpdump stopped, the interface gone, say).",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "packets": {
-                      "description": "Packets captured so far.",
-                      "format": "int64",
-                      "type": "integer"
+                    {
+                      "$ref": "#/components/schemas/Error"
                     }
-                  },
-                  "required": [
-                    "data",
-                    "bytes",
-                    "packets"
-                  ],
-                  "type": "object"
+                  ]
                 }
               }
             },
@@ -5813,7 +5827,7 @@
         "operationId": "Diagnostics.FollowHits",
         "parameters": [
           {
-            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq) until the connection closes.",
+            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq). The connection closes after the last record, which is an error if the call failed.",
             "in": "query",
             "name": "more",
             "required": true,
@@ -5869,40 +5883,36 @@
         "responses": {
           "200": {
             "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "hit": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/org.sparewall.Diagnostics.RuleHit"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ],
-                      "description": "Absent in the first reply, which says the follow has started."
-                    }
-                  },
-                  "type": "object"
-                }
-              },
               "application/json-seq": {
                 "schema": {
-                  "properties": {
-                    "hit": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/org.sparewall.Diagnostics.RuleHit"
-                        },
-                        {
-                          "type": "null"
+                  "description": "One record: a reply, or, as the last one, an error.",
+                  "oneOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "error"
+                        ]
+                      },
+                      "properties": {
+                        "hit": {
+                          "anyOf": [
+                            {
+                              "$ref": "#/components/schemas/org.sparewall.Diagnostics.RuleHit"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "description": "Absent in the first reply, which says the follow has started."
                         }
-                      ],
-                      "description": "Absent in the first reply, which says the follow has started."
+                      },
+                      "title": "Reply",
+                      "type": "object"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
                     }
-                  },
-                  "type": "object"
+                  ]
                 }
               }
             },
@@ -5925,7 +5935,7 @@
         "operationId": "Diagnostics.FollowLogs",
         "parameters": [
           {
-            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq) until the connection closes.",
+            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq). The connection closes after the last record, which is an error if the call failed.",
             "in": "query",
             "name": "more",
             "required": true,
@@ -5977,40 +5987,36 @@
         "responses": {
           "200": {
             "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "entry": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/org.sparewall.Diagnostics.LogEntry"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ],
-                      "description": "Absent in the first reply, which says the follow has started."
-                    }
-                  },
-                  "type": "object"
-                }
-              },
               "application/json-seq": {
                 "schema": {
-                  "properties": {
-                    "entry": {
-                      "anyOf": [
-                        {
-                          "$ref": "#/components/schemas/org.sparewall.Diagnostics.LogEntry"
-                        },
-                        {
-                          "type": "null"
+                  "description": "One record: a reply, or, as the last one, an error.",
+                  "oneOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "error"
+                        ]
+                      },
+                      "properties": {
+                        "entry": {
+                          "anyOf": [
+                            {
+                              "$ref": "#/components/schemas/org.sparewall.Diagnostics.LogEntry"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "description": "Absent in the first reply, which says the follow has started."
                         }
-                      ],
-                      "description": "Absent in the first reply, which says the follow has started."
+                      },
+                      "title": "Reply",
+                      "type": "object"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
                     }
-                  },
-                  "type": "object"
+                  ]
                 }
               }
             },
@@ -6265,7 +6271,7 @@
         "operationId": "Diagnostics.Lookup",
         "parameters": [
           {
-            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq) until the connection closes.",
+            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq). The connection closes after the last record, which is an error if the call failed.",
             "in": "query",
             "name": "more",
             "required": false,
@@ -6341,27 +6347,41 @@
               },
               "application/json-seq": {
                 "schema": {
-                  "properties": {
-                    "exit": {
-                      "description": "The tool's exit status, in the last reply.",
-                      "format": "int64",
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "lines": {
-                      "description": "Lines of output: one each as they come when streamed, all at once otherwise.",
-                      "items": {
-                        "type": "string"
+                  "description": "One record: a reply, or, as the last one, an error.",
+                  "oneOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "error"
+                        ]
                       },
-                      "type": "array"
+                      "properties": {
+                        "exit": {
+                          "description": "The tool's exit status, in the last reply.",
+                          "format": "int64",
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "lines": {
+                          "description": "Lines of output: one each as they come when streamed, all at once otherwise.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "lines"
+                      ],
+                      "title": "Reply",
+                      "type": "object"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
                     }
-                  },
-                  "required": [
-                    "lines"
-                  ],
-                  "type": "object"
+                  ]
                 }
               }
             },
@@ -6451,7 +6471,7 @@
         "operationId": "Diagnostics.Ping",
         "parameters": [
           {
-            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq) until the connection closes.",
+            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq). The connection closes after the last record, which is an error if the call failed.",
             "in": "query",
             "name": "more",
             "required": false,
@@ -6528,27 +6548,41 @@
               },
               "application/json-seq": {
                 "schema": {
-                  "properties": {
-                    "exit": {
-                      "description": "The tool's exit status, in the last reply.",
-                      "format": "int64",
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "lines": {
-                      "description": "Lines of output: one each as they come when streamed, all at once otherwise.",
-                      "items": {
-                        "type": "string"
+                  "description": "One record: a reply, or, as the last one, an error.",
+                  "oneOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "error"
+                        ]
                       },
-                      "type": "array"
+                      "properties": {
+                        "exit": {
+                          "description": "The tool's exit status, in the last reply.",
+                          "format": "int64",
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "lines": {
+                          "description": "Lines of output: one each as they come when streamed, all at once otherwise.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "lines"
+                      ],
+                      "title": "Reply",
+                      "type": "object"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
                     }
-                  },
-                  "required": [
-                    "lines"
-                  ],
-                  "type": "object"
+                  ]
                 }
               }
             },
@@ -6644,7 +6678,7 @@
         "operationId": "Diagnostics.Traceroute",
         "parameters": [
           {
-            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq) until the connection closes.",
+            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq). The connection closes after the last record, which is an error if the call failed.",
             "in": "query",
             "name": "more",
             "required": false,
@@ -6714,27 +6748,41 @@
               },
               "application/json-seq": {
                 "schema": {
-                  "properties": {
-                    "exit": {
-                      "description": "The tool's exit status, in the last reply.",
-                      "format": "int64",
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "lines": {
-                      "description": "Lines of output: one each as they come when streamed, all at once otherwise.",
-                      "items": {
-                        "type": "string"
+                  "description": "One record: a reply, or, as the last one, an error.",
+                  "oneOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "error"
+                        ]
                       },
-                      "type": "array"
+                      "properties": {
+                        "exit": {
+                          "description": "The tool's exit status, in the last reply.",
+                          "format": "int64",
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "lines": {
+                          "description": "Lines of output: one each as they come when streamed, all at once otherwise.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "lines"
+                      ],
+                      "title": "Reply",
+                      "type": "object"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
                     }
-                  },
-                  "required": [
-                    "lines"
-                  ],
-                  "type": "object"
+                  ]
                 }
               }
             },
@@ -7655,7 +7703,7 @@
         "operationId": "Firewall.Subscribe",
         "parameters": [
           {
-            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq) until the connection closes.",
+            "description": "Stream replies as an RFC 7464 JSON text sequence (application/json-seq). The connection closes after the last record, which is an error if the call failed.",
             "in": "query",
             "name": "more",
             "required": true,
@@ -7679,30 +7727,31 @@
         "responses": {
           "200": {
             "content": {
-              "application/json": {
-                "schema": {
-                  "properties": {
-                    "event": {
-                      "$ref": "#/components/schemas/Event"
-                    }
-                  },
-                  "required": [
-                    "event"
-                  ],
-                  "type": "object"
-                }
-              },
               "application/json-seq": {
                 "schema": {
-                  "properties": {
-                    "event": {
+                  "description": "One record: a reply, or, as the last one, an error.",
+                  "oneOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "error"
+                        ]
+                      },
+                      "properties": {
+                        "event": {
+                          "$ref": "#/components/schemas/Event"
+                        }
+                      },
+                      "required": [
+                        "event"
+                      ],
+                      "title": "Reply",
                       "type": "object"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
                     }
-                  },
-                  "required": [
-                    "event"
-                  ],
-                  "type": "object"
+                  ]
                 }
               }
             },

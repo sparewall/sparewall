@@ -33,7 +33,9 @@ describe('apiReference', () => {
     expect(history.role).toBe('viewer');
     expect(history.parameters.map((p) => p.name)).toContain('limit');
     expect(history.reply.map((p) => p.name)).toContain('generations');
-    expect(calls.find((c) => c.method === 'org.sparewall.Firewall.Subscribe')?.streams).toBe(true);
+    const subscribe = calls.find((c) => c.method === 'org.sparewall.Firewall.Subscribe')!;
+    expect(subscribe.streams).toBe(true);
+    expect(subscribe.reply.map((p) => p.name)).toEqual(['event']);
     expect(history.streams).toBe(false);
   });
 
