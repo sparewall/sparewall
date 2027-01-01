@@ -5,7 +5,7 @@
 //! is `POST /call/<interface>.<Method>` with its parameters as a JSON
 //! object, and a method that streams replies (`[Requires 'more' flag]` or
 //! `[Supports 'more' flag]` in its comments) answers `?more=true` with an
-//! RFC 7464 JSON text sequence. Errors keep their Varlink name and
+//! RFC 7464 JSON text sequence, whose last record may be an error. Errors keep their Varlink name and
 //! parameters, with the HTTP status from [`http_status`]. An error that
 //! several interfaces list with the same parameters is one error, named
 //! by the first interface listing it (the coordinator's errors are all
@@ -114,6 +114,7 @@ pub fn document(idls: &[&str], opts: &Options) -> Result<Value, String> {
                 for ptr in [
                     "/requestBody/content/application~1json/schema/properties",
                     "/responses/200/content/application~1json/schema/properties",
+                    "/responses/200/content/application~1json-seq/schema/oneOf/0/properties",
                 ] {
                     if let Some(f) = op.pointer_mut(ptr).and_then(|p| p.get_mut(*field)) {
                         *f = r.clone();
@@ -315,9 +316,24 @@ fn operation(iface: &str, m: &Method, role: &str) -> Value {
             "required": more == More::Required,
             "schema": {"type": "boolean"},
             "description": "Stream replies as an RFC 7464 JSON text sequence \
-                            (application/json-seq) until the connection closes.",
+                            (application/json-seq). The connection closes after the last \
+                            record, which is an error if the call failed.",
         }]);
-        op["responses"]["200"]["content"]["application/json-seq"] = json!({"schema": reply});
+        // The status is 200 before the call has done anything, so an error
+        // comes as a record.
+        let mut record = reply.clone();
+        record["title"] = json!("Reply");
+        record["not"] = json!({"required": ["error"]});
+        let content = &mut op["responses"]["200"]["content"];
+        content["application/json-seq"] = json!({"schema": {
+            "description": "One record: a reply, or, as the last one, an error.",
+            "oneOf": [record, {"$ref": "#/components/schemas/Error"}],
+        }});
+        if more == More::Required
+            && let Some(c) = content.as_object_mut()
+        {
+            c.remove("application/json");
+        }
     }
     if role == "none" {
         op["security"] = json!([]);
@@ -606,7 +622,11 @@ error MethodNotFound (method: string)
         assert_eq!(watch["security"], json!([]));
         assert_eq!(watch["parameters"][0]["name"], "more");
         assert_eq!(watch["parameters"][0]["required"], true);
-        assert!(watch["responses"]["200"]["content"]["application/json-seq"].is_object());
+        let content = &watch["responses"]["200"]["content"];
+        assert!(content.get("application/json").is_none(), "it only streams");
+        let record = &content["application/json-seq"]["schema"]["oneOf"];
+        assert_eq!(record[0]["required"], json!(["event"]));
+        assert_eq!(record[1]["$ref"], "#/components/schemas/Error");
         assert!(
             watch.get("description").is_none(),
             "the marker is not prose"
@@ -631,8 +651,8 @@ error MethodNotFound (method: string)
         }
         let watch = &d["paths"]["/call/org.example.Test.Watch"]["post"];
         assert_eq!(
-            watch["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["event"]
-                ["$ref"],
+            watch["responses"]["200"]["content"]["application/json-seq"]["schema"]["oneOf"][0]["properties"]
+                ["event"]["$ref"],
             "#/components/schemas/Document"
         );
     }

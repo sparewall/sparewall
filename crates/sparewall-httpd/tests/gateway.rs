@@ -226,6 +226,234 @@ fn tcp_is_loopback_only() {
     assert!(err.contains("loopback only"), "{err}");
 }
 
+fn document() -> Value {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/standalone.yaml"
+    ))
+    .unwrap();
+    sparewall_config::parse_value(&text, sparewall_config::Format::Yaml).unwrap()
+}
+
+/// Read a stream's records until `enough` of them say so, or it ends.
+/// Returns its status, whether it's a JSON text sequence, and the records.
+fn records(
+    n: &Node,
+    path: &str,
+    bearer: &str,
+    params: &Value,
+    mut enough: impl FnMut(&[Value]) -> bool,
+) -> (u16, bool, Vec<Value>) {
+    let mut s = UnixStream::connect(&n.http).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let body = params.to_string();
+    write!(
+        s,
+        "POST /call/{path}?more=true HTTP/1.1\r\nHost: fw1\r\nAuthorization: {bearer}\r\n\
+         Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut raw = vec![];
+    let mut buf = [0u8; 4096];
+    loop {
+        let k = s.read(&mut buf).unwrap();
+        raw.extend_from_slice(&buf[..k]);
+        if !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            assert!(k > 0, "no response");
+            continue;
+        }
+        let r = parse(&raw);
+        let text = String::from_utf8_lossy(&r.body).to_string();
+        // Whole ones only: RS, JSON, LF.
+        let got: Vec<Value> = text
+            .split('\u{1e}')
+            .filter_map(|t| t.strip_suffix('\n'))
+            .map(|t| serde_json::from_str(t).unwrap())
+            .collect();
+        if k == 0 || enough(&got) {
+            let seq = r.header("content-type") == Some("application/json-seq");
+            return (r.status, seq, got);
+        }
+    }
+}
+
+/// Whether `v` is as `schema` of the description `d` says, as far as the
+/// description goes: more fields are fine.
+fn holds(d: &Value, schema: &Value, v: &Value) -> bool {
+    if let Some(r) = schema["$ref"].as_str() {
+        let s = d.pointer(r.trim_start_matches('#')).expect("a schema");
+        return holds(d, s, v);
+    }
+    let matching = |k: &str| {
+        let any = schema[k].as_array()?;
+        Some(any.iter().filter(|s| holds(d, s, v)).count())
+    };
+    let is = |t: &Value| match t.as_str().unwrap() {
+        "null" => v.is_null(),
+        "boolean" => v.is_boolean(),
+        "integer" => v.is_i64(),
+        "number" => v.is_number(),
+        "string" => v.is_string(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        t => panic!("unknown type {t}"),
+    };
+    matching("oneOf").is_none_or(|n| n == 1)
+        && matching("anyOf").is_none_or(|n| n > 0)
+        && schema.get("not").is_none_or(|s| !holds(d, s, v))
+        && schema.get("const").is_none_or(|c| c == v)
+        && schema["enum"].as_array().is_none_or(|e| e.contains(v))
+        && match &schema["type"] {
+            Value::Null => true,
+            Value::Array(ts) => ts.iter().any(is),
+            t => is(t),
+        }
+        && schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|k| v.get(k.as_str().unwrap()).is_some())
+        && schema["properties"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .all(|(k, s)| v.get(k).is_none_or(|x| holds(d, s, x)))
+        && v.as_array()
+            .into_iter()
+            .flatten()
+            .all(|x| schema.get("items").is_none_or(|s| holds(d, s, x)))
+}
+
+/// #656: what a stream sends, its error included, is what the
+/// description has for a record.
+#[test]
+fn stream_records_are_as_described() {
+    let Some(n) = start() else { return };
+    let operator = format!("Bearer {}", token(&n, "op", "operator"));
+    let monitor = format!("Bearer {}", token(&n, "mon", "monitor"));
+    let d = request(&n, "GET", "/openapi.json", &[], "").json();
+    let record = |m: &str| {
+        let content = &d["paths"][format!("/call/{m}")]["post"]["responses"]["200"]["content"];
+        content["application/json-seq"]["schema"].clone()
+    };
+
+    // Events, up to one of a change made meanwhile.
+    let subscribe = "org.sparewall.Firewall.Subscribe";
+    let mut asked = false;
+    let (status, seq, got) = records(&n, subscribe, &operator, &json!({}), |got| {
+        if !asked && !got.is_empty() {
+            asked = true;
+            let r = call(
+                &n,
+                "org.sparewall.Firewall.Apply",
+                &[("Authorization", &operator)],
+                json!({"config": document(), "base": 0}),
+            );
+            assert_eq!(r.status, 200, "{}", r.json());
+        }
+        got.iter().any(|r| r["event"]["type"] == "applied")
+    });
+    assert_eq!((status, seq), (200, true));
+    assert_eq!(got[0], json!({"event": {"type": "subscribed"}}));
+    for r in &got {
+        assert!(holds(&d, &record(subscribe), r), "{r:#}");
+    }
+
+    // Without a stream, the first event only.
+    let r = call(&n, subscribe, &[("Authorization", &operator)], json!({}));
+    assert_eq!(r.status, 200, "{}", r.json());
+    assert_eq!(r.json(), got[0]);
+    let plain = "/responses/200/content/application~1json/schema";
+    let plain = d["paths"][format!("/call/{subscribe}")]["post"].pointer(plain);
+    assert!(holds(&d, plain.unwrap(), &r.json()));
+
+    // A token that's no good has a status; none at all, a record.
+    let path = format!("/call/{subscribe}?more=true");
+    let bad = [("Authorization", "Bearer swt_nope")];
+    assert_eq!(request(&n, "POST", &path, &bad, "").status, 401);
+    let r = request(&n, "POST", &path, &[], "");
+    assert_eq!(r.status, 200);
+    assert!(String::from_utf8_lossy(&r.body).contains("PermissionDenied"));
+
+    // Errors: refused for the role, a parameter the node doesn't know, and
+    // one it doesn't like.
+    let follow = "org.sparewall.Diagnostics.FollowLogs";
+    for (m, who, params, error) in [
+        (
+            subscribe,
+            &monitor,
+            json!({}),
+            "org.sparewall.Firewall.PermissionDenied",
+        ),
+        (
+            follow,
+            &operator,
+            json!({"nope": 1}),
+            "org.varlink.service.InvalidParameter",
+        ),
+        (
+            follow,
+            &operator,
+            json!({"units": ["nope"]}),
+            "org.sparewall.Firewall.ValidationFailed",
+        ),
+    ] {
+        let (status, seq, got) = records(&n, m, who, &params, |_| false);
+        assert_eq!((status, seq, got.len()), (200, true, 1), "{got:?}");
+        assert_eq!(got[0]["error"], error, "{}", got[0]);
+        assert!(got[0]["message"].is_string(), "{}", got[0]);
+        assert!(holds(&d, &record(m), &got[0]), "{:#}", got[0]);
+    }
+    // The checker tells: neither a reply nor an error.
+    assert!(!holds(&d, &record(subscribe), &json!({"evnt": {}})));
+}
+
+/// #649: a node refuses a parameter it doesn't know, and does nothing: a
+/// misspelt `pending` must not roll back the generation that runs.
+#[test]
+fn an_unknown_parameter_is_refused() {
+    let Some(n) = start() else { return };
+    let operator = format!("Bearer {}", token(&n, "op", "operator"));
+    let auth = [("Authorization", operator.as_str())];
+    let active = || {
+        let r = call(&n, "org.sparewall.Firewall.History", &auth, json!({}));
+        r.json()["generations"][0]["id"].clone()
+    };
+    let mut config = document();
+    for base in 0..2 {
+        config["networks"]["users"]["mtu"] = json!(1500 - base);
+        let r = call(
+            &n,
+            "org.sparewall.Firewall.Apply",
+            &auth,
+            json!({"config": config, "base": base}),
+        );
+        assert_eq!(r.status, 200, "{}", r.json());
+    }
+    assert_eq!(active(), 2);
+    let params = json!({"pendng": 2});
+    let r = call(&n, "org.sparewall.Firewall.Rollback", &auth, params.clone());
+    assert_eq!(r.status, 400, "{}", r.json());
+    let refused = "org.varlink.service.InvalidParameter";
+    assert_eq!(r.json()["error"], refused);
+    assert_eq!(r.json()["parameters"]["parameter"], "pendng");
+    assert_eq!(active(), 2);
+    // Over Varlink, as `varlinkctl` sends it.
+    let mut s = UnixStream::connect(n.dir.path().join("fw.sock")).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let msg = json!({"method": "org.sparewall.Firewall.Rollback", "parameters": params});
+    s.write_all(format!("{msg}\0").as_bytes()).unwrap();
+    let mut got = vec![];
+    let mut b = [0u8; 1];
+    while s.read(&mut b).unwrap() == 1 && b[0] != 0 {
+        got.push(b[0]);
+    }
+    let got: Value = serde_json::from_slice(&got).unwrap();
+    assert_eq!(got["error"], refused, "{got}");
+    assert_eq!(active(), 2);
+}
+
 #[test]
 fn tokens_and_statuses() {
     let Some(n) = start() else { return };
@@ -302,29 +530,6 @@ fn tokens_and_statuses() {
     assert_eq!(r.status, 413);
     assert_eq!(r.json()["error"], "org.sparewall.Httpd.TooLarge");
     assert_eq!(r.json()["parameters"], json!({}));
-
-    // Subscribe streams JSON text sequence records.
-    let mut s = UnixStream::connect(&n.http).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    write!(
-        s,
-        "POST /call/org.sparewall.Firewall.Subscribe?more=true HTTP/1.1\r\nHost: fw1\r\n\
-         Authorization: {viewer}\r\nContent-Length: 0\r\n\r\n"
-    )
-    .unwrap();
-    let mut got = vec![];
-    let mut buf = [0u8; 4096];
-    while !String::from_utf8_lossy(&got).contains("subscribed") {
-        let k = s.read(&mut buf).unwrap();
-        assert!(k > 0, "the stream ended: {}", String::from_utf8_lossy(&got));
-        got.extend_from_slice(&buf[..k]);
-    }
-    let text = String::from_utf8_lossy(&got);
-    assert!(text.contains("application/json-seq"), "{text}");
-    assert!(
-        text.contains("\u{1e}{\"event\":{\"type\":\"subscribed\"}}"),
-        "{text}"
-    );
 }
 
 #[test]
