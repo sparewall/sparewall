@@ -176,6 +176,9 @@ pub fn parse_wg_dump(text: &str) -> Vec<WgPeer> {
 /// A recording fake for tests.
 #[derive(Debug, Default)]
 pub struct Fake {
+    /// Refuse every calendar expression, as a later release may one that an
+    /// earlier one took.
+    pub refuse_calendars: bool,
     pub log: Vec<String>,
     pub nft_body: Option<String>,
     /// Scripts run against the table ([`System::nft_script`]), in order.
@@ -468,7 +471,7 @@ impl System for Fake {
 
     /// Accepts any expression but one containing `bogus`.
     fn calendar_check(&mut self, expr: &str) -> Result<(), String> {
-        if expr.contains("bogus") {
+        if self.refuse_calendars || expr.contains("bogus") {
             Err(format!("Failed to parse calendar specification '{expr}'"))
         } else {
             Ok(())
