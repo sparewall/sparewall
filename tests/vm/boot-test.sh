@@ -234,6 +234,7 @@ wait_screen() { # what (a fixed string)
     done
 }
 wait_screen "Node     fw1"
+wait_screen "Role     standalone"
 wait_screen "Health   ok"
 vm 'test ! -e /etc/issue' || screen_fail "/etc/issue masks /run/issue"
 label=$(vm 'ls -Z /run/sparewall-console/issue') || screen_fail "no screen file"
