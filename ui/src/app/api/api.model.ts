@@ -2035,7 +2035,7 @@ export interface Calls {
     role: "viewer";
     streams: false;
   };
-  /** Events as they happen: applied and rolled-back generations, peer and health changes, upgrade steps. The first reply confirms the subscription. */
+  /** Events as they happen: applied and rolled-back generations, peer and health changes, upgrade steps. The first reply confirms the subscription; without `more` it is the only one. */
   "org.sparewall.Firewall.Subscribe": {
     parameters: Record<string, never>;
     reply: {

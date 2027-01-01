@@ -187,28 +187,37 @@ struct DynError {
     parameters: Value,
 }
 
-/// The coordinator's error, with its status and a message in words.
-fn error_response(e: DynError) -> Response<Body> {
+/// The coordinator's error, with a message in words.
+fn error_body(e: &DynError) -> Value {
     let message = serde_json::from_value::<sparewall_api::FirewallError>(json!({
         "error": e.error,
         "parameters": e.parameters,
     }))
     .map_or_else(|_| e.error.clone(), |f| f.to_string());
-    json_response(
-        http_status(&e.error, &e.parameters),
-        &json!({"error": e.error, "parameters": e.parameters, "message": message}),
-    )
+    json!({"error": e.error, "parameters": e.parameters, "message": message})
+}
+
+/// [`error_body`], with its status.
+fn error_response(e: DynError) -> Response<Body> {
+    json_response(http_status(&e.error, &e.parameters), &error_body(&e))
+}
+
+/// The Varlink service's own error, such as a parameter it doesn't know,
+/// which zlink gives as a failed call.
+fn service_error(e: &zlink::Error) -> Option<DynError> {
+    let zlink::Error::VarlinkService(owned) = e else {
+        return None;
+    };
+    let v = serde_json::to_value(owned.inner()).ok()?;
+    Some(DynError {
+        error: v.get("error")?.as_str()?.to_string(),
+        parameters: v.get("parameters").cloned().unwrap_or(Value::Null),
+    })
 }
 
 fn connection_error(e: zlink::Error) -> Response<Body> {
-    if let zlink::Error::VarlinkService(owned) = &e
-        && let Ok(v) = serde_json::to_value(owned.inner())
-        && let Some(name) = v.get("error").and_then(Value::as_str)
-    {
-        return error_response(DynError {
-            error: name.to_string(),
-            parameters: v.get("parameters").cloned().unwrap_or(Value::Null),
-        });
+    if let Some(e) = service_error(&e) {
+        return error_response(e);
     }
     tracing::warn!(error = %e, "the coordinator did not answer");
     refusal(
@@ -485,11 +494,18 @@ fn stream(conn: zlink::Connection<zlink::tokio::unix::Stream>) -> Response<Body>
                 let more = r.continues().unwrap_or(false);
                 (r.into_parameters().unwrap_or_else(|| json!({})), more)
             }
-            Ok((Err(e), _)) => (json!({"error": e.error, "parameters": e.parameters}), false),
-            Err(e) => (
-                json!({"error": UNAVAILABLE, "parameters": {}, "message": e.to_string()}),
-                false,
-            ),
+            Ok((Err(e), _)) => (error_body(&e), false),
+            Err(e) => {
+                let body = match service_error(&e) {
+                    Some(e) => error_body(&e),
+                    None => json!({
+                        "error": UNAVAILABLE,
+                        "parameters": {},
+                        "message": format!("the coordinator did not answer: {e}"),
+                    }),
+                };
+                (body, false)
+            }
         };
         let bytes = Bytes::from(format!("\x1e{record}\n"));
         Some((

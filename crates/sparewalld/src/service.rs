@@ -930,8 +930,7 @@ where
 
     /// Events as they happen: applied and rolled-back generations, peer
     /// and health changes, upgrade steps. The first reply confirms the
-    /// subscription.
-    /// [Requires 'more' flag]
+    /// subscription; without `more` it is the only one.
     #[zlink(more)]
     async fn subscribe(
         &mut self,
