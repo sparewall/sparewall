@@ -1950,6 +1950,9 @@ the labels of that very image, by the digest whose signature was checked. If
 it's refused, or can't be read, it's removed again and nothing has changed.
 In a pair, the standby then installs that same image or none: if the tag
 moves in between, the upgrade stops, and running it again finishes it.
+A standby older than 0.15.0 is asked for the image by its digest, and then
+tracks no channel: the next upgrade started from it goes to `stable`, unless
+`updates.channel` or `--channel` says otherwise.
 
 **Major versions, one gate at a time.** Within a major version, a node can
 always go straight to the latest release, and what works with one release
