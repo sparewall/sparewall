@@ -1824,6 +1824,9 @@ impl App {
                                 c["message"].as_str().unwrap_or("")
                             );
                         }
+                        if let Some(l) = peer_health_line(&s.sync) {
+                            println!("peer health: {l}");
+                        }
                         if let Some(ct) = s.conntrack.get("count").filter(|c| !c.is_null()) {
                             println!("conntrack:   {ct} / {}", s.conntrack["max"]);
                         }
@@ -3144,6 +3147,19 @@ fn schedule_line(st: &serde_json::Value) -> String {
     )
 }
 
+/// The peer's health, for `status` (#554): none on a single node, or from
+/// a node too old to say.
+fn peer_health_line(sync: &Value) -> Option<String> {
+    let peer = sync["peer"].as_str()?;
+    let up = sync["peer_reachable"] == true;
+    Some(match sync.get("peer_level")?.as_str().filter(|_| up) {
+        Some("ok") => format!("ok on {peer}"),
+        Some(l) => format!("{l} on {peer}: see sparewall status there"),
+        None if up => format!("not known: {peer} can't say yet"),
+        None => format!("not known: {peer} doesn't answer"),
+    })
+}
+
 fn ipv6_line(st: &serde_json::Value) -> String {
     let lifetimes = |a: &serde_json::Value| match (
         a["preferred_seconds"].as_u64(),
@@ -3204,8 +3220,32 @@ mod tests {
     use super::{
         Cli, LogEntry, Neighbour, QueryReply, Route, RuleHit, ddns_line, duration_secs, entry_line,
         fingerprint, hash_password, hit_line, neighbour_table, node_only, parse_size, paste_slip,
-        query_table, route_table, schedule_line,
+        peer_health_line, query_table, route_table, schedule_line,
     };
+
+    #[test]
+    fn the_peers_health_is_said_or_not_known() {
+        use serde_json::{Value, json};
+        let line = |v| peer_health_line(&v);
+        let peer =
+            |up, level: Value| json!({"peer": "fw2", "peer_reachable": up, "peer_level": level});
+        assert_eq!(line(peer(true, json!("ok"))).unwrap(), "ok on fw2");
+        assert!(
+            line(peer(true, json!("degraded")))
+                .unwrap()
+                .starts_with("degraded on fw2:")
+        );
+        for up in [true, false] {
+            assert!(
+                line(peer(up, Value::Null))
+                    .unwrap()
+                    .starts_with("not known: fw2")
+            );
+        }
+        // A single node, and a node before 0.16.0.
+        assert_eq!(line(json!({"peer": null, "peer_level": null})), None);
+        assert_eq!(line(json!({"peer": "fw2", "peer_reachable": true})), None);
+    }
 
     /// `sparewall health`'s exit codes, and what `--strict` calls ready.
     #[test]

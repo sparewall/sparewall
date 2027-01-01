@@ -8,6 +8,7 @@
   border-radius: 16px;
 
   .big {
+    flex: none;
     font-size: 2.5rem;
     width: 2.5rem;
     height: 2.5rem;
@@ -46,6 +47,19 @@
   p,
   h2 {
     color: var(--mat-sys-on-surface);
+  }
+}
+
+// A pair's two nodes, side by side where they fit.
+.nodes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  column-gap: 16px;
+
+  .node {
+    display: block;
+    margin-bottom: 2px;
+    font: var(--mat-sys-label-large);
   }
 }
 

@@ -431,6 +431,21 @@ fn status() -> Vec<(&'static str, Value)> {
                         )),
                     ),
                     (
+                        "peer_level",
+                        or_null(string(
+                            "The peer's health level, `ok`, `degraded` or `failed`, with every \
+                             check, as its own `health` has it. Null while the peer doesn't \
+                             answer or can't say yet. Absent from nodes older than 0.16.0.",
+                        )),
+                    ),
+                    (
+                        "peer_role",
+                        or_null(string(
+                            "The peer's VRRP role. Null while the peer doesn't answer or doesn't \
+                             know it. Absent from nodes older than 0.16.0.",
+                        )),
+                    ),
+                    (
                         "sync_public_key",
                         or_null(string("This node's WireGuard key for the sync tunnel.")),
                     ),
