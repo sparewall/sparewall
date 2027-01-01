@@ -21,7 +21,7 @@ use serde_json::Value;
 /// (#168). A value that earlier releases reject as not built yet says so
 /// too, with `x-since-values` (`{"syslog": 4}`) on its field, and a
 /// combination of fields does in [`crate::schema::revision`] itself.
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// A whole deployment: one node or an HA pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1163,6 +1163,12 @@ pub struct Dns {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("x-since" = 14))]
     pub private_names: Vec<String>,
+    /// The firewall's own lookups use this resolver too, while it can
+    /// answer, else the DNS servers DHCP gives the node (#659). Default
+    /// true. With `false`, always DHCP's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 15))]
+    pub serve_node: Option<bool>,
     /// Networks whose DNS queries go to the resolver the site chose,
     /// whatever server a client asks (#73), by network name: the
     /// firewall's own resolver there, or `to`.

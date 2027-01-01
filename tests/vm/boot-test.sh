@@ -907,6 +907,48 @@ vm 'sudo sparewall rollback' >/dev/null || fail "cannot roll back from an unread
 [ "$(check_level generation)" = ok ] || fail "generation not ok after the rollback: $(vm 'sudo sparewall health --verbose' || true)"
 [ "$(check_level applied)" = ok ] || fail "the rollback is not applied: $(vm 'sudo sparewall health --verbose' || true)"
 
+log "the node's own lookups use its resolver, while it can answer (#659)"
+own_dns() { local d; d=$(vm 'resolvectl dns') && grep -q '^Global: 127.0.0.1$' <<<"$d"; }
+dhcp_dns() { ! own_dns; }
+until_dns() { # own_dns|dhcp_dns, seconds, when
+    local deadline=$((SECONDS + $2))
+    until "$1"; do
+        [ $SECONDS -lt $deadline ] \
+            || fail "not $1 $3: $(vm 'resolvectl dns; dig +time=3 +tries=1 ghcr.io @127.0.0.1; date; sudo journalctl -b -u sparewalld --no-pager | tail -20' || true)"
+        sleep 2
+    done
+}
+node_finds() { local a; a=$(vm "getent ahostsv4 $1") && grep -q "${2:-.}" <<<"$a"; }
+vm 'sudo sparewall set dns.enabled=true dns.domain=home.arpa dns.records.nas=192.0.2.50 --confirm 0' >/dev/null
+until_dns own_dns 120 "with the resolver on"
+node_finds nas.home.arpa '^192.0.2.50 ' || fail "the node doesn't find nas.home.arpa"
+# A resolver that's down doesn't keep the node from its updates.
+vm 'sudo systemctl stop sparewall-unbound'
+until_dns dhcp_dns 60 "with the resolver stopped"
+node_finds ghcr.io || fail "the node can't find ghcr.io with its resolver stopped"
+vm 'sudo systemctl start sparewall-unbound'
+until_dns own_dns 90 "with the resolver back"
+# Booted with a clock months behind, DNSSEC fails: the node finds its time
+# servers through DHCP's DNS, and changes over once the clock is right.
+vm 'sudo systemctl stop chronyd && sudo hwclock --set --utc --date "2026-01-01 00:00:00" && sudo systemctl reboot' || true
+sleep 15
+wait_ssh 600
+vm 'sudo journalctl -b -o short-unix --no-pager -q' | head -1 > first-entry.txt || true
+[ "$(cut -d. -f1 first-entry.txt)" -lt $(($(date +%s) - 86400)) ] \
+    || fail "the node booted with the right clock, so this tests nothing: $(cat first-entry.txt)"
+node_finds ghcr.io || fail "the node can't find ghcr.io after a boot with a wrong clock"
+# Not every CI network lets NTP out.
+for _ in $(seq 30); do
+    [ "$(vm 'date +%s')" -ge $(($(date +%s) - 60)) ] && break
+    sleep 2
+done
+[ "$(vm 'date +%s')" -ge $(($(date +%s) - 60)) ] || vm "sudo date -s @$(date +%s)" >/dev/null
+until_dns own_dns 180 "after a boot with a wrong clock"
+node_finds nas.home.arpa '^192.0.2.50 ' || fail "the node doesn't find nas.home.arpa after the reboot"
+vm 'sudo sparewall set dns.serve_node=false --confirm 0' >/dev/null
+until_dns dhcp_dns 30 "with dns.serve_node false"
+vm 'sudo sparewall unset dns --confirm 0' >/dev/null
+
 log "verified boot: every object has fs-verity (#526)"
 [ "$(check_level verified-boot)" = ok ] \
     || fail "verified-boot is not ok: $(vm 'sudo sparewall health --verbose' || true)"

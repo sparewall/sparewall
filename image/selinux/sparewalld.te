@@ -190,6 +190,12 @@ allow ulogd_t sparewalld_t:unix_stream_socket connectto;
 allow container_t sparewalld_provider_conf_t:dir list_dir_perms;
 allow container_t sparewalld_provider_conf_t:file read_file_perms;
 allow systemd_journal_upload_t sparewalld_var_run_t:lnk_file read_lnk_file_perms;
+# systemd-resolved reads which DNS servers the node uses (#659).
+gen_require(`
+	type systemd_resolved_t, systemd_resolved_unit_file_t;
+')
+allow systemd_resolved_t sparewalld_var_run_t:dir search_dir_perms;
+allow systemd_resolved_t sparewalld_var_run_t:file read_file_perms;
 
 ########################################
 #
@@ -253,6 +259,7 @@ allow sparewalld_t cgroup_t:file { open read };
 allow sparewalld_t { sparewalld_unit_file_t chronyd_unit_file_t keepalived_unit_file_t conntrackd_unit_file_t syslogd_unit_file_t }:service { start stop status reload };
 # sshd: reloaded when management.ssh.password changes, never stopped.
 allow sparewalld_t sshd_unit_file_t:service { start status reload };
+allow sparewalld_t systemd_resolved_unit_file_t:service { start status reload };
 # Quadlet generates sparewall-kea, -unbound and -prometheus at boot, and
 # the generator gives every unit it writes this one type, whatever its
 # source; file contexts cannot tell them apart.

@@ -88,6 +88,7 @@ back to one of them keeps its configuration.
 | 12 | `objects.<name>.resolved`; `management.listen` | 0.13.0 |
 | 13 | `networks.<name>.gateway` as a map, a gateway per node | 0.14.0 |
 | 14 | `dns.records` with IPv6 addresses, lists and aliases; `dns.block_private_answers`, `dns.private_names` | 0.15.0 |
+| 15 | `dns.serve_node` | 0.16.0 |
 
 In a pair, a change, rollback included, that needs a newer revision than
 the peer reads is refused until the peer is upgraded: each node reports
@@ -642,6 +643,26 @@ dns:
 - **A name without a dot** is in `dns.domain`. Without a `dns.domain` it's used as it is, and reservations' names don't resolve.
 - **Reverse records:** with a `dns.domain`, each address has one, with the names that list it. An alias adds none.
 - **An alias** points to another name in `dns.records` or to a reservation's name, not to another alias or an outside name. It's answered with the target's addresses, not with a CNAME.
+
+## The firewall's own lookups
+
+From 0.16.0 on, with `dns.enabled`, a node uses its own resolver for what it looks up itself: its updates, time servers, backup and log servers, and `sparewall lookup`. So it finds your `dns.records` and reservations, `dns.forwarders` and `dns.tls_forwarders` cover it too, and `sparewall lookup` answers what clients get. Before, it asked the DNS servers that DHCP gave it.
+
+- **When the resolver can't answer,** the node goes back to DHCP's servers, so it can still download the update that fixes it. That takes about 10 seconds when the resolver is stopped. When it can't reach the servers it asks, or the clock is wrong, it takes two minutes or so, since it can still answer for a while from what it has looked up before. The node changes over again once its resolver can look up public names. The log says each change (`sparewall logs -u sparewalld -g lookups`).
+- **Without the Internet,** the resolver can't look up public names, so the node stays with DHCP's servers.
+- **DNS filters and interception** are for the networks' clients: they don't apply to the node.
+- **In a pair,** each node uses its own resolver, whichever holds the gateway addresses.
+
+**Before the upgrade to 0.16.0,** check the names that the node itself uses, such as a backup or log server's:
+
+- **A name only DHCP's DNS server knows,** such as one of the management network's, no longer resolves on the node. Add it to `dns.records`, or forward its zone ([provider options](#provider-options)).
+- **A public name with a private address** resolves without it, unless its domain is in `dns.private_names` ([below](#private-addresses-in-public-dns)).
+
+To have the node use DHCP's servers as before, once it runs 0.16.0:
+
+```shell
+sparewall set dns.serve_node=false
+```
 
 ## Private addresses in public DNS
 
