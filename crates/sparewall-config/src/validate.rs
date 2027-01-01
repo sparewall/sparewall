@@ -4003,8 +4003,10 @@ pub fn wan_udp_forward(doc: &Document, port: u16) -> Option<&str> {
 /// own, if any. Not one for an address of its own (`dst`), such as one of
 /// `extra_vips`.
 fn wan_http_forward(doc: &Document) -> Option<&str> {
-    // A WAN address from DHCP isn't known here: a `dst` filled as the node
-    // runs, or of every address, may have it.
+    // A WAN address from DHCP isn't known here. A `dst` filled as the node
+    // runs, or of every address, counts as having it; one written out, or a
+    // smaller prefix, doesn't, though a later lease may fall in it: the
+    // documentation says so, as refusing it would refuse what works.
     let own: Vec<Ipv4Addr> = doc
         .networks_with_role(NetworkRole::Wan)
         .flat_map(|(_, n)| n.addresses.values().chain(n.vip.iter()))
@@ -4015,7 +4017,9 @@ fn wan_http_forward(doc: &Document) -> Option<&str> {
         .iter()
         .find(|(_, f)| {
             f.proto == "tcp"
-                && wan_zone(doc, f.from.as_deref().unwrap_or("wan"))
+                && std::iter::once(f.from.as_deref().unwrap_or("wan"))
+                    .chain(f.hairpin.iter().map(String::as_str))
+                    .any(|z| wan_zone(doc, z))
                 && match_has_port(doc, &f.dport, 80)
                 && f.dst
                     .as_ref()

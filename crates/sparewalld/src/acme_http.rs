@@ -27,6 +27,9 @@ const PATH: &str = "/.well-known/acme-challenge/";
 /// How often the port is opened again: an apply meanwhile loads a ruleset
 /// with the set empty. Well within the element's timeout.
 const REOPEN: Duration = Duration::from_secs(10);
+/// The longest an order has the port open: a CA that stops answering must
+/// not keep it so.
+const LONGEST_ORDER: Duration = Duration::from_secs(5 * 60);
 /// A CA asks from a few places at once; anyone may while the port is open.
 const AT_ONCE: usize = 32;
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -154,24 +157,42 @@ pub async fn with_answers<T>(
     let result = match set_open(core, events, true).await {
         Ok(()) => {
             tracing::info!("port 80 is open from the WAN for a certificate order");
-            let keep = async {
-                loop {
-                    tokio::time::sleep(REOPEN).await;
-                    if let Err(e) = set_open(core, events, true).await {
-                        tracing::warn!(error = %e, "cannot keep port 80 open for a certificate order");
-                    }
-                }
-            };
-            tokio::select! {
-                r = f(&answers) => r,
-                () = keep => unreachable!("it never ends"),
-            }
+            keep_open(async || set_open(core, events, true).await, f(&answers)).await
         }
         Err(e) => Err(format!("cannot open port 80 for the challenge: {e}")),
     };
     close(core, events).await;
     listening.shutdown().await;
     result
+}
+
+/// Run `order` to its end, or for [`LONGEST_ORDER`], opening the port again
+/// with `open` meanwhile. None of those is still under way when this
+/// returns: it runs on a thread of its own, dropped or not, and would open
+/// the port after the caller closed it.
+async fn keep_open<T>(
+    open: impl AsyncFn() -> Result<(), String>,
+    order: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let order = tokio::time::timeout(LONGEST_ORDER, order);
+    tokio::pin!(order);
+    loop {
+        tokio::select! {
+            r = &mut order => {
+                return r.unwrap_or_else(|_| {
+                    Err(format!(
+                        "the CA did not finish the order within {} minutes",
+                        LONGEST_ORDER.as_secs() / 60
+                    ))
+                });
+            }
+            () = tokio::time::sleep(REOPEN) => {}
+        }
+        // Not in the select, which would drop it when the order ends.
+        if let Err(e) = open().await {
+            tracing::warn!(error = %e, "cannot keep port 80 open for a certificate order");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -186,6 +207,54 @@ mod tests {
         let mut got = String::new();
         s.read_to_string(&mut got).await.unwrap();
         got
+    }
+
+    /// An order the CA never finishes ends, and so the port closes.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_ends_when_the_ca_stalls() {
+        let opened = Mutex::new(0);
+        let started = tokio::time::Instant::now();
+        let e = keep_open(
+            async || {
+                *opened.lock().unwrap() += 1;
+                Ok(())
+            },
+            std::future::pending::<Result<(), String>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("within 5 minutes"), "{e}");
+        assert_eq!(started.elapsed(), LONGEST_ORDER);
+        assert!((28..=30).contains(&*opened.lock().unwrap()));
+    }
+
+    /// Opening the port again, once begun, is over before the order's end
+    /// is reported, so that closing comes last, as it does behind a slow
+    /// apply that holds the coordinator.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_opens_the_port_after_the_order() {
+        let log = Arc::new(Mutex::new(vec![]));
+        let r = keep_open(
+            async || {
+                let log = log.clone();
+                // As with_core_raw does: dropping the wait doesn't stop it.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(7)).await;
+                    log.lock().unwrap().push("open");
+                })
+                .await
+                .map_err(|e| e.to_string())
+            },
+            async {
+                tokio::time::sleep(REOPEN + Duration::from_secs(2)).await;
+                Ok("issued")
+            },
+        )
+        .await;
+        log.lock().unwrap().push("close");
+        assert_eq!(r, Ok("issued"));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(*log.lock().unwrap(), ["open", "close"]);
     }
 
     #[tokio::test]

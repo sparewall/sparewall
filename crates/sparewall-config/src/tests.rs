@@ -622,6 +622,8 @@ fn http_01_needs_port_80_of_the_wan() {
         json!({"proto": "tcp", "dport": "1-1024"}),
         json!({"proto": "tcp", "dport": 80, "src": "192.0.2.0/24"}),
         json!({"proto": "tcp", "dport": 80, "dst": own}),
+        // Reflected for clients on the WAN too.
+        json!({"proto": "tcp", "dport": 80, "from": "lan", "hairpin": ["wan"], "dst": own}),
     ] {
         let d = web(f.clone());
         assert!(

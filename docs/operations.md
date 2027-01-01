@@ -1715,7 +1715,7 @@ tls:
 
 - **What it opens:** port 80 on the WAN, to everyone, as CAs don't say
   where they ask from. In this release it's open only while an order
-  waits, usually well under a minute, and Sparewall itself answers, with
+  waits, usually well under a minute and never more than about five, and Sparewall itself answers, with
   nothing but the challenge. It closes by itself within a minute if the
   node stops in the middle of an order. `validate`, a dry run and an
   apply say that the setting does this, and the plan shows the rule
@@ -1727,7 +1727,10 @@ tls:
 - **Forwards:** one for TCP port 80 of the same address is refused, since
   the request would go to its server. One with its own address in `dst`,
   such as one of `extra_vips`, is fine, as long as the certificate's names
-  don't lead there.
+  don't lead there. If the WAN address comes from DHCP, Sparewall can't
+  compare it with a `dst` beforehand: should a lease ever be an address in
+  that `dst`, the forward takes the CA's requests, and orders fail until
+  the forward or the lease changes.
 - **Blocklists** apply to the CA too. Let's Encrypt asks from several
   countries at once, and an order fails if some of them are blocked.
 - **In a pair,** point the names at the shared address (`vip`). The
