@@ -258,7 +258,7 @@
             ]
           },
           "challenge": {
-            "description": "`dns-01` (default) or `http-01`.",
+            "description": "How the CA checks that the names are yours. `dns-01` (default): a\nDNS record, which `dns` says how to set. `http-01`, which nodes\nanswer from 0.16.0 on: a file the CA fetches from port 80 of each\nname, so they all have to lead to this firewall's WAN address.\nSparewall itself answers there, and the port is open only while an\norder waits. Not for wildcard names, nor with a forward of TCP port\n80 of that address.",
             "type": [
               "string",
               "null"

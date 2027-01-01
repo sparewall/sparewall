@@ -1,6 +1,7 @@
 //! ACME certificates (design: "TLS and ACME").
 //!
-//! DNS-01 is the primary challenge; RFC 2136 dynamic updates with TSIG are
+//! DNS-01 is the primary challenge; HTTP-01 is answered on port 80 of the
+//! WAN while an order waits ([`crate::acme_http`]). For DNS-01, RFC 2136 dynamic updates with TSIG are
 //! built in (through `nsupdate`, behind [`DnsZone`]). Any other DNS
 //! provider is a lego provider: lego runs the whole order in its container
 //! ([`Lego`]), with the provider's settings and credentials in its
@@ -16,7 +17,7 @@ use std::time::Duration;
 
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, ExternalAccountKey,
-    Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
+    Identifier, KeyAuthorization, NewAccount, NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -265,8 +266,10 @@ pub async fn issue(
     cert: &Certificate,
 ) -> Result<Issued, String> {
     let acme = cert.acme.as_ref().ok_or("no acme settings")?;
-    if acme.challenge.as_deref().unwrap_or("dns-01") != "dns-01" {
-        return Err("only the dns-01 challenge is built in so far".into());
+    match acme.challenge.as_deref().unwrap_or("dns-01") {
+        "dns-01" => {}
+        "http-01" => return issue_by_http(core, events, cert, crate::acme_http::PORT).await,
+        other => return Err(format!("unknown challenge {other:?}")),
     }
     if acme.dns.as_ref().is_some_and(|d| d.provider != "rfc2136") {
         let lego = Arc::new(LegoContainer::shipped()?);
@@ -274,59 +277,148 @@ pub async fn issue(
     }
     let dns = provider(core, events, acme).await?;
     let account = account(core, events, acme).await?;
+    let mut order = order(&account, cert).await?;
+    with_challenges(dns, PROPAGATION, async |challenges| {
+        complete(
+            &mut order,
+            cert,
+            ChallengeType::Dns01,
+            async |name, _, key| {
+                challenges
+                    .publish(&format!("_acme-challenge.{name}"), &key.dns_value())
+                    .await
+            },
+        )
+        .await
+    })
+    .await
+}
+
+/// Order a certificate, answering on `port` (80, but in tests).
+async fn issue_by_http(
+    core: &Core,
+    events: &broadcast::Sender<Value>,
+    cert: &Certificate,
+    port: u16,
+) -> Result<Issued, String> {
+    let acme = cert.acme.as_ref().ok_or("no acme settings")?;
+    let account = account(core, events, acme).await?;
+    let mut order = order(&account, cert).await?;
+    crate::acme_http::with_answers(core, events, port, async |answers| {
+        complete(
+            &mut order,
+            cert,
+            ChallengeType::Http01,
+            async |_, token, key| {
+                answers.put(token, key.as_str());
+                Ok(())
+            },
+        )
+        .await
+    })
+    .await
+}
+
+async fn order(account: &Account, cert: &Certificate) -> Result<Order, String> {
     let ids: Vec<Identifier> = cert
         .names
         .iter()
         .map(|n| Identifier::Dns(n.clone()))
         .collect();
-    let mut order = account
+    account
         .new_order(&NewOrder::new(&ids))
         .await
-        .map_err(|e| e.to_string())?;
-    with_challenges(dns, PROPAGATION, async |challenges| {
-        {
-            let mut authzs = order.authorizations();
-            while let Some(a) = authzs.next().await {
-                let mut authz = a.map_err(|e| e.to_string())?;
-                if authz.status == AuthorizationStatus::Valid {
-                    continue;
-                }
-                let mut ch = authz
-                    .challenge(ChallengeType::Dns01)
-                    .ok_or("the CA offered no dns-01 challenge")?;
-                let name = match ch.identifier().identifier {
-                    Identifier::Dns(d) => d.trim_start_matches("*.").to_string(),
-                    other => return Err(format!("unsupported identifier {other:?}")),
-                };
-                let value = ch.key_authorization().dns_value();
-                challenges
-                    .publish(&format!("_acme-challenge.{name}"), &value)
-                    .await?;
-                ch.set_ready().await.map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+/// Have `answer` make each of the order's challenges (by name, token and
+/// key authorization) ready, and wait for the certificate.
+async fn complete(
+    order: &mut Order,
+    cert: &Certificate,
+    kind: ChallengeType,
+    mut answer: impl AsyncFnMut(&str, &str, &KeyAuthorization) -> Result<(), String>,
+) -> Result<Issued, String> {
+    {
+        let mut authzs = order.authorizations();
+        while let Some(a) = authzs.next().await {
+            let mut authz = a.map_err(|e| e.to_string())?;
+            if authz.status == AuthorizationStatus::Valid {
+                continue;
             }
+            let mut ch = authz
+                .challenge(kind.clone())
+                .ok_or_else(|| format!("the CA offered no {} challenge", challenge_name(&kind)))?;
+            let name = match ch.identifier().identifier {
+                Identifier::Dns(d) => d.trim_start_matches("*.").to_string(),
+                other => return Err(format!("unsupported identifier {other:?}")),
+            };
+            answer(&name, &ch.token, &ch.key_authorization()).await?;
+            ch.set_ready().await.map_err(|e| e.to_string())?;
         }
-        let status = order
-            .poll_ready(&RetryPolicy::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        if status != OrderStatus::Ready {
-            return Err(format!("order is {status:?}"));
-        }
-        let key_pem = order.finalize().await.map_err(|e| e.to_string())?;
-        let chain_pem = order
-            .poll_certificate(&RetryPolicy::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        let (not_before, not_after) = validity(&chain_pem)?;
-        Ok(Issued {
-            names: cert.names.clone(),
-            chain_pem,
-            key_pem,
-            not_before,
-            not_after,
-        })
+    }
+    let ready = match order.poll_ready(&RetryPolicy::default()).await {
+        Ok(OrderStatus::Ready) => Ok(()),
+        Ok(status) => Err(format!("order is {status:?}")),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = ready {
+        return Err(refusals(order, &kind).await.unwrap_or(e));
+    }
+    let key_pem = order.finalize().await.map_err(|e| e.to_string())?;
+    let chain_pem = order
+        .poll_certificate(&RetryPolicy::default())
+        .await
+        .map_err(|e| e.to_string())?;
+    let (not_before, not_after) = validity(&chain_pem)?;
+    Ok(Issued {
+        names: cert.names.clone(),
+        chain_pem,
+        key_pem,
+        not_before,
+        not_after,
     })
-    .await
+}
+
+fn challenge_name(kind: &ChallengeType) -> &'static str {
+    match kind {
+        ChallengeType::Http01 => "http-01",
+        _ => "dns-01",
+    }
+}
+
+/// Why the CA refused the order's names, in its words, if it says: the
+/// order itself only says that it's invalid.
+async fn refusals(order: &mut Order, kind: &ChallengeType) -> Option<String> {
+    let mut why = Vec::new();
+    let mut authzs = order.authorizations();
+    while let Some(a) = authzs.next().await {
+        let Ok(mut authz) = a else { continue };
+        if authz.refresh().await.is_err() {
+            continue;
+        }
+        let name = match authz.identifier().identifier {
+            Identifier::Dns(d) => d.to_string(),
+            _ => continue,
+        };
+        let problem = authz.challenges.iter().find_map(|c| c.error.as_ref());
+        why.extend(problem.map(|p| format!("{name}: {p}")));
+    }
+    if why.is_empty() {
+        return None;
+    }
+    let mut text = format!(
+        "the CA's {} check failed: {}",
+        challenge_name(kind),
+        why.join(", ")
+    );
+    if *kind == ChallengeType::Http01 {
+        text.push_str(
+            ". Each name has to lead to this firewall's WAN address, and port 80 there has to \
+             be reachable from the internet",
+        );
+    }
+    Some(text)
 }
 
 /// Order certificate `name` through lego. Its data directory (account and
@@ -658,6 +750,7 @@ pub type Pending = std::collections::BTreeMap<String, (String, Issued)>;
 pub async fn acme_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair, tls: Arc<Tls>) {
     tokio::time::sleep(Duration::from_secs(20)).await;
     let mut pending = Pending::new();
+    crate::acme_http::close(&core, &events).await;
     loop {
         let checks = once(&core, &events, &pair, &tls, &mut pending).await;
         let _ = with_core_raw(&core, &events, move |c| {
@@ -1027,6 +1120,58 @@ mod tests {
         servable(&issued);
         // A second order reuses the stored account.
         issue(&core, &events, "mgmt", &cert).await.unwrap();
+    }
+
+    /// Pebble fetches the http-01 answers from port 5002 (`httpPort` in its
+    /// shipped configuration), which needs no privileges.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "needs Pebble and BIND; run by tests/acme/run.sh"]
+    async fn against_pebble_by_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, events) = acme_core(dir.path());
+        let mut cert = pebble_cert("unused", "secret:unused", serde_json::json!({}));
+        let acme = cert.acme.as_mut().unwrap();
+        (acme.challenge, acme.dns) = (Some("http-01".into()), None);
+        // The port opens for a certificate of the running configuration.
+        let e = issue_by_http(&core, &events, &cert, 5002)
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("no certificate of the running configuration"),
+            "{e}"
+        );
+        let yaml = include_str!("../../../examples/standalone.yaml");
+        let doc = sparewall_config::parse(yaml, sparewall_config::Format::Yaml).unwrap();
+        let mut doc = sparewall_config::to_value(&doc);
+        sparewall_config::merge_patch(
+            &mut doc,
+            &serde_json::json!({"forwards": null, "tls": {"certificates": {"edge": cert}}}),
+        );
+        core.lock()
+            .unwrap()
+            .apply(
+                doc,
+                &sparewall_core::ApplyOptions {
+                    author: "test".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let issued = issue_by_http(&core, &events, &cert, 5002).await.unwrap();
+        servable(&issued);
+        // Nothing listens once it's done.
+        std::net::TcpListener::bind(("0.0.0.0", 5002)).unwrap();
+        // Names that weren't proven before, and a port the CA doesn't ask.
+        cert.names = vec!["elsewhere.example.test".into()];
+        let e = issue_by_http(&core, &events, &cert, 5003)
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("http-01 check failed: elsewhere.example.test:"),
+            "{e}"
+        );
+        assert!(e.contains("port 80 there has to be reachable"), "{e}");
+        std::net::TcpListener::bind(("0.0.0.0", 5003)).unwrap();
     }
 
     /// The same through lego (its RFC 2136 provider, `dnsupdate`), in the

@@ -862,7 +862,7 @@ The firewall's input policy is drop, so from the WAN it answers only:
 - **Its VPNs:** each VPN's listen port, and its extra ports.
 - **What a `wan->self` policy opens:** SSH from your admin addresses, for example, or ping.
 
-**SSH and the web UI from the whole internet** are allowed but warned about (#364): `validate`, a dry run and an apply say so, and the web UI lists it before an apply. The warning comes for a `wan->self` rule that accepts TCP 22, or 443 (the web UI, the API and `/metrics`), or every port, from any source, and for a `wan->self` policy that accepts by default. A rule with a `src`, such as your office's addresses or an object, gets no warning, unless the `src` (or an object in it) includes `0.0.0.0/0` or `::/0`: narrowing it is the careful way to do it, or reach the firewall over the VPN instead. Nothing listens on port 80, so a rule opening it is warned about as opening nothing.
+**SSH and the web UI from the whole internet** are allowed but warned about (#364): `validate`, a dry run and an apply say so, and the web UI lists it before an apply. The warning comes for a `wan->self` rule that accepts TCP 22, or 443 (the web UI, the API and `/metrics`), or every port, from any source, and for a `wan->self` policy that accepts by default. A rule with a `src`, such as your office's addresses or an object, gets no warning, unless the `src` (or an object in it) includes `0.0.0.0/0` or `::/0`: narrowing it is the careful way to do it, or reach the firewall over the VPN instead. Nothing listens on port 80 but for a moment while a [certificate by HTTP-01](#certificates-by-http-01) is ordered, which needs no rule, so a rule opening it is warned about as opening nothing.
 
 **DNS, DHCP and NTP are never open on the WAN,** whatever the policies say. The firewall doesn't serve them there, and a `wan->self` rule that accepts UDP or TCP 53, UDP 67 or UDP 123 is refused when the document is saved. The ruleset drops them from the WAN ahead of the policies too (`infra:wan-services`), as a second layer. A VPN listening on one of those UDP ports keeps it, and `extra_ports` are redirected to the listen port before this drop: WireGuard on port 53 works either way, for clients on networks that let only DNS out.
 
@@ -1672,8 +1672,9 @@ A connection by IP address asks for no name, so it gets the `mgmt`
 certificate or the self-signed one. A certificate counts once it's issued
 and until it expires.
 
-ACME orders use the DNS-01 challenge. In a pair only
-the master orders; the certificate reaches the peer as a cluster secret.
+For ACME, the CA checks that the names are yours with a challenge:
+DNS-01 by default, which sets a DNS record, or HTTP-01
+([below](#certificates-by-http-01)). In a pair only the master orders; the certificate reaches the peer as a cluster secret.
 Renewal starts at two-thirds of the lifetime, and the `tls` health check
 degrades when an order fails or a certificate is within a week of
 expiring.
@@ -1727,6 +1728,49 @@ Scope the credential to the `_acme-challenge` records where the DNS
 service allows it, or delegate `_acme-challenge` to a zone of its own: a
 leaked credential can otherwise issue certificates for the whole zone.
 Each node keeps its own lego account under `/var/lib/sparewall/lego`.
+
+### Certificates by HTTP-01
+
+From 0.16.0 on, a name that leads to the firewall's WAN address can have
+a certificate without access to its DNS: the CA fetches a file from port
+80 of the name.
+
+```yaml
+tls:
+  certificates:
+    edge:
+      names: [fw.example.org]
+      acme:
+        directory: https://acme-v02.api.letsencrypt.org/directory
+        email: ops@example.org
+        challenge: http-01
+```
+
+- **What it opens:** port 80 on the WAN, to everyone, as CAs don't say
+  where they ask from. In this release it's open only while an order
+  waits, usually well under a minute and never more than about five, and Sparewall itself answers, with
+  nothing but the challenge. It closes by itself within a minute if the
+  node stops in the middle of an order. `validate`, a dry run and an
+  apply say that the setting does this, and the plan shows the rule
+  (`service:acme-http-01`).
+- **What the names need:** each has to lead to the WAN address from the
+  internet, by IPv4, and by IPv6 too if it has an AAAA record. A router in
+  front of the firewall has to pass port 80 on. Wildcard names need
+  DNS-01.
+- **Forwards:** one for TCP port 80 of the same address is refused, since
+  the request would go to its server. One with its own address in `dst`,
+  such as one of `extra_vips`, is fine, as long as the certificate's names
+  don't lead there. If the WAN address comes from DHCP, Sparewall can't
+  compare it with a `dst` beforehand: should a lease ever be an address in
+  that `dst`, the forward takes the CA's requests, and orders fail until
+  the forward or the lease changes.
+- **Blocklists** apply to the CA too. Let's Encrypt asks from several
+  countries at once, and an order fails if some of them are blocked.
+- **In a pair,** point the names at the shared address (`vip`). The
+  master orders and answers; after a failover in the middle of an order,
+  the new master places its own.
+- **When an order fails,** the `tls` check has the CA's own words, such as
+  a timeout or the address it tried.
 
 ## Backup and restore
 

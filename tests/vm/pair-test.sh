@@ -45,6 +45,7 @@ cleanup() {
     selinux_reports
     sudo pkill -f "$HERE/echo.py" 2>/dev/null || true
     pkill -f "$HERE/ddns-stub.py" 2>/dev/null || true
+    sudo podman rm -f sw-pebble sw-pebble-dns >/dev/null 2>&1 || true
     [ -n "${BL_PID:-}" ] && kill "$BL_PID" 2>/dev/null || true
     sudo pkill -f "ping -D -i 0.2" 2>/dev/null || true
     [ -n "${REGISTRY:-}" ] && sudo podman rm -f "$REGISTRY" >/dev/null 2>&1 || true
@@ -585,6 +586,50 @@ status fw1 | jq -e '.dynamic_dns.test.updated > 0 and .dynamic_dns.test.active' 
 status fw2 | jq -e '.dynamic_dns.test.active == false' >/dev/null \
     || fail "fw2 (backup) says it updates dynamic DNS: $(status fw2 | jq -c .dynamic_dns)"
 
+log "a certificate by http-01: the master answers on port 80 of the vip (#610)"
+# A test CA at the ISP, which finds every name at the vip.
+PEBBLE_IMAGE=${PEBBLE_IMAGE:-ghcr.io/letsencrypt/pebble:latest}
+PEBBLE_DNS_IMAGE=${PEBBLE_DNS_IMAGE:-ghcr.io/letsencrypt/pebble-challtestsrv:latest}
+mkdir -p pebble
+cat > pebble/config.json <<'JSON'
+{"pebble": {"listenAddress": "203.0.113.254:14000", "managementListenAddress": "203.0.113.254:15000",
+            "certificate": "test/certs/localhost/cert.pem", "privateKey": "test/certs/localhost/key.pem",
+            "httpPort": 80, "tlsPort": 443, "ocspResponderURL": "", "externalAccountBindingRequired": false}}
+JSON
+ns isp ip link set lo up
+sudo podman run -d --name sw-pebble-dns --network ns:/run/netns/sw-isp "$PEBBLE_DNS_IMAGE" \
+    -dnsserver 127.0.0.1:8053 -http01 "" -https01 "" -tlsalpn01 "" -doh "" -management 127.0.0.1:8055 \
+    -defaultIPv4 203.0.113.1 -defaultIPv6 "" >/dev/null
+sudo podman run -d --name sw-pebble --network ns:/run/netns/sw-isp -v "$PWD/pebble:/conf:ro,Z" \
+    -e PEBBLE_VA_NOSLEEP=1 -e PEBBLE_WFE_NONCEREJECT=0 "$PEBBLE_IMAGE" \
+    -config /conf/config.json -dnsserver 127.0.0.1:8053 >/dev/null
+sudo podman cp sw-pebble:/test/certs/pebble.minica.pem pebble/ca.pem
+sudo chmod a+r pebble/ca.pem
+for n in fw1 fw2; do at "$n" 'echo 203.0.113.254 pebble | sudo tee -a /etc/hosts' >/dev/null; done
+jq -n --rawfile ca pebble/ca.pem '{tls: {certificates: {edge: {names: ["edge.example.test"],
+    acme: {directory: "https://pebble:14000/dir", challenge: "http-01", ca: $ca}}}}}' \
+    | at fw1 'cat > /tmp/edge.json'
+at fw1 'sudo sparewall merge -f /tmp/edge.json --confirm 0' > edge.txt 2>&1 || fail "the certificate was refused: $(cat edge.txt)"
+grep -q 'opens port 80 to the internet' edge.txt || fail "the apply doesn't say that port 80 opens: $(cat edge.txt)"
+wait_for 120 "fw2 in sync with the certificate" in_sync fw2
+# When fw1 last issued one, and the port as the WAN sees it, before the
+# order and after: closed, with nothing listening.
+issued() { at "$1" 'sudo journalctl -b -u sparewalld --no-pager -o cat' > issued.txt && grep -c 'issued certificate' issued.txt; }
+port_80_closed() { # node
+    local l
+    ! ns isp timeout 6 python3 -c "$WAN_PROBE_TCP" 203.0.113.1 80 2>/dev/null || return 1
+    l=$(at "$1" 'ss -Hltn "sport = :80"; sudo nft -j list set inet sparewall acme_http | jq -c ".nftables[].set.elem // empty"') || return 1
+    [ -z "$l" ]
+}
+has_cert() { at "$1" 'sudo sparewall secret list' > secrets.txt && grep -q '^tls-edge ' secrets.txt; }
+port_80_closed fw1 || fail "port 80 is open before an order"
+# The loop looks every fifteen minutes, and soon after a start.
+at fw1 'sudo systemctl restart sparewalld'
+wait_for 120 "fw1's certificate by http-01" has_cert fw1
+port_80_closed fw1 || fail "port 80 is open after an order: $(at fw1 'ss -ltnp "sport = :80"; sudo nft list set inet sparewall acme_http')"
+wait_for 120 "fw2 has the certificate from fw1" has_cert fw2
+[ "$(issued fw2)" = 0 ] || fail "fw2 (backup) ordered a certificate"
+
 log "the resolver on the pair, for the failover (#402)"
 # DHCP hands out the nodes' own addresses too (#561), and the network's
 # DNS is intercepted, which must leave queries to those alone.
@@ -741,6 +786,12 @@ status fw2 | jq -e '.dynamic_dns.test.updated > 0 and .dynamic_dns.test.active' 
 at fw2 'sudo sparewall secret delete ddns-state' >/dev/null
 retried() { [ "$(ddns_missing)" -ge 2 ]; }
 wait_for 120 "the stopped entry tried again once its state was deleted" retried
+
+# The new master orders by itself, and answers at the vip it took (#610).
+at fw2 'sudo sparewall secret delete tls-edge' >/dev/null
+at fw2 'sudo systemctl restart sparewalld'
+wait_for 120 "a certificate by http-01 from fw2" has_cert fw2
+port_80_closed fw2 || fail "port 80 is open on fw2 after its order"
 
 vpn_after_move "master loss"
 [ -n "${IMAGE:-}" ] || { vpn_summary; log "pair PASS (no IMAGE: rolling upgrade skipped)"; exit 0; }

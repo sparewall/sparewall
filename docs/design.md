@@ -940,7 +940,7 @@ Every authenticated mutation is logged with its principal. Because every setting
 
 - Each node generates a self-signed certificate at first boot; `sparewall status` shows its fingerprint. Without ACME configured, or if issuance fails, nodes keep serving it and raise an alert.
 - ACME is built into the coordinator with a configurable directory URL (Let's Encrypt, a private CA such as step-ca) and External Account Binding.
-- **DNS-01 is the primary challenge,** because management interfaces should not be reachable from the internet. RFC 2136 dynamic updates with TSIG are built in; lego (MIT) in a container covers hosted DNS APIs such as Google Cloud DNS, Cloudflare and Route 53. HTTP-01 remains available for public names.
+- **DNS-01 is the primary challenge,** because management interfaces should not be reachable from the internet. RFC 2136 dynamic updates with TSIG are built in; lego (MIT) in a container covers hosted DNS APIs such as Google Cloud DNS, Cloudflare and Route 53. HTTP-01 is there for names that lead to the WAN address: the coordinator answers on port 80, which an nft set opens only while an order waits. Its element expires, so a crash closes the port too. A forward of TCP port 80 on the same address is refused, whoever answers it in a later release.
 - In a pair, a certificate for a shared name is requested only by the active node and synced to the peer, so CA rate limits are not consumed twice.
 - Renewal happens at two-thirds of the lifetime, or earlier when the CA publishes ACME Renewal Information; certificates reload without restarting listeners.
 

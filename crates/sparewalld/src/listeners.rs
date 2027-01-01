@@ -21,7 +21,7 @@ struct State {
 /// How long a bind waits for a port that is in use.
 const PORT_WAIT: Duration = Duration::from_millis(500);
 
-fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
+pub(crate) fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
     let s = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
     s.set_reuse_address(true)?;
     // networkd may not have installed the node's address yet at boot.
@@ -50,7 +50,7 @@ fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
 
 /// The errors for an IPv6 socket on a host with IPv6 turned off: no ::1 on
 /// lo (`disable_ipv6`), or no IPv6 at all (`ipv6.disable=1`).
-fn no_ipv6(e: &io::Error) -> bool {
+pub(crate) fn no_ipv6(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::AddrNotAvailable
         || e.raw_os_error() == Some(rustix::io::Errno::AFNOSUPPORT.raw_os_error())
 }
