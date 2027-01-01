@@ -92,13 +92,18 @@ impl Logins {
         let mut m = self.entries();
         if !m.contains_key(&from) && m.len() >= ADDRESSES {
             m.retain(|_, e| e.checking > 0 || e.ends() > now);
-            if m.len() >= ADDRESSES
-                && let Some(k) = m
+            if m.len() >= ADDRESSES {
+                // Never one with a login being checked, whose end would be
+                // lost, or count for another entry of the same address.
+                let k = m
                     .iter()
+                    .filter(|(_, e)| e.checking == 0)
                     .min_by_key(|(_, e)| (e.blocked_until.is_some(), e.ends()))
-                    .map(|(k, _)| *k)
-            {
-                m.remove(&k);
+                    .map(|(k, _)| *k);
+                match k {
+                    Some(k) => m.remove(&k),
+                    None => return Err(Duration::from_secs(1)),
+                };
             }
         }
         let e = m.entry(from).or_insert(Entry {
@@ -126,7 +131,6 @@ impl Logins {
 
     fn finish_at(&self, from: IpAddr, wrong: bool, now: Instant) {
         let mut m = self.entries();
-        // Forgotten meanwhile, to make room.
         let Some(e) = m.get_mut(&from) else { return };
         e.checking = e.checking.saturating_sub(1);
         if wrong {
@@ -258,6 +262,29 @@ mod tests {
         }
         assert_eq!(l.entries().len(), ADDRESSES);
         assert!(l.start(ip("192.0.2.7")).is_err());
+    }
+
+    /// A login being checked keeps its entry, whatever else comes.
+    #[test]
+    fn a_login_being_checked_is_not_forgotten() {
+        let l = Logins::default();
+        let held = l.start(ip("192.0.2.7")).ok().unwrap();
+        for i in 0..ADDRESSES as u32 + 100 {
+            fail(
+                &l,
+                &IpAddr::from((0x0a00_0000 + i).to_be_bytes()).to_string(),
+            );
+        }
+        drop(held);
+        assert_eq!(l.entries()[&ip("192.0.2.7")].failed, 1);
+        // All of them busy: another waits, and nothing is forgotten.
+        let l = Logins::default();
+        let held: Vec<_> = (0..ADDRESSES as u32)
+            .map(|i| l.start(IpAddr::from((0x0a00_0000 + i).to_be_bytes())))
+            .collect();
+        assert!(l.start(ip("192.0.2.7")).is_err());
+        assert!(held.iter().all(Result::is_ok));
+        assert_eq!(l.entries().len(), ADDRESSES);
     }
 
     #[test]

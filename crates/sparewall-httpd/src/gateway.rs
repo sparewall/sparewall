@@ -382,7 +382,12 @@ impl Gateway {
         }
         let mut conn = match zlink::tokio::unix::connect(&self.api_socket).await {
             Ok(c) => c,
-            Err(e) => return connection_error(e),
+            Err(e) => {
+                if let Some(a) = attempt {
+                    a.not_wrong();
+                }
+                return connection_error(e);
+            }
         };
         if let Some(t) = &token {
             let bind = json!({"token": t});

@@ -25,7 +25,7 @@ impl Drop for Kill {
 struct Node {
     dir: tempfile::TempDir,
     http: PathBuf,
-    _procs: Vec<Kill>,
+    procs: Vec<Kill>,
 }
 
 fn wait_for(p: &Path) {
@@ -94,7 +94,7 @@ fn start() -> Option<Node> {
     Some(Node {
         dir,
         http,
-        _procs: vec![d, h],
+        procs: vec![d, h],
     })
 }
 
@@ -530,6 +530,26 @@ fn tokens_and_statuses() {
     assert_eq!(r.status, 413);
     assert_eq!(r.json()["error"], "org.sparewall.Httpd.TooLarge");
     assert_eq!(r.json()["parameters"], json!({}));
+}
+
+/// #667: logins the coordinator never checked don't count.
+#[test]
+fn an_outage_blocks_no_address() {
+    let Some(mut n) = start() else { return };
+    // The coordinator goes; httpd stays.
+    drop(n.procs.remove(0));
+    for _ in 0..8 {
+        let r = call(
+            &n,
+            "org.sparewall.Auth.Login",
+            &[
+                ("X-Sparewall-Request", "1"),
+                ("Forwarded", "for=192.0.2.7;proto=https"),
+            ],
+            json!({"user": "alice", "password": "not a password"}),
+        );
+        assert_eq!(r.status, 502, "{}", r.json());
+    }
 }
 
 /// #667: wrong passwords block the address they come from, not the user.
