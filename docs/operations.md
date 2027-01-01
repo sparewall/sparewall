@@ -1354,7 +1354,7 @@ Within 1.x, a metric keeps its name, its labels and its unit, and a release may 
 | `blocklist:<name>:<direction>` | A blocklist's drops |
 | `dns-intercept:<network>` | The rules that send DNS to the resolver the site chose |
 
-Of `sparewall_set_elements`, the `set` named after an object of yours is kept. Other rules and sets are Sparewall's own (`infra:…`, `service:…`, or one of these forms with more after it), and may change in any release.
+Of `sparewall_set_elements`, the `set` named after an object of yours is kept. Any other `rule` or `set` is Sparewall's own and may change in any release, also one that's built from your names: `infra:…`, `service:…`, `nat:…`, `vpn-…` and `default:input`, for example, or one of the forms above with more after it.
 
 ### What health verifies
 
@@ -1842,7 +1842,8 @@ no version, so they are compared as before, by digest only, and
 `--check` says so.
 
 **Major versions, one gate at a time.** Within a major version, a node can
-always go straight to the latest release. A new major version may need a
+always go straight to the latest release, and what works with one release
+works with the later ones ([what 1.x promises](design.md#what-1x-promises)). A new major version may need a
 check or a step that the last release before it carries, so its image
 says which release it upgrades from, in the label
 `org.sparewall.upgrade-from` (0.15.0 and later nodes read it):
@@ -1902,7 +1903,10 @@ downtime). In a pair the master runs it, whichever node you start it on:
 
 Started on the standby, the command shows the master's progress until the
 standby reboots; follow the rest with `sparewall status` or the master's
-journal. A failed gate before the handover stops the upgrade and the
+journal. The command exits 0 once a node is rebooting into the new image, or
+when there was nothing to do, 1 when the upgrade stopped, and 5 when it lost
+the connection before the end: the upgrade goes on without it, so see how it
+went on the nodes. A failed gate before the handover stops the upgrade and the
 master keeps the addresses. After the handover, a failure gives them back
 to the master. A downloaded image that was never applied is discarded at
 the next reboot. `bootc rollback` and a reboot return a node to its
@@ -2205,13 +2209,15 @@ stdout. Notes and warnings go to stderr, one that a list was cut short
 included. `events` always prints one JSON object per line; `logs` and
 `hits` with `--follow` do with either option. Commands that only have text, such as
 `ping`, `explain` and `upgrade` without `--check`, refuse `-o json` and
-`-o yaml`.
+`-o yaml`. The fields stay through 1.x, and a release may add more
+([what 1.x promises](design.md#what-1x-promises)).
 
 ## Exit codes
 
 0 ok, 1 error, 2 usage, 3 validation failed, 4 conflict, 5 unreachable
 (including a pair peer), 6 permission denied, 7 degraded (`sparewall
-health --strict`).
+health --strict`). A code keeps its meaning through 1.x, and a release may
+add one, so treat any but 0 that you don't know as an error.
 
 `sparewall health` exits 1 when the node has failed, and 0 when it is ok
 or degraded: keepalived's track script runs it, and a degraded node

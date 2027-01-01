@@ -1155,8 +1155,7 @@ pub async fn run_with<P: UpgradePeer>(
                 event(events, "done", "already running the newest image");
                 return Ok(());
             }
-            event(events, "reboot", "rebooting into the new image");
-            return blocking(host, |h| h.reboot_soon()).await;
+            return reboot(host, events).await;
         };
         // While this node still has its own WAN: once it hands over, its
         // traffic leaves through the peer, which may not reach out yet
@@ -1230,8 +1229,7 @@ pub async fn run_with<P: UpgradePeer>(
             format!("applying {downloaded}, downloaded earlier, on this node"),
         );
         blocking(host, |h| h.apply_downloaded()).await?;
-        event(events, "reboot", "rebooting into the new image");
-        blocking(host, |h| h.reboot_soon()).await
+        reboot(host, events).await
     }
     .await;
     if let Err(e) = &r {
@@ -1241,6 +1239,20 @@ pub async fn run_with<P: UpgradePeer>(
         }
     }
     r
+}
+
+/// Reboot into the staged image. The `reboot` step is the last one, so it's
+/// only sent once the reboot is on its way (#652): it starts seconds later
+/// (`HostOp::RebootSoon`), and the step gets out before it.
+async fn reboot(
+    host: &Arc<dyn UpgradeHost>,
+    events: &broadcast::Sender<Value>,
+) -> Result<(), String> {
+    blocking(host, |h| h.reboot_soon()).await.map_err(|e| {
+        format!("the reboot could not be started: {e}. The new image runs from the next reboot on")
+    })?;
+    event(events, "reboot", "rebooting into the new image");
+    Ok(())
 }
 
 /// Download this node's image, a few times before giving up: nothing has
@@ -2159,7 +2171,42 @@ mod tests {
             none,
         )
         .await;
-        assert_eq!(r, Err("systemd-run failed".into()));
+        assert!(r.unwrap_err().contains("systemd-run failed"));
+    }
+
+    /// #652: whoever follows a run stops at its last step, so there is one,
+    /// and `reboot` only when the reboot is on its way.
+    #[tokio::test]
+    async fn a_run_has_one_last_step() {
+        let last_steps = |host: FakeHost, p: Option<FakePeer>| async move {
+            let h: Arc<dyn UpgradeHost> = Arc::new(host);
+            let (tx, mut rx) = broadcast::channel(64);
+            let image = Image {
+                target: "reg/sw:next",
+                digest: None,
+            };
+            let local = || Local {
+                desired: "cfg".into(),
+                role: Some("MASTER".into()),
+            };
+            let _ = run_with(&h, p.as_ref(), &local, image, &tx, &FAST).await;
+            let mut last = vec![];
+            while let Ok(e) = rx.try_recv() {
+                if ends(&e) {
+                    last.push(e["step"].as_str().unwrap().to_string());
+                }
+            }
+            last
+        };
+        for pair in [false, true] {
+            let p = || pair.then(good_peer);
+            assert_eq!(last_steps(FakeHost::default(), p()).await, ["reboot"]);
+            let host = FakeHost {
+                reboot_fails: true,
+                ..Default::default()
+            };
+            assert_eq!(last_steps(host, p()).await, ["failed"], "pair: {pair}");
+        }
     }
 
     /// #439: a run that stopped after the peer upgraded: the peer already

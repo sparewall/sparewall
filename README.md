@@ -6,7 +6,8 @@ nftables and a small Rust coordinator.
 
 > **Status:** pre-release, under active development. Not ready for
 > production use. See [`docs/design.md`](docs/design.md) for the design and
-> the development milestones.
+> the development milestones, and for
+> [what will stay the same from 1.0 on](docs/design.md#what-1x-promises).
 
 ## What it is
 
