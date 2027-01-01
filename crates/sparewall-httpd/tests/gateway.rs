@@ -2,7 +2,7 @@
 //! adapter), over HTTP.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ impl Drop for Kill {
 
 struct Node {
     dir: tempfile::TempDir,
-    port: u16,
+    http: PathBuf,
     _procs: Vec<Kill>,
 }
 
@@ -38,14 +38,6 @@ fn wait_for(p: &Path) {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn start() -> Option<Node> {
@@ -76,10 +68,12 @@ fn start() -> Option<Node> {
         .unwrap();
     let d = Kill(d);
     wait_for(&dir.path().join("api.sock"));
-    let port = free_port();
+    // A socket of its own, where a port could go to another test or
+    // process before httpd listens on it.
+    let http = dir.path().join("http.sock");
     std::fs::create_dir(dir.path().join("ui")).unwrap();
     let h = Command::new(&me)
-        .args(["--listen", &format!("tcp:127.0.0.1:{port}")])
+        .args(["--listen", &format!("unix:{}", http.display())])
         .args([
             "--api-socket",
             dir.path().join("api.sock").to_str().unwrap(),
@@ -90,7 +84,7 @@ fn start() -> Option<Node> {
         .unwrap();
     let h = Kill(h);
     let t0 = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+    while UnixStream::connect(&http).is_err() {
         assert!(
             t0.elapsed() < Duration::from_secs(10),
             "httpd did not start"
@@ -99,7 +93,7 @@ fn start() -> Option<Node> {
     }
     Some(Node {
         dir,
-        port,
+        http,
         _procs: vec![d, h],
     })
 }
@@ -123,7 +117,7 @@ impl Reply {
 }
 
 fn request(n: &Node, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Reply {
-    let mut s = TcpStream::connect(("127.0.0.1", n.port)).unwrap();
+    let mut s = UnixStream::connect(&n.http).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: fw1\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -310,7 +304,7 @@ fn tokens_and_statuses() {
     assert_eq!(r.json()["parameters"], json!({}));
 
     // Subscribe streams JSON text sequence records.
-    let mut s = TcpStream::connect(("127.0.0.1", n.port)).unwrap();
+    let mut s = UnixStream::connect(&n.http).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     write!(
         s,
