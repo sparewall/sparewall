@@ -103,33 +103,76 @@ fn view_body(doc: &Document, v: &View, cache: &Path, max: usize) -> (String, usi
 /// Write each view's file, and remove those of views no longer wanted.
 /// Whether anything changed.
 fn sync_views(doc: Option<&Document>, cache: &Path, dir: &Path) -> (bool, Vec<String>) {
+    let write = |p: &Path, body: &str| {
+        sparewall_core::store::write_atomic(p, body.as_bytes()).map_err(|e| e.to_string())
+    };
+    sync_views_with(doc, cache, dir, filters::MAX_NAMES_IN_ALL, &write)
+}
+
+/// [`sync_views`], with at most `room` names in all the files together.
+/// The files that shrink are written first: one that can't be written
+/// keeps its old names, and those that grow then get that much less.
+fn sync_views_with(
+    doc: Option<&Document>,
+    cache: &Path,
+    dir: &Path,
+    mut room: usize,
+    write: &dyn Fn(&Path, &str) -> Result<(), String>,
+) -> (bool, Vec<String>) {
     let views = doc.map(filters::views).unwrap_or_default();
     let mut changed = false;
     let mut full = Vec::new();
     let mut keep = BTreeSet::new();
-    let mut room = filters::MAX_NAMES_IN_ALL;
+    // Names in files that couldn't be made smaller, past what they'd have.
+    let mut over = 0;
+    let mut put = |v: &View, p: &Path, body: &str, full: &mut Vec<String>| match write(p, body) {
+        Ok(()) => {
+            changed = true;
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, view = v.name, "cannot write a DNS filter's names");
+            full.push(format!("{}: cannot write its names: {e}", v.name));
+            false
+        }
+    };
+    let cut = |v: &View, kept: usize| {
+        format!(
+            "{}: its lists hold more names than a node takes, so some aren't blocked ({kept} are)",
+            v.name
+        )
+    };
+    let mut grow = Vec::new();
     for v in &views {
         let Some(doc) = doc else { break };
         let file = filters::view_file(&v.name);
-        let (body, kept, left_out) = view_body(doc, v, cache, room.min(filters::MAX_NAMES));
-        room -= kept;
-        if left_out {
-            full.push(format!(
-                "{}: its lists hold more names than a node takes, so some aren't blocked ({kept} are)",
-                v.name
-            ));
-        }
         let p = dir.join(&file);
         keep.insert(file);
-        if std::fs::read(&p).ok().as_deref() != Some(body.as_bytes()) {
-            match sparewall_core::store::write_atomic(&p, body.as_bytes()) {
-                Ok(()) => changed = true,
-                Err(e) => {
-                    tracing::warn!(error = %e, view = v.name, "cannot write a DNS filter's names");
-                    full.push(format!("{}: cannot write its names: {e}", v.name));
-                }
-            }
+        let (body, kept, left_out) = view_body(doc, v, cache, room.min(filters::MAX_NAMES));
+        room -= kept;
+        let old = std::fs::read_to_string(&p).ok();
+        let same = old.as_deref() == Some(body.as_str());
+        let had = old.map_or(0, |o| o.lines().count());
+        if !same && kept > had {
+            // Its body isn't held meanwhile: they may be large.
+            grow.push((doc, v, p, kept));
+            continue;
         }
+        if left_out {
+            full.push(cut(v, kept));
+        }
+        if !same && !put(v, &p, &body, &mut full) {
+            over += had - kept;
+        }
+    }
+    for (doc, v, p, planned) in grow {
+        let less = over.min(planned);
+        over -= less;
+        let (body, kept, left_out) = view_body(doc, v, cache, planned - less);
+        if left_out {
+            full.push(cut(v, kept));
+        }
+        put(v, &p, &body, &mut full);
     }
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -697,6 +740,52 @@ mod tests {
         let (body, kept, left_out) = view_body(&d, v, &tmp, 2);
         assert_eq!((kept, left_out), (2, true));
         assert!(!body.contains("c.example"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A file that can't be made smaller keeps its names, which the others
+    /// don't get then: no more in all than the limit, whatever fails.
+    #[test]
+    fn views_stay_within_their_limit_when_a_write_fails() {
+        let tmp = std::env::temp_dir().join(format!("sw-filters-room-{}", std::process::id()));
+        let (cache, dir) = (tmp.join("cache"), tmp.join("dns"));
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = doc(json!({
+            "a": {"networks": ["users"], "lists": ["https://l.example/a"]},
+            "b": {"networks": ["guests"], "lists": ["https://l.example/b"]},
+        }));
+        let list = |u: &str, n: usize| {
+            let names: String = (0..n).map(|i| format!("n{i}.example\n")).collect();
+            std::fs::write(cached(&cache, &format!("https://l.example/{u}")), names).unwrap();
+        };
+        let count = |v: &str| {
+            std::fs::read_to_string(dir.join(filters::view_file(v)))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let sync = |fail: &str| {
+            let write = |p: &Path, body: &str| {
+                if p.ends_with(filters::view_file(fail)) {
+                    return Err("no space left".to_string());
+                }
+                std::fs::write(p, body).map_err(|e| e.to_string())
+            };
+            sync_views_with(Some(&d), &cache, &dir, 6, &write)
+        };
+        list("a", 1);
+        list("b", 5);
+        assert_eq!(sync("-"), (true, vec![]));
+        assert_eq!((count("a"), count("b")), (1, 5));
+        // a grows, and b has to shrink, but can't.
+        list("a", 4);
+        let (_, full) = sync("b");
+        assert_eq!((count("a"), count("b")), (1, 5));
+        assert!(full.iter().any(|f| f.contains("no space left")), "{full:?}");
+        // Once it can, both get their share.
+        assert!(sync("-").0);
+        assert_eq!((count("a"), count("b")), (4, 2));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
