@@ -283,13 +283,22 @@ n=$(downs)
 vm 'sudo systemctl stop sparewalld.socket sparewalld.service'
 wait_down "$n"
 vm 'test ! -e /run/sparewall-console' || screen_fail "the stopped coordinator left its directory"
-# As a coordinator restarting in a loop changes the file: faster than the
-# default limits of a path unit and its service allow.
+# As a coordinator restarting in a loop changes the file. The changes are
+# 0.3 s apart so that each starts the service of its own (without the sleep
+# systemd folds them into a few starts, within its defaults). More than five
+# starts in this time is past a service's default limit, which would have
+# failed the service and the path unit with it.
+since=$(vm 'date +%s.%6N')
 vm "sudo sh -ec 'mkdir /run/sparewall-console
-    for i in \$(seq 12); do : >/run/sparewall-console/issue; rm /run/sparewall-console/issue; done'"
+    for i in \$(seq 12); do
+        : >/run/sparewall-console/issue; sleep 0.3
+        rm /run/sparewall-console/issue; sleep 0.3
+    done'"
 sleep 3
-[ "$(vm 'systemctl is-active sparewall-issue.path' || true)" = active ] \
-    || screen_fail "sparewall-issue.path did not survive twelve changes"
+path=$(vm 'systemctl is-active sparewall-issue.path' || true)
+starts=$(vm "sudo journalctl -u sparewall-issue.service --since @$since -o cat --no-pager | grep -c '^Finished'" || true)
+[ "$path" = active ] && [ "${starts:-0}" -gt 5 ] \
+    || screen_fail "twelve changes: $starts starts of sparewall-issue.service, path unit $path, service $(vm 'systemctl is-active sparewall-issue.service' || true)"
 vm 'sudo rmdir /run/sparewall-console'
 vm 'sudo systemctl start sparewalld.socket sparewalld.service'
 wait_back
