@@ -488,8 +488,9 @@ Where the implementation departs from, or settles open questions in,
   a global server with the domain `~.` before any link's and never falls
   back when it fails, so `sparewalld` makes the choice, in a file that a
   drop-in of resolved's links to, and reloads it. It asks Unbound for the
-  root zone's NS records: they're signed, so an answer means that Unbound
-  runs, reaches its servers, and that the clock is right. To change back
+  root zone's NS records, which are signed, so an answer means that the
+  clock is right, and for the registry's host, whose answer isn't cached
+  for long, so one means that Unbound reaches its servers. To change back
   it writes empty settings, since resolved keeps a domain that is only
   gone from its files.
 - **Kea pings an address before offering it** (its open-source

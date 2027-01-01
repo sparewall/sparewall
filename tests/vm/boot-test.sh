@@ -914,7 +914,7 @@ until_dns() { # own_dns|dhcp_dns, seconds, when
     local deadline=$((SECONDS + $2))
     until "$1"; do
         [ $SECONDS -lt $deadline ] \
-            || fail "not $1 $3: $(vm 'resolvectl dns; dig +time=3 +tries=1 . NS @127.0.0.1; date; sudo journalctl -b -u sparewalld --no-pager | tail -20' || true)"
+            || fail "not $1 $3: $(vm 'resolvectl dns; dig +time=3 +tries=1 ghcr.io @127.0.0.1; date; sudo journalctl -b -u sparewalld --no-pager | tail -20' || true)"
         sleep 2
     done
 }

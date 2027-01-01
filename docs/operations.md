@@ -648,7 +648,7 @@ dns:
 
 From 0.16.0 on, with `dns.enabled`, a node uses its own resolver for what it looks up itself: its updates, time servers, backup and log servers, and `sparewall lookup`. So it finds your `dns.records` and reservations, `dns.forwarders` and `dns.tls_forwarders` cover it too, and `sparewall lookup` answers what clients get. Before, it asked the DNS servers that DHCP gave it.
 
-- **When the resolver can't answer,** the node goes back to DHCP's servers within about 10 seconds, so it can still download the update that fixes it. That's when the resolver is stopped, can't reach the servers it asks, or finds no valid DNSSEC signature because the clock is wrong. It changes over again once the resolver can look up public names. The log says each change (`sparewall logs -u sparewalld -g lookups`).
+- **When the resolver can't answer,** the node goes back to DHCP's servers, so it can still download the update that fixes it. That takes about 10 seconds when the resolver is stopped. When it can't reach the servers it asks, or the clock is wrong, it takes two minutes or so, since it can still answer for a while from what it has looked up before. The node changes over again once its resolver can look up public names. The log says each change (`sparewall logs -u sparewalld -g lookups`).
 - **Without the Internet,** the resolver can't look up public names, so the node stays with DHCP's servers.
 - **DNS filters and interception** are for the networks' clients: they don't apply to the node.
 - **In a pair,** each node uses its own resolver, whichever holds the gateway addresses.
