@@ -735,8 +735,22 @@ impl<S: System> Coordinator<S> {
     pub fn validate(&mut self, value: Value) -> Result<Vec<Problem>, Error> {
         let (doc, warnings, rendered) = self.check(value)?;
         let active = self.rendered_for(self.active()?)?;
+        self.backup_schedule_check(&doc)?;
         self.dry_run(&doc, &rendered, Some(&active))?;
         Ok(warnings)
+    }
+
+    /// `backup.schedule` is a systemd calendar expression too (#596). Not
+    /// part of [`Self::dry_run`]: a node may run a document with a bad one
+    /// that an earlier release took, and a revert to it has to work.
+    fn backup_schedule_check(&mut self, doc: &Document) -> Result<(), Error> {
+        match doc.backup.as_ref().and_then(|b| b.schedule.as_deref()) {
+            Some(s) => self
+                .sys
+                .calendar_check(s)
+                .map_err(|e| Error::invalid_at("backup.schedule", e)),
+            None => Ok(()),
+        }
     }
 
     /// Check every artifact with its own checker: nft, and each provider
@@ -831,6 +845,7 @@ impl<S: System> Coordinator<S> {
                 staged: false,
             });
         }
+        self.backup_schedule_check(&doc)?;
         self.dry_run(&doc, &rendered, Some(&old_rendered))?;
 
         let mut summary: Vec<String> = opts.note.iter().cloned().chain(diff.clone()).collect();

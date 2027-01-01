@@ -1390,7 +1390,7 @@ may change:
 | `links` | Every interface that carries traffic exists and is up (failed otherwise, so VRRP moves the gateway addresses). A trunk shared by the sync VLAN and service networks counts as carrying traffic | Addresses, routes or bond membership on them |
 | `replication` | Every replication-only interface (the sync network, and a port carrying nothing else) exists and is up. Losing one is **degraded**, never failed: traffic still flows, so the gateway addresses stay where they are while the pair stops replicating | |
 | `services` | Every provider unit the generation needs (Kea, Unbound, keepalived, conntrackd, ulogd, journal-upload or rsyslog, Prometheus, Rosenpass) is active in systemd. A management service down (the web UI, Prometheus, Rosenpass) is degraded, not failed | That a daemon still runs the files installed for it; those passed the daemon's own config test before they were installed |
-| `pair`, `tls`, `backup` | Sync tunnel and peer state, certificate validity, the last backup | |
+| `pair`, `tls`, `backup` | Sync tunnel and peer state, certificate validity, and [backups](#backup-and-restore): the last one failed, or three in a row didn't come | |
 | `vrrp` | In a pair, there only when something is wrong: both nodes have been master, or neither has, for more than 30 seconds (for neither, at least four times `cluster.vrrp.advert_interval_cs`, since an election takes three). With two masters, both hold the gateway addresses, which means VRRP (IP protocol 112) isn't passing between them: look for a switch that filters it, or multicast. Degraded, never failed, and it holds back a scheduled upgrade. A held pair (`cluster.hold`) has no master on purpose | Roles while the peer doesn't answer over the sync tunnel |
 | `sync-pq` | In a pair (unless `cluster.sync_post_quantum` is false), the sync tunnel holds a post-quantum preshared key from Rosenpass, exchanged with the peer in the last 10 minutes; it says how long ago. Degraded, never failed: without a fresh key the tunnel keeps the last one, or WireGuard's own key exchange before the first ([pairing.md](pairing.md#the-sync-tunnels-post-quantum-key)) | |
 | `tunnels` | On the node that holds them (standalone, or the master), every site-to-site peer with a `keepalive`, and every VPN client, has had a handshake in the last three minutes. Degraded, never failed | Peers without a keepalive, whose idle tunnels have no handshakes |
@@ -1740,6 +1740,11 @@ sparewall set backup.enabled=true \
 sparewall backup                # a bundle now, sent to the repository
 sparewall backup --check-password        # try your copy (any context)
 ```
+
+**The schedule** is checked when you set it: a change with one that
+systemd can't read is refused. The `backup` check in health is degraded
+when the last backup failed, when its timer can't be set, or when three
+runs in a row didn't come (and 15 more minutes have passed).
 
 **Check the password before relying on the backups.** After setting it
 and writing a bundle, run `sparewall backup --check-password` and paste

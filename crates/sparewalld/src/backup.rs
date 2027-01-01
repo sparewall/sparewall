@@ -9,11 +9,12 @@
 //! recreated whenever the schedule changes and at every start.
 
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value;
 use sparewall_api::{BackupReply, FirewallError};
-use sparewall_core::backup::{PASSWORD_SECRET, Sources};
+use sparewall_core::backup::{Last, PASSWORD_SECRET, Sources};
 use sparewall_core::host::{BackupRepository, Restic, SystemdTimers, TimerSpec, Timers};
 use sparewall_core::{Check, Level};
 use tokio::sync::broadcast;
@@ -22,6 +23,7 @@ use crate::service::{Core, booted_image_digest, with_core, with_core_raw};
 
 const TIMER: &str = "sparewall-backup";
 const DEFAULT_SCHEDULE: &str = "hourly";
+const ROUND: Duration = Duration::from_secs(60);
 
 /// `KEY=value` lines (blank lines and `#` comments skipped, `export`
 /// allowed) as environment variables; `what` names them in errors, which
@@ -238,21 +240,129 @@ async fn finish(
     let _ = with_core_raw(core, events, move |c| {
         let last =
             sparewall_core::backup::record(c.store().root(), bundle.as_deref(), snapshot, error)?;
-        c.set_named_checks("backup", vec![check(&last)]);
+        let mut t = trouble();
+        t.missed &= last.error.is_some();
+        c.set_named_checks("backup", check(Some(&last), &t).into_iter().collect());
         Ok(())
     })
     .await;
 }
 
-fn check(last: &sparewall_core::backup::Last) -> Check {
-    match &last.error {
-        Some(e) => Check::new(
-            "backup",
+/// What is wrong with the schedule, as [`schedule_loop`] found it: one
+/// check has it and the last run, so that there's one `backup` in health
+/// and in the metrics.
+#[derive(Debug, Default)]
+struct Trouble {
+    /// The timer can't be set.
+    timer: Option<String>,
+    /// Runs that should have come didn't.
+    missed: bool,
+}
+
+static TROUBLE: Mutex<Trouble> = Mutex::new(Trouble {
+    timer: None,
+    missed: false,
+});
+
+fn trouble() -> std::sync::MutexGuard<'static, Trouble> {
+    TROUBLE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The `backup` check; none before the first run, if nothing's wrong.
+fn check(last: Option<&Last>, t: &Trouble) -> Option<Check> {
+    let (level, message) = if let Some(e) = &t.timer {
+        (Level::Degraded, format!("backup timer: {e}"))
+    } else if let Some(e) = last.and_then(|l| l.error.as_ref()) {
+        (Level::Degraded, format!("the last backup failed: {e}"))
+    } else if t.missed {
+        let since = match last {
+            Some(l) => format!("since {}", l.time),
+            None => "yet".into(),
+        };
+        (
             Level::Degraded,
-            format!("the last backup failed: {e}"),
-        ),
-        None => Check::new("backup", Level::Ok, format!("last backup {}", last.time)),
+            format!(
+                "no backup {since}, though {MISSED} or more were due: \
+                 see systemctl status sparewall-backup.timer"
+            ),
+        )
+    } else {
+        (Level::Ok, format!("last backup {}", last?.time))
+    };
+    Some(Check::new("backup", level, message))
+}
+
+/// How many runs in a row may be missed before health says so.
+const MISSED: usize = 3;
+/// For the timer's random delay (5 minutes) and the run itself. After a
+/// start too: the timer catches up on a run missed while the node was off.
+const GRACE: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
+
+/// Since when the schedule applies, kept beside the backup record: a run
+/// that came before says nothing about it, also after a restart.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Since {
+    schedule: String,
+    since: jiff::Timestamp,
+}
+
+impl Since {
+    /// The start of `schedule`: the stored one, or `now` for a new one,
+    /// backups turned on again, or a stored one in the future, as the
+    /// clock was set back. `None` turns backups off.
+    fn keep(root: &Path, schedule: Option<&str>, now: jiff::Timestamp) -> jiff::Timestamp {
+        let p = root.join("backups").join("schedule.json");
+        let Some(schedule) = schedule else {
+            let _ = std::fs::remove_file(&p);
+            return now;
+        };
+        let kept = std::fs::read(&p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Since>(&b).ok())
+            .filter(|s| s.schedule == schedule && s.since <= now);
+        if let Some(k) = kept {
+            return k.since;
+        }
+        let new = Since {
+            schedule: schedule.into(),
+            since: now,
+        };
+        let written = std::fs::create_dir_all(root.join("backups"))
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                sparewall_core::store::write_atomic(&p, &serde_json::to_vec(&new).expect("json"))
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = written {
+            tracing::warn!(error = %e, "cannot record the backup schedule's start");
+        }
+        now
     }
+}
+
+/// What runs are counted from: the last that worked, or the schedule's
+/// start if that's later. A run in the future was under a wrong clock.
+fn baseline(active: jiff::Timestamp, last: Option<&Last>, now: jiff::Timestamp) -> jiff::Timestamp {
+    last.and_then(|l| l.success.as_ref())
+        .and_then(|t| t.parse().ok())
+        .filter(|t| *t <= now)
+        .map_or(active, |t: jiff::Timestamp| t.max(active))
+}
+
+/// When backups count as missed: a while after the [`MISSED`]th time that
+/// `next` gives after `since`. `None` if the schedule ends before.
+fn due(
+    since: jiff::Timestamp,
+    next: impl Fn(jiff::Timestamp) -> Result<Option<jiff::Timestamp>, String>,
+) -> Result<Option<jiff::Timestamp>, String> {
+    let mut t = since;
+    for _ in 0..MISSED {
+        match next(t)? {
+            Some(n) => t = n,
+            None => return Ok(None),
+        }
+    }
+    Ok(t.checked_add(GRACE).ok())
 }
 
 /// Send a bundle, initialising the repository on first use; returns the
@@ -379,59 +489,87 @@ pub fn metrics(root: &Path) -> String {
     )
 }
 
-/// Keep the backup timer in line with `backup.schedule`.
+/// Keep the backup timer in line with `backup.schedule`, and watch that
+/// backups come.
 pub async fn schedule_loop(core: Core, events: broadcast::Sender<Value>) {
-    // Health reflects the last run from before a restart.
     let _ = with_core_raw(&core, &events, |c| {
-        if let Some(last) = sparewall_core::backup::read_last(c.store().root()) {
-            c.set_named_checks("backup", vec![check(&last)]);
-        }
         if let Some(r) = read_retention(c.store().root()) {
             c.set_named_checks(RETENTION_CHECK, vec![retention_check(&r)]);
         }
         Ok(())
     })
     .await;
+    let started = std::time::Instant::now();
     let mut current: Option<Option<String>> = None;
+    // What the time after which backups are missed was worked out from,
+    // and that time.
+    let mut deadline: Option<((String, jiff::Timestamp), Option<jiff::Timestamp>)> = None;
     loop {
-        let want = with_core_raw(&core, &events, |c| {
-            Ok(c.active_document()?
+        let found = with_core_raw(&core, &events, |c| {
+            let want = c
+                .active_document()?
                 .and_then(|d| d.backup)
                 .filter(|b| b.enabled)
-                .map(|b| b.schedule.unwrap_or_else(|| DEFAULT_SCHEDULE.into())))
+                .map(|b| b.schedule.unwrap_or_else(|| DEFAULT_SCHEDULE.into()));
+            let root = c.store().root();
+            let since = Since::keep(root, want.as_deref(), jiff::Timestamp::now());
+            Ok((want, since, sparewall_core::backup::read_last(root)))
         })
         .await;
-        if let Ok(want) = want
-            && current.as_ref() != Some(&want)
-        {
+        let Ok((want, active, last)) = found else {
+            tokio::time::sleep(ROUND).await;
+            continue;
+        };
+        if current.as_ref() != Some(&want) || trouble().timer.is_some() {
             let w = want.clone();
-            match tokio::task::spawn_blocking(move || set_timer(&SystemdTimers, w.as_deref())).await
-            {
-                Ok(Ok(())) => {
-                    tracing::info!(schedule = ?want, "backup timer");
-                    current = Some(want);
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "cannot set the backup timer");
-                    let _ = with_core_raw(&core, &events, move |c| {
-                        c.set_named_checks(
-                            "backup-timer",
-                            vec![Check::new(
-                                "backup",
-                                Level::Degraded,
-                                format!("backup timer: {e}"),
-                            )],
-                        );
-                        Ok(())
+            let set = tokio::task::spawn_blocking(move || set_timer(&SystemdTimers, w.as_deref()))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            let failed = set.err();
+            match &failed {
+                None => tracing::info!(schedule = ?want, "backup timer"),
+                // Tried again each round, and said once.
+                Some(e) if trouble().timer.as_ref() == Some(e) => {}
+                Some(e) => tracing::warn!(error = %e, "cannot set the backup timer"),
+            }
+            trouble().timer = failed;
+            current = Some(want.clone());
+        }
+        let missed = match &want {
+            Some(expr) => {
+                let since = baseline(active, last.as_ref(), jiff::Timestamp::now());
+                let key = (expr.clone(), since);
+                if deadline.as_ref().is_none_or(|(k, _)| *k != key) {
+                    let e = expr.clone();
+                    let at = tokio::task::spawn_blocking(move || {
+                        due(since, |t| crate::schedule::next_after(&e, t))
                     })
                     .await;
-                    // Do not retry a bad schedule every minute.
-                    current = Some(want);
+                    // Asked again next round if it couldn't be told.
+                    deadline = match at {
+                        Ok(Ok(at)) => Some((key, at)),
+                        _ => None,
+                    };
                 }
-                Err(_) => {}
+                let at = deadline.as_ref().and_then(|(_, at)| *at);
+                started.elapsed() > GRACE.unsigned_abs()
+                    && at.is_some_and(|at| at < jiff::Timestamp::now())
             }
-        }
-        tokio::time::sleep(Duration::from_secs(60)).await;
+            None => false,
+        };
+        let _ = with_core_raw(&core, &events, move |c| {
+            // Read again: a run may have ended meanwhile.
+            let last = sparewall_core::backup::read_last(c.store().root());
+            let mut t = trouble();
+            if missed && !t.missed {
+                tracing::warn!("no backup for {MISSED} runs or more");
+            }
+            t.missed = missed;
+            c.set_named_checks("backup", check(last.as_ref(), &t).into_iter().collect());
+            Ok(())
+        })
+        .await;
+        tokio::time::sleep(ROUND).await;
     }
 }
 
@@ -476,8 +614,6 @@ mod tests {
             assert!(!e.contains("c2VjcmV0") && e.contains("line "), "{e}");
         }
     }
-
-    use std::sync::Mutex;
 
     /// A repository whose operations fail as told; records the calls.
     #[derive(Default)]
@@ -622,13 +758,17 @@ mod tests {
         assert_eq!(send(&r, b, "fw1"), Err("restic backup: timeout".into()));
 
         // A failed run is reported in health as degraded, naming the error.
-        let c = check(&sparewall_core::backup::Last {
-            time: "t".into(),
-            bundle: None,
-            snapshot: None,
-            error: Some("restic backup: timeout".into()),
-            success: None,
-        });
+        let c = check(
+            Some(&sparewall_core::backup::Last {
+                time: "t".into(),
+                bundle: None,
+                snapshot: None,
+                error: Some("restic backup: timeout".into()),
+                success: None,
+            }),
+            &Trouble::default(),
+        )
+        .unwrap();
         assert_eq!(c.level, Level::Degraded);
         assert!(
             c.message.contains("restic backup: timeout"),
@@ -658,6 +798,107 @@ mod tests {
             ));
             self.fail.clone().map_or(Ok(()), Err)
         }
+    }
+
+    /// One check has the last run and the schedule's trouble (#596).
+    #[test]
+    fn the_check_says_what_is_wrong() {
+        let last = |error: Option<&str>| Last {
+            time: "2026-12-31T01:00:00Z".into(),
+            bundle: None,
+            snapshot: None,
+            error: error.map(String::from),
+            success: None,
+        };
+        let t = |timer: Option<&str>, missed| Trouble {
+            timer: timer.map(String::from),
+            missed,
+        };
+        let said = |l: Option<&Last>, t: &Trouble| check(l, t).map(|c| (c.level, c.message));
+        assert_eq!(said(None, &t(None, false)), None);
+        let (level, m) = said(Some(&last(None)), &t(None, false)).unwrap();
+        assert_eq!(
+            (level, m.as_str()),
+            (Level::Ok, "last backup 2026-12-31T01:00:00Z")
+        );
+        for (l, t, want) in [
+            (
+                Some(last(None)),
+                t(Some("denied"), false),
+                "backup timer: denied",
+            ),
+            (
+                Some(last(Some("no route"))),
+                t(None, true),
+                "failed: no route",
+            ),
+            (
+                Some(last(None)),
+                t(None, true),
+                "since 2026-12-31T01:00:00Z",
+            ),
+            (None, t(None, true), "no backup yet"),
+        ] {
+            let (level, m) = said(l.as_ref(), &t).unwrap();
+            assert_eq!(level, Level::Degraded);
+            assert!(m.contains(want), "{m}");
+        }
+    }
+
+    #[test]
+    fn runs_are_counted_from_the_schedules_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let t = |h: &str| -> jiff::Timestamp { format!("2026-12-31T{h}:00Z").parse().unwrap() };
+        let last = |h: &str| Last {
+            time: t(h).to_string(),
+            bundle: None,
+            snapshot: None,
+            error: None,
+            success: Some(t(h).to_string()),
+        };
+        let keep = |s, h| Since::keep(root, s, t(h));
+        assert_eq!(keep(Some("weekly"), "01:00"), t("01:00"));
+        assert_eq!(keep(Some("weekly"), "02:00"), t("01:00"), "kept");
+        // Changed, then read again as after a restart: the old success
+        // doesn't make the new schedule's runs missed.
+        assert_eq!(keep(Some("hourly"), "03:00"), t("03:00"));
+        let active = keep(Some("hourly"), "03:20");
+        assert_eq!(
+            baseline(active, Some(&last("00:10")), t("03:20")),
+            t("03:00")
+        );
+        assert_eq!(
+            baseline(active, Some(&last("03:10")), t("03:20")),
+            t("03:10")
+        );
+        assert_eq!(baseline(active, None, t("03:20")), t("03:00"));
+        // Turned off and on again.
+        keep(None, "04:00");
+        assert_eq!(keep(Some("hourly"), "05:00"), t("05:00"));
+        // The clock was set back: neither counts any more.
+        let active = keep(Some("hourly"), "02:00");
+        assert_eq!(active, t("02:00"));
+        assert_eq!(
+            baseline(active, Some(&last("05:30")), t("02:30")),
+            t("02:00")
+        );
+    }
+
+    /// Missed after the third run that didn't come, whatever the schedule.
+    #[test]
+    fn backups_are_missed_after_three_runs() {
+        let since: jiff::Timestamp = "2026-12-31T01:20:00Z".parse().unwrap();
+        let hourly = |t: jiff::Timestamp| {
+            let s = t.as_second();
+            Ok(Some(
+                jiff::Timestamp::from_second(s - s % 3600 + 3600).unwrap(),
+            ))
+        };
+        let at: jiff::Timestamp = "2026-12-31T04:15:00Z".parse().unwrap();
+        assert_eq!(due(since, hourly), Ok(Some(at)));
+        assert_eq!(due(since, |_| Ok(None)), Ok(None));
+        assert_eq!(due(since, |_| Err("no".into())), Err("no".into()));
     }
 
     /// The timer is replaced, removed when backups are off, and a bad

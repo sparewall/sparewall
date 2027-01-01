@@ -204,6 +204,40 @@ fn a_window_systemd_rejects_is_refused() {
     assert_eq!(t.c.apply(v, &opts(1, None)).unwrap().generation.id, 2);
 }
 
+/// So is the backup schedule (#596), but a node that already runs a
+/// document with a bad one can go back to it.
+#[test]
+fn a_backup_schedule_systemd_rejects_is_refused() {
+    let mut t = setup();
+    t.c.apply(example(), &opts(0, None)).unwrap();
+    let mut v = example();
+    v["backup"] = json!({"enabled": true, "schedule": "bogus tuesdays"});
+    for e in [
+        t.c.apply(v.clone(), &opts(1, None)).err(),
+        t.c.validate(v).err(),
+    ] {
+        let Some(Error::Validation(e)) = e else {
+            panic!("expected a validation error, got {e:?}")
+        };
+        assert!(
+            e.iter().any(|m| m
+                .to_string()
+                .starts_with("backup.schedule: Failed to parse")),
+            "{e:?}"
+        );
+    }
+    assert_eq!(t.c.state().unwrap().active, 1);
+    let mut v = example();
+    v["backup"] = json!({"enabled": true, "schedule": "hourly"});
+    t.c.apply(v.clone(), &opts(1, None)).unwrap();
+    v["policy"]["wan->self"]["action"] = json!("reject");
+    v["backup"]["schedule"] = json!("daily");
+    t.c.apply(v, &opts(2, Some(60))).unwrap();
+    t.c.system().refuse_calendars = true;
+    t.c.rollback(None, "test").unwrap();
+    assert_eq!(t.c.state().unwrap().active, 2);
+}
+
 #[test]
 fn stale_base_conflicts() {
     let mut t = setup();
