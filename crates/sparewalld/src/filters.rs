@@ -9,6 +9,7 @@
 //! are simply not blocked, and DNS never waits for a list.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -19,7 +20,7 @@ use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sparewall_config::Document;
-use sparewall_config::filters::{self, MAX_LIST_BYTES, View};
+use sparewall_config::filters::{self, MAX_LIST_BYTES, Names, View};
 use sparewall_core::{Check, Level};
 use tokio::sync::broadcast;
 
@@ -60,31 +61,43 @@ fn lists(doc: &Document) -> BTreeMap<String, u64> {
     out
 }
 
-/// A view's file: its blocked names as Unbound zones, and how many were
-/// left out past [`filters::MAX_NAMES`].
-fn view_body(doc: &Document, v: &View, cache: &Path) -> (String, usize) {
+/// The names in a list's saved copy, read a line at a time: it may be from
+/// before the limit on what is kept (#685).
+fn saved(p: &Path) -> impl Iterator<Item = String> {
+    std::fs::File::open(p)
+        .into_iter()
+        .flat_map(|f| std::io::BufReader::new(f).lines().map_while(Result::ok))
+        .filter(|l| !l.trim().is_empty())
+}
+
+/// A view's file: its blocked names as Unbound zones, at most `max`, with
+/// how many those are, and whether any were left out.
+fn view_body(doc: &Document, v: &View, cache: &Path, max: usize) -> (String, usize, bool) {
     let Some(d) = &doc.dns else {
-        return (String::new(), 0);
+        return (String::new(), 0, false);
     };
-    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut names = Names::of_view();
     let mut allow: Vec<String> = Vec::new();
-    for f in v.filters.iter().filter_map(|f| d.filters.get(f)) {
-        names.extend(f.block.iter().map(|n| filters::normalize(n)));
+    let of = || v.filters.iter().filter_map(|f| d.filters.get(f));
+    // The document's own names first: a list can't crowd them out.
+    for f in of() {
+        f.block
+            .iter()
+            .for_each(|n| names.add(&filters::normalize(n)));
         allow.extend(f.allow.iter().cloned());
-        for u in &f.lists {
-            if let Ok(text) = std::fs::read_to_string(cached(cache, u)) {
-                names.extend(text.lines().filter(|l| !l.is_empty()).map(str::to_string));
-            }
-        }
     }
-    let (kept, dropped) = filters::compact(names.iter().map(String::as_str), &allow);
-    let mut body = String::with_capacity(kept.len() * 48);
-    for n in kept {
+    for u in of().flat_map(|f| &f.lists) {
+        saved(&cached(cache, u)).for_each(|n| names.add(&n));
+    }
+    let left_out = names.left_out > 0;
+    let (kept, dropped) = filters::compact(&mut names, &allow, max);
+    let mut body = String::with_capacity(kept.iter().map(|n| n.len() + 36).sum());
+    for n in &kept {
         body.push_str("    local-zone: \"");
-        body.push_str(&n);
+        body.push_str(n);
         body.push_str(".\" always_nxdomain\n");
     }
-    (body, dropped)
+    (body, kept.len(), left_out || dropped > 0)
 }
 
 /// Write each view's file, and remove those of views no longer wanted.
@@ -94,15 +107,16 @@ fn sync_views(doc: Option<&Document>, cache: &Path, dir: &Path) -> (bool, Vec<St
     let mut changed = false;
     let mut full = Vec::new();
     let mut keep = BTreeSet::new();
+    let mut room = filters::MAX_NAMES_IN_ALL;
     for v in &views {
         let Some(doc) = doc else { break };
         let file = filters::view_file(&v.name);
-        let (body, dropped) = view_body(doc, v, cache);
-        if dropped > 0 {
+        let (body, kept, left_out) = view_body(doc, v, cache, room.min(filters::MAX_NAMES));
+        room -= kept;
+        if left_out {
             full.push(format!(
-                "{}: {dropped} names left out past {}",
-                v.name,
-                filters::MAX_NAMES
+                "{}: its lists hold more names than a node takes, so some aren't blocked ({kept} are)",
+                v.name
             ));
         }
         let p = dir.join(&file);
@@ -445,11 +459,16 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
             }
             // A body that isn't a list, and a copy that can't be kept, count
             // as failed fetches: back off (#446, #447).
-            let had = std::fs::read_to_string(&p)
-                .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
-                .unwrap_or(0);
+            let had = saved(&p).count();
             let got = fetch(u).await.and_then(|text| {
                 let names = filters::parse_list(&text);
+                if names.left_out > 0 {
+                    tracing::warn!(
+                        list = u,
+                        kept = names.len(),
+                        "a DNS filter list holds more names than a node takes: kept the first"
+                    );
+                }
                 let lines = text
                     .lines()
                     .filter(|l| {
@@ -468,8 +487,12 @@ pub async fn filter_loop(core: Core, events: broadcast::Sender<Value>, state: Pa
                         "the list came back empty after {had} names; kept the last copy (taken if it is empty again)"
                     )));
                 }
-                let mut body = names.join("\n");
-                body.push('\n');
+                drop(text);
+                let mut body = String::new();
+                for n in names.iter() {
+                    body.push_str(n);
+                    body.push('\n');
+                }
                 sparewall_core::store::write_atomic(&p, body.as_bytes())
                     .map(|()| names.len())
                     .map_err(|e| FetchError::other(format!("cannot keep the copy: {e}")))
@@ -646,6 +669,34 @@ mod tests {
         // No filters: every view's file goes.
         assert!(sync_views(None, &cache, &dir).0);
         assert!(!dir.join(".filter-ads.conf").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Two lists that are only too long together, and the document's own
+    /// names among them.
+    #[test]
+    fn a_view_is_cut_at_its_limit() {
+        let tmp = std::env::temp_dir().join(format!("sw-filters-max-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let d = doc(json!({
+            "ads": {"networks": ["users"], "lists": ["https://l.example/a", "https://l.example/b"]},
+        }));
+        std::fs::write(
+            cached(&tmp, "https://l.example/a"),
+            "a.example\nb.example\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cached(&tmp, "https://l.example/b"),
+            "b.example\n\nc.example\n",
+        )
+        .unwrap();
+        let v = &filters::views(&d)[0];
+        let (_, kept, left_out) = view_body(&d, v, &tmp, 3);
+        assert_eq!((kept, left_out), (3, false));
+        let (body, kept, left_out) = view_body(&d, v, &tmp, 2);
+        assert_eq!((kept, left_out), (2, true));
+        assert!(!body.contains("c.example"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
