@@ -417,10 +417,13 @@ pub trait UpgradeHost: Send + Sync {
     fn download(&self, image: &str) -> Result<Option<String>, String>;
     /// Queue what [`Self::download`] staged for the next boot, without the
     /// network.
-    /// Reboot in a few seconds, after the caller's reply has gone out.
     fn apply_downloaded(&self) -> Result<(), String>;
+    /// Remove what [`Self::download`] staged, if it's still `image`
+    /// (`reference@digest`).
+    fn discard(&self, image: &str) -> Result<(), String>;
     /// The booted image as `reference@digest`, if bootc says.
     fn booted(&self) -> Option<String>;
+    /// Reboot in a few seconds, after the caller's reply has gone out.
     fn reboot_soon(&self) -> Result<(), String>;
     /// Queue keepalived's stop without waiting for the job.
     fn stop_keepalived(&self) -> Result<(), String>;
@@ -533,6 +536,18 @@ impl UpgradeHost for HostUpgrade {
 
     fn apply_downloaded(&self) -> Result<(), String> {
         host(HostOp::BootcApplyDownloaded).map(|_| ())
+    }
+
+    fn discard(&self, image: &str) -> Result<(), String> {
+        let st = bootc_status().ok_or("cannot read bootc status")?;
+        // Only that one: with nothing staged, the first deployment is
+        // another.
+        match st["status"]["staged"]["image"]["imageDigest"].as_str() {
+            Some(d) if image.rsplit_once('@').is_some_and(|(_, i)| i == d) => {
+                host(HostOp::UndeployStaged).map(|_| ())
+            }
+            _ => Ok(()),
+        }
     }
 
     fn booted(&self) -> Option<String> {

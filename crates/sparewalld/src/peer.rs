@@ -403,7 +403,13 @@ impl PeerInterface {
         // The master asked first (#530), but a node that isn't ready
         // checks for itself: one that deploys an image requiring fs-verity
         // doesn't boot. A ready node, the common case, asks no registry.
-        let me = image.clone();
+        // By the digest the master named: what the tag says proves nothing
+        // (#686).
+        let me = match &digest {
+            Some(d) => crate::upgrade::at_digest(&image, d),
+            None => image.clone(),
+        };
+        let named = digest.is_some();
         let refusal = tokio::task::spawn_blocking(move || {
             let own = crate::verity::local().map(|s| crate::verity::name(s.state));
             if crate::upgrade::unready("this node", own).is_none() {
@@ -412,7 +418,12 @@ impl PeerInterface {
             } else {
                 // Not ready: refused only if the image requires fs-verity.
                 let remote = crate::upgrade::inspect(&me);
-                crate::upgrade::verity_refusal(&me, &remote, &[("this node", own)])
+                match &remote {
+                    Err(e) if named => Some(format!(
+                        "cannot read whether {me} requires fs-verity, which this node isn't ready for: {e}"
+                    )),
+                    _ => crate::upgrade::verity_refusal(&me, &remote, &[("this node", own)]),
+                }
             }
         })
         .await
@@ -426,11 +437,15 @@ impl PeerInterface {
             if digest.is_none() {
                 return HostUpgrade.stage(&image);
             }
-            // Only downloaded until it's known to be the one: the next
-            // reboot discards any other.
+            // Only downloaded until it's known to be the one.
             let got = HostUpgrade.download(&image)?;
             if let Some(got) = &got {
-                crate::upgrade::as_checked(got, digest.as_deref())?;
+                if let Err(e) = crate::upgrade::as_checked(got, digest.as_deref()) {
+                    if let Err(e) = HostUpgrade.discard(got) {
+                        tracing::warn!(error = %e, "cannot remove the image that was downloaded");
+                    }
+                    return Err(e);
+                }
                 HostUpgrade.apply_downloaded()?;
             }
             Ok(got)

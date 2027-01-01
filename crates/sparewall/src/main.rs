@@ -546,7 +546,8 @@ enum Cmd {
         /// Only report whether a newer image is available.
         #[arg(long)]
         check: bool,
-        /// Move to an older release than this node's. It may not read the
+        /// Move to an older release than a node runs, or to an image that
+        /// doesn't say its version. An older release may not read the
         /// configuration: roll that back to a generation it reads first.
         #[arg(long)]
         allow_downgrade: bool,
