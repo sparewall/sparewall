@@ -371,10 +371,10 @@ enum Cmd {
         #[arg(short, long)]
         priority: Option<String>,
         /// From this time on (`-1h`, `today`, `2026-11-15 10:00`).
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         since: Option<String>,
         /// Up to this time.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         until: Option<String>,
         /// Only entries whose message holds this text, in any case.
         #[arg(short, long)]
@@ -406,10 +406,10 @@ enum Cmd {
         #[arg(short, long)]
         port: Option<i64>,
         /// From this time on (`-1h`, `today`, `2026-11-15 10:00`).
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         since: Option<String>,
         /// Up to this time.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         until: Option<String>,
         /// How many of the newest hits (default 100, at most 1000).
         #[arg(short = 'n', long)]
@@ -1501,7 +1501,13 @@ fn generation_line(g: &Generation) -> String {
             .next()
             .unwrap_or(&g.applied)
             .replace('T', " "),
-        if g.confirmed { "confirmed" } else { "pending" },
+        if g.reverted == Some(true) {
+            "reverted"
+        } else if g.confirmed {
+            "confirmed"
+        } else {
+            "pending"
+        },
         g.author
     )
 }
@@ -3442,6 +3448,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(printed, [4, 5]);
+    }
+
+    /// The examples in docs/operations.md, as they are (#657).
+    #[test]
+    fn times_can_start_with_a_hyphen() {
+        for args in [
+            "logs -u kea -u unbound -p warning --since -1h",
+            "hits -r users->self:ssh --since -1d",
+            "logs --since -2h --until -1h -n 5",
+            "hits --since -2h --until=-1h -f",
+        ] {
+            let c = Cli::try_parse_from(["sparewall"].into_iter().chain(args.split(' ')));
+            let (since, until) = match c.map(|c| c.cmd) {
+                Ok(
+                    super::Cmd::Logs { since, until, .. } | super::Cmd::Hits { since, until, .. },
+                ) => (since, until),
+                Ok(_) => panic!("{args}: another command"),
+                Err(e) => panic!("{args}: {e}"),
+            };
+            assert!(since.unwrap().starts_with('-'), "{args}");
+            assert!(until.is_none_or(|u| u == "-1h"), "{args}");
+        }
+    }
+
+    #[test]
+    fn a_generation_says_what_became_of_it() {
+        let line = |confirmed, reverted| {
+            super::generation_line(&super::Generation {
+                id: 7,
+                hash: "abc".into(),
+                base: Some(6),
+                schema: 1,
+                author: "admin".into(),
+                applied: "2026-12-31T10:00:00Z".into(),
+                confirmed,
+                reverted,
+                summary: vec![],
+            })
+        };
+        assert!(line(true, Some(false)).contains(" confirmed "));
+        assert!(line(false, Some(false)).contains(" pending "));
+        assert!(line(false, Some(true)).contains(" reverted "));
+        // An older node doesn't say.
+        assert!(line(false, None).contains(" pending "));
     }
 
     /// #652: only an upgrade that is known to have worked exits 0.

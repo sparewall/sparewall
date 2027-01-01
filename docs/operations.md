@@ -44,6 +44,10 @@ changes nothing and says `NotPending`. The web UI's "Revert now" and
 answering no to the CLI's "Keep it?" do that. Releases up to 0.14.2 ignore
 `pending`, and may go back a generation instead.
 
+A change that was discarded, or that nobody confirmed in time, stays in the
+history as `reverted`. One reverted before 0.16.0 may still show as
+`pending` there, or as `confirmed`.
+
 ### A generation the node cannot read
 
 If the coordinator cannot read the active generation's document at boot,

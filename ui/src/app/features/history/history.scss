@@ -55,3 +55,9 @@ table {
   gap: 4px;
   justify-content: flex-end;
 }
+
+.state {
+  margin-left: 4px;
+  font-size: 0.85em;
+  color: var(--mat-sys-on-surface-variant);
+}
