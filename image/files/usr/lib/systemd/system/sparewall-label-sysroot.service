@@ -4,12 +4,13 @@ Documentation=https://github.com/sparewall/sparewall
 # A disk built by bootc-image-builder on an SELinux-enforcing host leaves
 # ostree's metadata unlabelled, and the coordinator's restorecon is
 # denied searching it (#152). A no-op once it is labelled; it fixes such
-# a disk on its first boot and an older node after an upgrade, and later
-# boots of a deployment it found clean skip the walk (its stamp in
-# /var/lib/sparewall, #172). Before sparewall-early, which runs
+# a disk on its first boot and an older node after an upgrade, and once
+# it found the disk clean later boots skip the walk (its stamp in
+# /var/lib/sparewall, #172, #599). Before sparewall-early, which runs
 # restorecon too.
 DefaultDependencies=no
 RequiresMountsFor=/sysroot /var/lib/sparewall
+After=systemd-udevd-kernel.socket
 Before=sparewall-early.service sparewalld.service sysinit.target shutdown.target
 Conflicts=shutdown.target
 
@@ -19,6 +20,12 @@ RemainAfterExit=yes
 # A mount namespace of its own, where the script remounts /sysroot
 # read-write without changing the system's mount.
 PrivateMounts=yes
+# The walk can take minutes on a slow disk, and systemd-udev-trigger waits
+# for it, by way of sparewall-early, which names the ports. Ask for the
+# devices that units wait for now, or /boot's times out and the node
+# stops in emergency mode (#599). Not for everything: that would load the
+# ports' drivers before their names are there.
+ExecStartPre=-/usr/bin/udevadm trigger --action=add --subsystem-match=block --subsystem-match=tty --subsystem-match=tpmrm
 ExecStart=/usr/libexec/sparewall/label-sysroot
 
 [Install]
