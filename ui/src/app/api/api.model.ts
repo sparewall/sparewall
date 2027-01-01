@@ -1499,11 +1499,13 @@ export interface Schemas {
     "applied": string;
     "author": string;
     "base"?: number | null;
-    /** False while it waits for `Confirm`. */
+    /** False while it waits for `Confirm`, and once it was reverted. */
     "confirmed": boolean;
     /** SHA-256 of the canonical document (empty for bootstrap). */
     "hash": string;
     "id": number;
+    /** Whether it ran but wasn't kept: discarded, or not confirmed in time. Releases before 0.16.0 don't say. */
+    "reverted"?: boolean | null;
     "schema": number;
     /** One line per changed path. */
     "summary": Array<string>;
@@ -1944,6 +1946,8 @@ export interface Calls {
       "limit"?: number | null;
     };
     reply: {
+      /** The generation the node runs, 0 for bootstrap. Releases before 0.16.0 don't say. */
+      "active"?: number | null;
       "generations": Array<Schemas["org.sparewall.Firewall.Generation"]>;
     };
     role: "viewer";
