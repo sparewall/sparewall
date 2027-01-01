@@ -1189,6 +1189,80 @@ fn pair_node(name: &str) -> T {
     T { _dir: dir, c }
 }
 
+/// Issue #663: with a confirm window, only this node would run a change
+/// after which neither hears the other's adverts.
+#[test]
+fn a_change_that_splits_vrrp_takes_no_window() {
+    let mut t = pair_node("fw1");
+    t.c.apply(pair_example(), &opts(0, None)).unwrap();
+    let shared: Vec<String> = pair_example()["networks"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, n)| n["vip"].is_string())
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert!(shared.len() > 1, "{shared:?}");
+    let vrids = |names: &[String]| {
+        let mut v = pair_example();
+        for (i, n) in names.iter().enumerate() {
+            v["networks"][n]["vrid"] = json!(201 + i);
+        }
+        v
+    };
+    let mut unicast = pair_example();
+    unicast["cluster"]["vrrp"]["unicast"] = json!(true);
+    for v in [unicast.clone(), vrids(&shared)] {
+        let e = t.c.apply(v.clone(), &opts(1, Some(60))).unwrap_err();
+        assert!(e.to_string().contains("confirm window"), "{e}");
+        assert_eq!(t.c.active().unwrap(), 1);
+        // The review says so first.
+        let dry = ApplyOptions {
+            dry_run: true,
+            ..opts(1, None)
+        };
+        let r = t.c.apply(v, &dry).unwrap();
+        assert!(
+            r.warnings.iter().any(|w| w.contains("without a confirm")),
+            "{:?}",
+            r.warnings
+        );
+    }
+    // One network keeps its VRID, and holds the rest.
+    t.c.apply(vrids(&shared[1..]), &opts(1, Some(60))).unwrap();
+    // On top of that: against what the peer runs, not what waits here.
+    let e = t.c.apply(vrids(&shared), &opts(2, Some(60))).unwrap_err();
+    assert!(e.to_string().contains("confirm window"), "{e}");
+    t.c.rollback(None, "admin").unwrap();
+    // Every shared network elsewhere: a window is still worth having.
+    // So is one with other node addresses, which adverts are taken from.
+    let mut vlans = pair_example();
+    let mut swapped = pair_example();
+    for (i, n) in shared.iter().enumerate() {
+        vlans["networks"][n]["vlan"] = json!(3001 + i);
+        let a = swapped["networks"][n]["addresses"].as_object_mut().unwrap();
+        let (one, two) = (a["fw1"].clone(), a["fw2"].clone());
+        a.insert("fw1".into(), two);
+        a.insert("fw2".into(), one);
+    }
+    let warned = |r: &sparewall_core::ApplyResult| {
+        r.warnings.iter().any(|w| w.contains("neither node hears"))
+    };
+    for v in [vlans, swapped.clone()] {
+        let r = t.c.apply(v, &opts(1, Some(60))).unwrap();
+        assert!(warned(&r), "{:?}", r.warnings);
+        t.c.rollback(None, "admin").unwrap();
+    }
+    // Not when one network keeps them.
+    let first = &shared[0];
+    swapped["networks"][first] = pair_example()["networks"][first].clone();
+    let r = t.c.apply(swapped, &opts(1, Some(60))).unwrap();
+    assert!(!warned(&r), "{:?}", r.warnings);
+    t.c.rollback(None, "admin").unwrap();
+    // Without a window it goes through, and to the peer at once.
+    t.c.apply(unicast, &opts(1, None)).unwrap();
+}
+
 #[test]
 fn pair_push_conflict_and_sync_from() {
     use sparewall_core::pair::{SyncState, push_plan, sync_state};

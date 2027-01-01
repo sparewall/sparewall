@@ -23,6 +23,14 @@ Over SSH, changes get a 120-second confirm window by default; set
 `--confirm 0` to apply without one, or `--no-prompt` to confirm later with
 `sparewall confirm`.
 
+In a pair, the peer gets a change once it's confirmed. A change to
+`cluster.vrrp.unicast`, or to the `vrid` of every network, can't wait for
+that: until the peer runs it too, neither node hears the other, and both
+hold the gateway addresses. The node refuses a confirm window for it, so
+apply it with `--confirm 0`. Moving every shared network to another port or VLAN,
+or giving the nodes other addresses on all of them, has the same effect;
+that gets a warning.
+
 ## Generations
 
 ```shell
