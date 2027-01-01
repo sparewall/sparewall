@@ -1406,6 +1406,10 @@ impl System for Linux {
             .map(|s| s.trim().to_string())
     }
 
+    fn service_reload(&mut self, unit: &str) -> Result<(), Error> {
+        systemctl(&["reload", unit]).map(|_| ())
+    }
+
     fn unit_states(&mut self, units: &[String]) -> BTreeMap<String, String> {
         units
             .iter()

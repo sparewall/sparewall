@@ -33,7 +33,8 @@ pair_taps() {
         sudo bridge vlan del dev "$t" vid 1
         case $t in
         *s) sudo bridge vlan add dev "$t" vid 4000 ;;
-        *) for v in 10 20 30; do sudo bridge vlan add dev "$t" vid $v; done ;;
+        # 40: the network pair-test.sh adds to the running pair.
+        *) for v in 10 20 30 40; do sudo bridge vlan add dev "$t" vid $v; done ;;
         esac
     done
     [ -f id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -f id_ed25519

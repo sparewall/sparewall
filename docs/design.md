@@ -453,6 +453,8 @@ networkd treats addresses it did not configure as foreign and drops foreign conf
 - Changes are applied with a per-link reconfigure over Varlink, never by restarting networkd.
 - keepalived 2.x re-adds addresses it sees removed, so a mistake costs a blip rather than an outage.
 
+keepalived does not always re-add a route. Up to at least 2.4.3, a reload that adds an instance to the sync group, as adding a network does, takes the whole group out of MASTER for one master-down interval, and the IPv6 default route of a static block does not come back: keepalived still counts it as set. A reload with nothing changed makes keepalived put it back and moves no address, so the master's coordinator does that once the route has been missing for longer than a failover takes, and then less and less often while it stays missing.
+
 ### IPv6
 
 IPv6 is in the schema from revision 5 (#211), and rendered by 0.6.0 (#212 to #216). A network without `ipv6` has link-local IPv6 addresses only, as before.

@@ -68,6 +68,10 @@ pub trait System: Send {
     /// files changed, and stop the provider services it does not need.
     fn services_apply(&mut self, meta: &Meta, changed: &[Subsystem]) -> Result<(), Error>;
 
+    /// Reload one unit whose files have not changed, for a daemon that
+    /// needs telling to look at the kernel's state again.
+    fn service_reload(&mut self, unit: &str) -> Result<(), Error>;
+
     /// `systemctl is-active` state of each unit, or [`CLOCK_WAIT`].
     fn unit_states(&mut self, units: &[String]) -> BTreeMap<String, String>;
 
@@ -359,6 +363,11 @@ impl System for Fake {
         }
     }
 
+    fn service_reload(&mut self, unit: &str) -> Result<(), Error> {
+        self.log.push(format!("reload {unit}"));
+        Ok(())
+    }
+
     fn unit_states(&mut self, units: &[String]) -> BTreeMap<String, String> {
         units
             .iter()
@@ -536,6 +545,9 @@ impl System for Box<dyn System> {
     }
     fn services_apply(&mut self, meta: &Meta, changed: &[Subsystem]) -> Result<(), Error> {
         (**self).services_apply(meta, changed)
+    }
+    fn service_reload(&mut self, unit: &str) -> Result<(), Error> {
+        (**self).service_reload(unit)
     }
     fn unit_states(&mut self, units: &[String]) -> BTreeMap<String, String> {
         (**self).unit_states(units)

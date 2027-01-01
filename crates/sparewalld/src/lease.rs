@@ -395,6 +395,9 @@ pub async fn lease_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair
     // The routes this node added at a takeover, to remove once networkd's
     // are there.
     let mut taken: BTreeSet<(String, String)> = BTreeSet::new();
+    // keepalived's IPv6 default route on a static block, which it can lose
+    // at a reload: when to reload it again.
+    let mut repair = ipv6::RouteRepair::default();
     loop {
         let master = {
             let p = pair.lock().unwrap_or_else(|p| p.into_inner());
@@ -402,21 +405,53 @@ pub async fn lease_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair
         };
         let role = pair.lock().unwrap_or_else(|p| p.into_inner()).role.clone();
         let role_now = role.clone();
-        let (links, doc, own) = with_core_raw(&core, &events, move |c| {
+        let (links, doc, own, lost) = with_core_raw(&core, &events, move |c| {
             let doc = c.active_document()?;
             let v6 = doc.as_ref().filter(|d| d.is_pair() && d.routes_ipv6());
-            let (own, check) = match v6 {
+            let (own, check, lost) = match v6 {
                 Some(d) => {
                     let l = c.system().ipv6_links();
-                    (ipv6::delegated(d, &l), ipv6_check(d, &l, role.as_deref()))
+                    (
+                        ipv6::delegated(d, &l),
+                        ipv6_check(d, &l, role.as_deref()),
+                        ipv6::keepalived_route_missing(d, &l),
+                    )
                 }
-                None => (vec![], None),
+                None => (vec![], None, vec![]),
             };
             c.set_named_checks("ipv6", check.into_iter().collect());
-            Ok((doc.as_ref().map(master_links).unwrap_or_default(), doc, own))
+            Ok((
+                doc.as_ref().map(master_links).unwrap_or_default(),
+                doc,
+                own,
+                lost,
+            ))
         })
         .await
         .unwrap_or_default();
+        // keepalived 2.3.4 does not put its IPv6 default route back after
+        // a reload that added an instance (a network, a first gateway
+        // address) took the sync group down and up again. A reload with
+        // nothing changed makes it, and moves no address. Through the
+        // coordinator, so never in the middle of an apply.
+        if repair.due(master, !lost.is_empty(), Instant::now()) {
+            let unit = sparewall_render::keepalived::UNIT;
+            let ok = with_core_raw(&core, &events, move |c| c.system().service_reload(unit))
+                .await
+                .is_ok();
+            let wans = lost.join(", ");
+            if ok {
+                tracing::warn!(
+                    wans,
+                    "the master has no IPv6 default route that keepalived holds: reloaded keepalived to put it back"
+                );
+            } else {
+                tracing::warn!(
+                    wans,
+                    "the master has no IPv6 default route that keepalived holds, and keepalived cannot be reloaded"
+                );
+            }
+        }
         let peer = {
             let mut p = pair.lock().unwrap_or_else(|p| p.into_inner());
             p.delegated = to_peer(&own);

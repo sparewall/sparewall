@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -331,6 +332,92 @@ pub fn standby(doc: &Document) -> Option<Check> {
         .then(|| Check::new("ipv6", Level::Ok, "IPv6 runs on the master"))
 }
 
+/// The WANs whose IPv6 default route keepalived holds and the kernel does
+/// not have: a pair's static block (#215), where the route is one of the
+/// WAN instance's `virtual_routes`. Only the master is asked.
+///
+/// keepalived 2.3.4 loses it at a reload that adds an instance to the
+/// sync group, as adding a network does: the group steps down and comes
+/// back, and keepalived, which still counts the route as set, does not
+/// add it again. See [`RouteRepair`].
+pub fn keepalived_route_missing(doc: &Document, links: &BTreeMap<String, LinkIpv6>) -> Vec<String> {
+    doc.networks
+        .iter()
+        .filter(|(name, net)| {
+            let gateway = net
+                .ipv6
+                .as_ref()
+                .filter(|v| v.mode == Ipv6Mode::Static && net.vmac)
+                .filter(|_| doc.split_wan(name).is_some())
+                .and_then(|v| v.gateway);
+            let has = doc
+                .public_iface(name)
+                .and_then(|i| links.get(i))
+                .and_then(|l| l.default_gateway);
+            gateway.is_some() && has != gateway
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// How long the route must be missing before keepalived is reloaded: past
+/// a failover or a reload, during which the master has none for a few
+/// seconds and keepalived adds it by itself.
+pub const REPAIR_AFTER: Duration = Duration::from_secs(10);
+
+/// The shortest time between two reloads, which doubles with each one
+/// that did not bring the route back, up to [`REPAIR_SLOWEST`].
+pub const REPAIR_EVERY: Duration = Duration::from_secs(60);
+pub const REPAIR_SLOWEST: Duration = Duration::from_secs(3600);
+
+/// When to reload keepalived so that it puts back a default route it has
+/// lost ([`keepalived_route_missing`]). A reload with nothing changed
+/// makes keepalived replace every route it counts as set, and moves no
+/// gateway address: the master stays the master.
+///
+/// A reload is not free (keepalived reads its configuration and runs its
+/// track scripts again), and it cannot help when the route is missing for
+/// another reason, such as a gateway outside the prefix. So this waits,
+/// and tries less and less often.
+#[derive(Debug, Default)]
+pub struct RouteRepair {
+    /// Since when the master has been without the route.
+    missing_since: Option<Instant>,
+    /// The last reload, and how many there have been since the route was
+    /// last there.
+    tried: Option<Instant>,
+    tries: u32,
+}
+
+impl RouteRepair {
+    /// Whether to reload keepalived now. Called every round with whether
+    /// this node is the master and whether the route is missing; a `true`
+    /// counts as a reload done at `now`.
+    pub fn due(&mut self, master: bool, missing: bool, now: Instant) -> bool {
+        if !master || !missing {
+            // The route is there, or is not this node's to hold: the next
+            // loss waits in full, and is repaired as promptly as the first.
+            *self = Self::default();
+            return false;
+        }
+        let since = *self.missing_since.get_or_insert(now);
+        let ready = match self.tried {
+            None => now.duration_since(since) >= REPAIR_AFTER,
+            Some(last) => {
+                let gap = REPAIR_EVERY
+                    .saturating_mul(1 << (self.tries - 1).min(16))
+                    .min(REPAIR_SLOWEST);
+                now.duration_since(last) >= gap
+            }
+        };
+        if ready {
+            self.tried = Some(now);
+            self.tries += 1;
+        }
+        ready
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +492,106 @@ mod tests {
         let mut v = sparewall_config::to_value(&d);
         sparewall_config::merge_patch(&mut v, &patch);
         sparewall_config::from_value(v).unwrap()
+    }
+
+    fn pair(patch: Value) -> Document {
+        let text = std::fs::read_to_string(format!(
+            "{}/../../examples/pair.yaml",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let d = sparewall_config::parse(&text, sparewall_config::Format::Yaml).unwrap();
+        let mut v = sparewall_config::to_value(&d);
+        sparewall_config::merge_patch(&mut v, &patch);
+        sparewall_config::from_value(v).unwrap()
+    }
+
+    /// A pair's static block: keepalived holds the IPv6 default route on
+    /// the shared link, and it is missing when the kernel has none there,
+    /// or another.
+    #[test]
+    fn the_route_keepalived_holds_is_missing() {
+        let block = json!({"networks": {"wan": {"ipv6": {"mode": "static",
+            "prefix": "2001:db8:10::/64", "vip": "2001:db8:10::1",
+            "gateway": "2001:db8:10::fffe"}}}});
+        let d = pair(block.clone());
+        let with = |gw: Option<&str>| {
+            BTreeMap::from([(
+                "swwan".to_string(),
+                LinkIpv6 {
+                    default_gateway: gw.map(|g| g.parse().unwrap()),
+                    ..LinkIpv6::default()
+                },
+            )])
+        };
+        assert_eq!(keepalived_route_missing(&d, &BTreeMap::new()), ["wan"]);
+        assert_eq!(keepalived_route_missing(&d, &with(None)), ["wan"]);
+        assert_eq!(
+            keepalived_route_missing(&d, &with(Some("fe80::1"))),
+            ["wan"]
+        );
+        assert!(keepalived_route_missing(&d, &with(Some("2001:db8:10::fffe"))).is_empty());
+        // Not keepalived's: no IPv6 there, or a WAN on the nodes' own MACs,
+        // which is IPv4 only.
+        assert!(keepalived_route_missing(&pair(json!({})), &BTreeMap::new()).is_empty());
+        let mut own_macs = block;
+        own_macs["networks"]["wan"]["vmac"] = json!(false);
+        assert!(keepalived_route_missing(&pair(own_macs), &BTreeMap::new()).is_empty());
+    }
+
+    /// Nothing while the route is there, on a node that is not the
+    /// master, or in the seconds after a failover or a reload, when
+    /// keepalived adds the route by itself.
+    #[test]
+    fn repair_waits_for_keepalived_to_add_the_route_itself() {
+        let t = Instant::now();
+        let mut r = RouteRepair::default();
+        assert!(!r.due(true, false, t));
+        assert!(!r.due(false, true, t));
+        assert!(!r.due(true, true, t + Duration::from_secs(1)));
+        assert!(!r.due(true, true, t + Duration::from_secs(6)));
+        // Back before the wait was over: the next loss waits in full again.
+        assert!(!r.due(true, false, t + Duration::from_secs(8)));
+        assert!(!r.due(true, true, t + Duration::from_secs(9)));
+        assert!(!r.due(true, true, t + Duration::from_secs(14)));
+        assert!(r.due(true, true, t + Duration::from_secs(9) + REPAIR_AFTER));
+    }
+
+    /// A step down and back up starts the wait again: the new master's
+    /// keepalived has only just had its chance.
+    #[test]
+    fn repair_starts_over_when_the_node_stops_being_the_master() {
+        let t = Instant::now();
+        let mut r = RouteRepair::default();
+        assert!(!r.due(true, true, t));
+        assert!(!r.due(false, true, t + Duration::from_secs(8)));
+        assert!(!r.due(true, true, t + Duration::from_secs(12)));
+        assert!(!r.due(true, true, t + Duration::from_secs(12) + REPAIR_AFTER / 2));
+        assert!(r.due(true, true, t + Duration::from_secs(12) + REPAIR_AFTER));
+    }
+
+    /// A reload that does not bring the route back is tried again, less
+    /// and less often, and never more than once an hour; once the route
+    /// is back, the next loss is repaired as promptly as the first.
+    #[test]
+    fn repair_backs_off_and_starts_afresh_once_the_route_is_back() {
+        let t = Instant::now();
+        let mut r = RouteRepair::default();
+        assert!(!r.due(true, true, t));
+        let mut at = t + REPAIR_AFTER;
+        assert!(r.due(true, true, at));
+        let mut gap = REPAIR_EVERY;
+        for _ in 0..10 {
+            assert!(!r.due(true, true, at + gap - Duration::from_secs(1)));
+            at += gap;
+            assert!(r.due(true, true, at), "after {gap:?}");
+            gap = (gap * 2).min(REPAIR_SLOWEST);
+        }
+        assert_eq!(gap, REPAIR_SLOWEST);
+        assert!(!r.due(true, false, at + Duration::from_secs(5)));
+        let again = at + Duration::from_secs(10);
+        assert!(!r.due(true, true, again));
+        assert!(r.due(true, true, again + REPAIR_AFTER));
     }
 
     fn lt(a: &str) -> Lifetimed {

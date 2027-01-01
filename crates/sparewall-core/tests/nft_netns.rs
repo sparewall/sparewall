@@ -302,6 +302,9 @@ impl System for RealNft {
     ) -> Result<(), sparewall_core::Error> {
         self.rest.services_apply(meta, changed)
     }
+    fn service_reload(&mut self, _unit: &str) -> Result<(), sparewall_core::Error> {
+        Ok(())
+    }
     fn unit_states(&mut self, units: &[String]) -> std::collections::BTreeMap<String, String> {
         self.rest.unit_states(units)
     }
