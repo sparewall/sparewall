@@ -1346,7 +1346,7 @@ pub async fn run_with<P: UpgradePeer>(
                 "peer-ready",
                 "the peer already runs the new image; checking it before the handover",
             );
-            peer_gate(p, None, local, t).await?;
+            peer_gate(p, None, image.digest, local, t).await?;
         } else {
             upgrade_peer(p, first, local, image, events, t).await?;
         }
@@ -1430,6 +1430,24 @@ fn digest_of(i: &str) -> &str {
     i.rsplit_once('@').map_or(i, |(_, d)| d)
 }
 
+/// The reference to ask the peer for. A node older than 0.15.0 (#619), or
+/// one that doesn't say its version, ignores the digest beside it and
+/// takes whatever the tag points at: it gets the image by digest. It then
+/// tracks that and no channel, until the next upgrade names one.
+fn peer_reference(target: &str, digest: Option<&str>, version: Option<&str>) -> String {
+    let first = semver::Version::parse("0.15.0-rc1").expect("a version");
+    match digest {
+        Some(d)
+            if version
+                .and_then(parse_version)
+                .is_none_or(|v| v.cmp_precedence(&first).is_lt()) =>
+        {
+            at_digest(target, d)
+        }
+        _ => target.to_string(),
+    }
+}
+
 async fn upgrade_peer<P: UpgradePeer>(
     peer: &P,
     before: Option<HelloReply>,
@@ -1461,17 +1479,12 @@ async fn upgrade_peer<P: UpgradePeer>(
         "stage-peer",
         format!("staging {target} on {}", before.node),
     );
-    peer.upgrade(target, digest)
+    let reference = peer_reference(target, digest, before.version.as_deref());
+    peer.upgrade(&reference, digest)
         .await
         .map_err(|e| format!("{} rejected the upgrade: {e}", before.node))?;
     tokio::time::sleep(t.peer_settle).await;
-    peer_gate(peer, before.image.as_deref(), local, t).await?;
-    // A peer from before #619 stages whatever the tag points at.
-    if digest.is_some()
-        && let Some(now) = peer.hello().await?.image
-    {
-        as_checked(&now, digest)?;
-    }
+    peer_gate(peer, before.image.as_deref(), digest, local, t).await?;
     event(
         events,
         "peer-ready",
@@ -1480,13 +1493,15 @@ async fn upgrade_peer<P: UpgradePeer>(
     Ok(())
 }
 
-/// Gate: the peer back (on another image than `old`, if given), the
+/// Gate: the peer back (on another image than `old`, if given, and on the
+/// one with `digest`: any other stops the run), the
 /// backup, with a stated health that isn't failed, not applying, and on
 /// this node's configuration as it is now (#440). A timeout says which
 /// of these it wasn't.
 async fn peer_gate<P: UpgradePeer>(
     peer: &P,
     old: Option<&str>,
+    digest: Option<&str>,
     local: &(dyn Fn() -> Local + Sync),
     t: &Timing,
 ) -> Result<(), String> {
@@ -1510,6 +1525,10 @@ async fn peer_gate<P: UpgradePeer>(
                     "it still runs the old image (if it didn't reboot, run bootc rollback there)"
                         .into(),
                 )
+            } else if let Some(i) = &h.image
+                && let Err(e) = as_checked(i, digest)
+            {
+                return Err(format!("{name} came back on another image: {e}"));
             } else if h.health.is_none() || h.health.as_deref() == Some("failed") {
                 Some(format!(
                     "its health is {}",
@@ -1965,6 +1984,11 @@ mod tests {
         let (r, log) = upgrade_to(host, Some(&p), &local, Some("sha256:new")).await;
         assert!(r.unwrap_err().contains("its tag moved"));
         assert_eq!(log, ["download reg/sw:next"], "no handover");
+        // Nor one that took it since it was seen on the right one.
+        let p = peer(vec![new("BACKUP"), moved()], Ok(()));
+        let (r, log) = upgrade_to(FakeHost::default(), Some(&p), &local, None).await;
+        assert!(r.unwrap_err().contains("its tag moved"));
+        assert_eq!(log, ["download reg/sw:next"], "no handover");
     }
 
     /// #686: what was downloaded says it's an older release, whatever the
@@ -1995,6 +2019,20 @@ mod tests {
         assert_eq!(r, Err("it is older".into()));
         assert_eq!(log, ["download reg/sw:next"]);
         assert!(p.log.lock().unwrap().is_empty());
+    }
+
+    /// A peer that ignores the digest gets a reference that has it.
+    #[test]
+    fn an_old_peer_is_asked_by_digest() {
+        let of = |d, v| peer_reference("r/sw:stable", d, v);
+        let d = Some("sha256:d");
+        for v in [None, Some("0.13.0"), Some("0.14.2"), Some("what")] {
+            assert_eq!(of(d, v), "r/sw@sha256:d", "{v:?}");
+            assert_eq!(of(None, v), "r/sw:stable");
+        }
+        for v in ["0.15.0-rc1", "0.15.0", "0.16.0-dev.3+gabc", "1.0.0"] {
+            assert_eq!(of(d, Some(v)), "r/sw:stable", "{v}");
+        }
     }
 
     #[test]
@@ -2238,7 +2276,7 @@ mod tests {
             reach: vec![],
             schema: None,
             delegated: vec![],
-            version: None,
+            version: Some("0.15.1".into()),
             verified_boot: None,
         }
     }
@@ -2517,10 +2555,14 @@ mod tests {
             peer_timeout: Duration::from_secs(60),
             ..FAST
         };
-        assert_eq!(peer_gate(&p, Some("old"), &ours, &t).await, Ok(()));
+        assert_eq!(peer_gate(&p, Some("old"), None, &ours, &t).await, Ok(()));
         assert_eq!(*p.calls.lock().unwrap(), 3);
         let p = peer(vec![waiting], Ok(()));
-        assert!(peer_gate(&p, Some("old"), &ours, &FAST).await.is_err());
+        assert!(
+            peer_gate(&p, Some("old"), None, &ours, &FAST)
+                .await
+                .is_err()
+        );
     }
 
     /// #12, #175: in a pair, the master downloads its own image first, hands
