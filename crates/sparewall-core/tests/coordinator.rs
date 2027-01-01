@@ -431,6 +431,94 @@ fn rollback_discards_a_pending_change() {
     assert!(t.c.state().unwrap().pending.is_none());
 }
 
+/// Issue #664: a change that was discarded, or that nobody confirmed, is
+/// known as such for good, also once later changes were kept.
+#[test]
+fn reverted_generations_are_remembered() {
+    let mut t = setup();
+    let mtu = |n: u32| {
+        let mut v = example();
+        v["networks"]["users"]["mtu"] = json!(n);
+        v
+    };
+    let reverted = |t: &T| -> Vec<u64> { t.c.state().unwrap().reverted.into_iter().collect() };
+    t.c.apply(example(), &opts(0, None)).unwrap();
+    // Discarded, with the unconfirmed change it was made on.
+    t.c.apply(mtu(1400), &opts(1, Some(600))).unwrap();
+    t.c.apply(mtu(1401), &opts(2, Some(600))).unwrap();
+    assert!(reverted(&t).is_empty());
+    t.c.rollback(None, "admin").unwrap();
+    assert_eq!(reverted(&t), [2, 3]);
+    // Kept, on top of one that waited: neither was reverted.
+    t.c.apply(mtu(1402), &opts(1, Some(600))).unwrap();
+    t.c.apply(mtu(1403), &opts(4, Some(600))).unwrap();
+    t.c.confirm(5).unwrap();
+    assert_eq!(reverted(&t), [2, 3]);
+    // Not confirmed in time.
+    t.c.apply(mtu(1404), &opts(5, Some(1))).unwrap();
+    t.c.tick(i64::MAX).unwrap();
+    assert_eq!(t.c.active().unwrap(), 5);
+    assert_eq!(reverted(&t), [2, 3, 6]);
+    // A rollback of what was kept isn't one.
+    t.c.rollback(None, "admin").unwrap();
+    assert_eq!(reverted(&t), [2, 3, 6]);
+    // A backup has it too.
+    let out = tempfile::tempdir().unwrap();
+    let src = sparewall_core::backup::Sources {
+        leases: None,
+        out_dir: out.path().join("backups"),
+        image_digest: None,
+    };
+    let (bundle, _) = t.c.backup(&src, 20).unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    sparewall_core::backup::restore(&bundle, fresh.path(), None, None).unwrap();
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fresh.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["reverted"], json!([2, 3, 6]));
+    // One of only some generations has their marks (4, 5 and 6 here).
+    let (bundle, _) = t.c.backup(&src, 3).unwrap();
+    let some = sparewall_core::backup::manifest(&bundle)
+        .unwrap()
+        .generations;
+    let fresh = tempfile::tempdir().unwrap();
+    sparewall_core::backup::restore(&bundle, fresh.path(), None, None).unwrap();
+    let state = Store::open(fresh.path()).unwrap().state().unwrap();
+    assert!(!some.contains(&2) && !some.contains(&3), "{some:?}");
+    assert_eq!(state.reverted.into_iter().collect::<Vec<_>>(), [6]);
+}
+
+/// Review of #671: a generation the peer kept isn't shown as reverted
+/// because a local one with its number was, also when both are the same.
+#[test]
+fn the_peers_history_replaces_a_reverted_mark() {
+    for local in [1400, 1300] {
+        let mut a = pair_node("fw1");
+        let mut b = pair_node("fw2");
+        a.c.apply(pair_example(), &opts(0, None)).unwrap();
+        let g1 = a.c.generation(1).unwrap();
+        b.c.receive(&g1, a.c.document_value(1).unwrap(), PeerGate::Immediate)
+            .unwrap();
+        let mut v = pair_example();
+        v["networks"]["users"]["mtu"] = json!(local);
+        b.c.apply(v.clone(), &opts(1, Some(600))).unwrap();
+        b.c.rollback(None, "admin").unwrap();
+        assert!(b.c.state().unwrap().reverted.contains(&2));
+        for mtu in [1300, 1200] {
+            v["networks"]["users"]["mtu"] = json!(mtu);
+            let base = a.c.active().unwrap();
+            a.c.apply(v.clone(), &opts(base, None)).unwrap();
+        }
+        let g2 = a.c.generation(2).unwrap();
+        b.c.receive_history(&g2, a.c.document_value(2).unwrap())
+            .unwrap();
+        assert!(b.c.state().unwrap().reverted.is_empty(), "{local}");
+        let g3 = a.c.generation(3).unwrap();
+        b.c.receive(&g3, a.c.document_value(3).unwrap(), PeerGate::Immediate)
+            .unwrap();
+        assert!(b.c.state().unwrap().reverted.is_empty(), "{local}");
+    }
+}
+
 /// Issue #5: the live firewall drifts after a successful apply (rules
 /// flushed, chains kept). Health, the applied hash and pair sync all see
 /// it; reloading the generation (what a sparewalld restart does) clears it.

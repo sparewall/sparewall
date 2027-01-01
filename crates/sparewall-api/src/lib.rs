@@ -36,8 +36,11 @@ pub struct Generation {
     pub author: String,
     /// When it was created (RFC 3339).
     pub applied: String,
-    /// False while it waits for `Confirm`.
+    /// False while it waits for `Confirm`, and once it was reverted.
     pub confirmed: bool,
+    /// Whether it ran but wasn't kept: discarded, or not confirmed in
+    /// time. Releases before 0.16.0 don't say.
+    pub reverted: Option<bool>,
     /// One line per changed path.
     pub summary: Vec<String>,
 }
@@ -113,6 +116,9 @@ pub struct ExportReply {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct HistoryReply {
     pub generations: Vec<Generation>,
+    /// The generation the node runs, 0 for bootstrap. Releases before
+    /// 0.16.0 don't say.
+    pub active: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, CustomType)]

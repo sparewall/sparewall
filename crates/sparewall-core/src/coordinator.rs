@@ -650,6 +650,7 @@ impl<S: System> Coordinator<S> {
             let mut with = state.clone();
             with.pending = Some(p.clone());
             state.link_decision = self.decision(&with, false)?;
+            state.reverted.extend(self.undone_by_reverting(&p));
             state.active = p.revert_to;
             self.store.set_state(&state)?;
         }
@@ -1604,16 +1605,37 @@ impl<S: System> Coordinator<S> {
         self.switch_from(&old, target, why)
     }
 
+    /// The generations that reverting `p` undoes: itself, and any it was
+    /// made on that waited too.
+    fn undone_by_reverting(&self, p: &Pending) -> Vec<u64> {
+        let mut out = vec![p.id];
+        let mut id = p.id;
+        while let Ok(Some(base)) = self.store.meta(id).map(|g| g.base) {
+            // A peer's generation can name a base that isn't here.
+            if base <= p.revert_to || base >= id || !self.store.exists(base) {
+                break;
+            }
+            out.push(base);
+            id = base;
+        }
+        out
+    }
+
     /// Switch to `target`, reloading what differs from `old`.
     fn switch_from(&mut self, old: &Rendered, target: u64, why: &str) -> Result<(), Error> {
         let state = self.store.state()?;
         self.activate(target, Some(old), false)?;
+        let mut reverted = state.reverted.clone();
+        if let Some(p) = &state.pending {
+            reverted.extend(self.undone_by_reverting(p));
+        }
         let new_state = State {
             active: target,
             confirmed: target,
             pending: None,
             rejected: state.rejected.clone(),
             link_decision: self.decision(&state, false)?,
+            reverted,
         };
         self.store.set_state(&new_state)?;
         tracing::info!(to = target, from = state.active, why, "switched generation");
@@ -1792,7 +1814,7 @@ impl<S: System> Coordinator<S> {
         let state = self.store.state()?;
         let replace = self.store.exists(g.id);
         if replace && self.store.meta(g.id)?.hash == g.hash {
-            return Ok(());
+            return self.kept_by_the_peer(g.id);
         }
         // As in `receive`: a different local generation with this id
         // never ran here.
@@ -1817,6 +1839,18 @@ impl<S: System> Coordinator<S> {
         // Not pruned here: a push stores history before the generation it
         // leads to, and pruning between could remove a base that one
         // needs (review of #461). The receive that runs it prunes.
+        self.kept_by_the_peer(g.id)
+    }
+
+    /// Generation `id` is in the peer's history, so it was kept, whatever
+    /// became of a local one with that number (review of #671). The receive
+    /// of a generation that runs needs no such thing: see
+    /// `Store::try_set_state`.
+    fn kept_by_the_peer(&self, id: u64) -> Result<(), Error> {
+        let mut state = self.store.state()?;
+        if state.reverted.remove(&id) {
+            self.store.set_state(&state)?;
+        }
         Ok(())
     }
 

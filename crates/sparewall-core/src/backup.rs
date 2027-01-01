@@ -354,17 +354,25 @@ pub fn restore(
             write_atomic(&d, &data).map_err(|e| Error::io(&d, e))?;
         }
     }
-    // Whatever was pending at backup time is not pending now.
+    // Whatever was pending at backup time is not pending now. Which of the
+    // generations were reverted is still so (#664).
+    let p = state_dir.join("state.json");
+    let mut reverted = fs::read(&p)
+        .ok()
+        .and_then(|d| serde_json::from_slice::<State>(&d).ok())
+        .map(|s| s.reverted)
+        .unwrap_or_default();
+    reverted.retain(|id| *id != m.active && m.generations.contains(id));
     let st = State {
         rejected: None,
         active: m.active,
         confirmed: m.active,
         pending: None,
         link_decision: None,
+        reverted,
     };
     let mut data = serde_json::to_vec_pretty(&st).expect("json");
     data.push(b'\n');
-    let p = state_dir.join("state.json");
     write_atomic(&p, &data).map_err(|e| Error::io(&p, e))?;
     Ok((m, secrets))
 }
