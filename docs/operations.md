@@ -100,7 +100,7 @@ back to one of them keeps its configuration.
 | 12 | `objects.<name>.resolved`; `management.listen` | 0.13.0 |
 | 13 | `networks.<name>.gateway` as a map, a gateway per node | 0.14.0 |
 | 14 | `dns.records` with IPv6 addresses, lists and aliases; `dns.block_private_answers`, `dns.private_names` | 0.15.0 |
-| 15 | `dns.serve_node` | 0.16.0 |
+| 15 | `dns.serve_node`, `backup.ssh` | 0.16.0 |
 
 In a pair, a change, rollback included, that needs a newer revision than
 the peer reads is refused until the peer is upgraded: each node reports
@@ -1834,14 +1834,53 @@ bundle is copied to. A wrong password exits non-zero. Get it right before the fi
 reaches the repository: restic initialises the repository with the
 password, and changing it later orphans the snapshots already there.
 
-`backup.repository` is any restic repository: SFTP, S3-compatible
-storage or a restic REST server (a local path must be under
-`/var/lib/sparewall`, which sparewalld can write). The repository is
-initialised on first use. Credentials such as `AWS_ACCESS_KEY_ID` and
+`backup.repository` is one of these restic repositories:
+
+| Kind | `backup.repository` | Login |
+| --- | --- | --- |
+| restic REST server | `rest:https://backup.example.net/fw1` | `RESTIC_REST_USERNAME`, `RESTIC_REST_PASSWORD` |
+| S3-compatible storage | `s3:https://s3.example.net/bucket/fw1` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
+| SFTP, from 0.16.0 on | `sftp:fw1@nas.example.net:/srv/backups/fw1` | SSH keys ([below](#backups-over-sftp)) |
+| A directory on the node | a path under `/var/lib/sparewall`, which sparewalld can write | None |
+
+The repository is initialised on first use. Credentials such as `AWS_ACCESS_KEY_ID` and
 `AWS_SECRET_ACCESS_KEY` go as `KEY=value` lines in a secret named by
 `backup.credentials` (`secret:backup-s3`). Each run sends one snapshot
 (host = node name, tag `sparewall`). The node keeps its newest five bundles under
 `/var/lib/sparewall/backups`.
+
+#### Backups over SFTP
+
+Any server with SSH and some space will do. The node logs in with a key
+of its own, and talks only to a server with the host key you give it. On
+your own machine:
+
+```shell
+ssh-keygen -t ed25519 -N '' -C sparewall-backup -f backup-key
+ssh-copy-id -f -i backup-key.pub fw1@nas.example.net     # or add it to authorized_keys there
+ssh-keyscan -t ed25519 nas.example.net    # the host key: compare it with the server's own
+sparewall secret set backup-ssh < backup-key && rm backup-key
+```
+
+```yaml
+backup:
+  enabled: true
+  repository: sftp:fw1@nas.example.net:/srv/backups/fw1
+  ssh:
+    key: secret:backup-ssh
+    host_keys:            # what ssh-keyscan printed, without the name before it
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...
+```
+
+- **Another port:** `sftp://fw1@nas.example.net:2222//srv/backups/fw1`
+  (two slashes before an absolute path).
+- **Limit the key** to file transfers on the server, for example with
+  `restrict,command="internal-sftp"` before it in `authorized_keys`.
+- **If the server's host key changes,** backups fail until you put the new
+  one in `host_keys`. List both while you change it.
+- **The key** is a cluster secret: both nodes of a pair use it, and it's in
+  the bundle with the others. Keep a copy outside Sparewall, or another
+  way to log in to the server, for a restore.
 
 **Retention.** After each successful send, the node forgets its own old
 snapshots in the repository (`restic forget --host <node> --tag
@@ -1882,6 +1921,7 @@ To restore on a reinstalled node, before it is configured:
 ```shell
 systemctl stop sparewalld.service sparewalld.socket
 sparewall restore --repository rest:https://backup.example.net/fw1   # newest bundle of this node
+# or, over SFTP:  sparewall restore --repository sftp:fw1@nas.example.net:/srv/backups/fw1 --ssh-key backup-key
 # or: sparewall restore -f sparewall-fw1-g12-....tar.gz
 systemctl start sparewalld.socket sparewalld.service
 ```

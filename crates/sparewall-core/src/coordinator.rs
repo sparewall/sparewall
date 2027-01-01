@@ -350,7 +350,7 @@ fn credential_uses(doc: &Document) -> BTreeMap<String, Value> {
     }
     // The bundle holds every secret, under the repository's password.
     if let Some(b) = doc.backup.as_ref().filter(|b| b.repository.is_some()) {
-        out.insert("backup".into(), json!([b.credentials, b.repository]));
+        out.insert("backup".into(), json!([b.credentials, b.repository, b.ssh]));
     }
     for (n, c) in doc.tls.iter().flat_map(|t| &t.certificates) {
         if let Some(a) = &c.acme {

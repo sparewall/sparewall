@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::Value;
 use sparewall_api::{BackupReply, FirewallError};
 use sparewall_core::backup::{Last, PASSWORD_SECRET, Sources};
-use sparewall_core::host::{BackupRepository, Restic, SystemdTimers, TimerSpec, Timers};
+use sparewall_core::host::{BackupRepository, Restic, SshFiles, SystemdTimers, TimerSpec, Timers};
 use sparewall_core::{Check, Level};
 use tokio::sync::broadcast;
 
@@ -57,6 +57,17 @@ fn lease_file(doc: Option<&sparewall_config::Document>) -> Option<std::path::Pat
     find(Role::Dhcp, name)?.state?.path.map(Into::into)
 }
 
+/// Where a backup's ssh files go: never on the disk.
+const SSH_DIR: &str = "/run/sparewall/sftp";
+
+/// Remove the keys a run that was cut short left. Before anything can
+/// start another.
+pub fn clear_ssh_files() {
+    if let Err(e) = SshFiles::clear(Path::new(SSH_DIR)) {
+        tracing::warn!(error = %e, "cannot remove an earlier backup's ssh keys in {SSH_DIR}");
+    }
+}
+
 /// Write a bundle and send it to the repository, if one is configured.
 pub async fn run(
     core: &Core,
@@ -95,11 +106,34 @@ pub async fn run(
                     }
                     None => vec![],
                 };
+                let ssh =
+                    match &b.ssh {
+                        Some(s)
+                            if b.repository
+                                .as_deref()
+                                .is_some_and(|r| r.starts_with("sftp:")) =>
+                        {
+                            let name = s.key.strip_prefix("secret:").unwrap_or(&s.key);
+                            let key = c.secret_get(name)?.ok_or_else(|| {
+                                sparewall_core::Error::invalid(format!(
+                                    "backup.ssh.key: no secret {name:?}"
+                                ))
+                            })?;
+                            // The key stays off the disk, and has a type that
+                            // only ssh's own domain reads.
+                            let dir = Path::new(SSH_DIR);
+                            Some(SshFiles::write(dir, &key, &s.host_keys).map_err(|e| {
+                                sparewall_core::Error::Apply(format!("{SSH_DIR}: {e}"))
+                            })?)
+                        }
+                        _ => None,
+                    };
                 let repo = Restic {
                     repository: b.repository.clone().expect("matched"),
                     password,
                     env,
                     cache: c.store().root().join("restic-cache"),
+                    ssh,
                 };
                 let keep = b
                     .effective_retention()

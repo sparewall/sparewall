@@ -96,7 +96,8 @@ cleanup() {
     if [ -f qemu.pid ]; then sudo kill "$(sudo cat qemu.pid)" 2>/dev/null || true; fi
     pkill -f "tpmstate dir=$WORK/tpm" 2>/dev/null || true
     if [ -f rest-server.pid ]; then kill "$(cat rest-server.pid)" 2>/dev/null || true; fi
-    sudo podman rm -f sw-syslog sw-registry >/dev/null 2>&1 || true
+    if [ -f sftp/sshd.pid ]; then kill "$(cat sftp/sshd.pid)" 2>/dev/null || true; fi
+    sudo podman rm -f sw-syslog sw-registry sw-s3 >/dev/null 2>&1 || true
     sudo chmod a+r serial.log 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -808,6 +809,49 @@ vm "printf %s '$PASSWORD' | sudo sparewall backup --check-password" \
 vm 'sudo sh -c "tr \"\\0\" \"\\n\" < /proc/\$(systemctl show -P MainPID sparewalld)/environ"' | grep -qx 'GLIBC_TUNABLES=glibc.malloc.mmap_threshold=[0-9]*' \
     || fail "sparewalld runs without its fixed mmap threshold"
 vm 'grep -E "^(RssAnon|Threads):" /proc/$(systemctl show -P MainPID sparewalld)/status'
+
+log "backups to the other kinds of repository (#595)"
+# The generation that runs, sent to the repository that is set.
+sent() {
+    vm 'sudo sparewall backup' 2>&1 | tee backup-kind.txt
+    grep -q 'as snapshot' backup-kind.txt || fail "no backup to $1"
+}
+start_sftp_server
+vm 'sudo sparewall secret set backup-ssh' < "$WORK/sftp/client"
+OTHER_KEY=$(cut -d' ' -f1,2 "$WORK/sftp/client.pub")
+vm "sudo sparewall set backup.repository=$SFTP_REPO backup.ssh.key=secret:backup-ssh 'backup.ssh.host_keys=[\"$OTHER_KEY\"]' --confirm 0"
+! vm 'sudo sparewall backup' > backup-kind.txt 2>&1 || fail "a backup to a server with another host key"
+grep -q 'is not one of backup.ssh.host_keys' backup-kind.txt \
+    || fail "the host key is not what stopped the backup: $(cat backup-kind.txt)"
+vm "sudo sparewall set 'backup.ssh.host_keys=[\"$SFTP_HOST_KEY\"]' --confirm 0"
+sent "an SFTP server"
+vm 'test -z "$(sudo ls -A /run/sparewall/sftp)"' || fail "the keys outlived the backup"
+# The same bundle back, as on a node without a configuration.
+vm 'umask 077; cat > /tmp/backup-key' < "$WORK/sftp/client"
+vm 'sudo sh -c "mkdir -p -m 700 /root/.ssh; ssh-keyscan -p 2022 10.0.2.2 > /root/.ssh/known_hosts"'
+vm "sudo env 'RESTIC_PASSWORD=$PASSWORD' sparewall restore --repository $SFTP_REPO --node fw1 --ssh-key /tmp/backup-key \
+    --no-secrets --fake-system --state /tmp/restored --leases /tmp/restored-leases" 2>&1 | tee restore-sftp.txt
+grep -q "Restored node fw1 at generation $(vm 'sudo sparewall status -o json' | jq -r .sync.active) " restore-sftp.txt \
+    || fail "the bundle on the SFTP server is not the newest"
+vm 'sudo rm -rf /tmp/restored /tmp/restored-leases /tmp/backup-key /root/.ssh/known_hosts'
+
+start_s3_server
+vm "printf 'AWS_ACCESS_KEY_ID=ci-id\nAWS_SECRET_ACCESS_KEY=ci-secret\n' | sudo sparewall secret set backup-s3"
+vm 'sudo sparewall set backup.repository=s3:http://10.0.2.2:9010/backups/fw1 backup.credentials=secret:backup-s3 --confirm 0'
+sent "an S3 server"
+vm 'sudo sparewall unset backup.credentials --confirm 0'
+
+vm 'sudo sparewall set backup.repository=/var/lib/sparewall/repo --confirm 0'
+sent "a directory on the node"
+
+# Back to the first, for the drill below.
+vm 'sudo sparewall unset backup.ssh --confirm 0'
+vm "sudo sparewall set backup.repository=$REPO --confirm 0"
+vm 'sudo rm -r /var/lib/sparewall/repo; sudo sparewall secret delete backup-ssh; sudo sparewall secret delete backup-s3' >/dev/null
+sudo podman rm -f sw-s3 >/dev/null
+kill "$(cat "$WORK/sftp/sshd.pid")"
+sent "the REST server again"
+
 # The bundle carries the secrets decrypted: log-token, sealed before the
 # reboot, was unsealed by the coordinator.
 deadline=$((SECONDS + 120))

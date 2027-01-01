@@ -102,13 +102,128 @@ pub struct Restic {
     /// Repository credentials (`AWS_ACCESS_KEY_ID` and the like).
     pub env: Vec<(String, String)>,
     pub cache: PathBuf,
+    /// For the ssh that an `sftp:` repository goes through.
+    pub ssh: Option<SshFiles>,
+}
+
+/// The name the server's host keys go by, whatever the repository calls it.
+const BACKUP_SERVER: &str = "sparewall-backup";
+
+/// The files ssh needs for a backup to an `sftp:` repository, for as long
+/// as this lives: its settings, the node's key and the server's, and what
+/// ssh says. (restic passes that on, but may miss it when ssh ends early.)
+pub struct SshFiles(tempfile::TempDir);
+
+impl SshFiles {
+    /// In a directory of their own under `dir`, which is made, but not its
+    /// parent: without the runtime directory there's no place for a key.
+    pub fn write(dir: &Path, key: &[u8], host_keys: &[String]) -> std::io::Result<Self> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match std::fs::create_dir(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let d = tempfile::Builder::new()
+            .prefix("run-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(dir)?;
+        let put = |name: &str, text: &[u8]| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(d.path().join(name))?
+                .write_all(text)
+        };
+        // ssh doesn't read a key without the newline at its end, which a
+        // paste into `sparewall secret set` may have lost.
+        let mut key = key.trim_ascii_end().to_vec();
+        key.push(b'\n');
+        put("key", &key)?;
+        let known: String = host_keys
+            .iter()
+            .map(|k| format!("{BACKUP_SERVER} {k}\n"))
+            .collect();
+        put("known_hosts", known.as_bytes())?;
+        put("config", Self::config(d.path()).as_bytes())?;
+        put("log", b"")?;
+        Ok(SshFiles(d))
+    }
+
+    /// Remove what runs that were cut short left under `dir`.
+    pub fn clear(dir: &Path) -> std::io::Result<()> {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Nothing of the system's ssh settings but its choice of ciphers, and
+    /// never a question.
+    fn config(d: &Path) -> String {
+        let d = d.display();
+        format!(
+            "# Written by sparewalld for one backup (backup.ssh).\n\
+             Host *\n\
+             \x20 BatchMode yes\n\
+             \x20 IdentityFile {d}/key\n\
+             \x20 IdentitiesOnly yes\n\
+             \x20 IdentityAgent none\n\
+             \x20 PreferredAuthentications publickey\n\
+             \x20 HostKeyAlias {BACKUP_SERVER}\n\
+             \x20 UserKnownHostsFile {d}/known_hosts\n\
+             \x20 GlobalKnownHostsFile /dev/null\n\
+             \x20 StrictHostKeyChecking yes\n\
+             \x20 UpdateHostKeys no\n\
+             \x20 ConnectTimeout 30\n\
+             \x20 ServerAliveInterval 15\n\
+             \x20 ServerAliveCountMax 8\n\
+             Include /etc/crypto-policies/back-ends/openssh.config\n"
+        )
+    }
+
+    /// ssh's arguments, as restic's option `sftp.args` takes them.
+    fn args(&self) -> String {
+        let d = self.0.path().display();
+        format!("-F {d}/config -E {d}/log")
+    }
+
+    /// What ssh said since the last time this was asked.
+    fn said(&self) -> String {
+        let log = self.0.path().join("log");
+        let text = std::fs::read(&log).unwrap_or_default();
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&log);
+        String::from_utf8_lossy(&text).into_owned()
+    }
 }
 
 impl Restic {
     fn run(&self, args: &[&str], stdin: Option<&Path>) -> Result<(i32, String), String> {
+        let (code, text) = self.restic(args, stdin)?;
+        let said = self.ssh.as_ref().map(SshFiles::said).unwrap_or_default();
+        Ok((
+            code,
+            if code == 0 {
+                text
+            } else {
+                with_ssh(text, &said)
+            },
+        ))
+    }
+
+    fn restic(&self, args: &[&str], stdin: Option<&Path>) -> Result<(i32, String), String> {
         let mut cmd = Command::new("restic");
         cmd.arg("--cache-dir")
             .arg(&self.cache)
+            .args(
+                self.ssh
+                    .iter()
+                    .flat_map(|s| ["-o".to_string(), format!("sftp.args={}", s.args())]),
+            )
             .args(args)
             .env("RESTIC_REPOSITORY", &self.repository)
             .env(
@@ -147,6 +262,33 @@ fn outcome(out: Output) -> (i32, String) {
     let code = out.status.code().unwrap_or(-1);
     let text = if code == 0 { out.stdout } else { out.stderr };
     (code, String::from_utf8_lossy(&text).trim().to_string())
+}
+
+/// restic's error with what stopped ssh, in terms of `backup.ssh` where
+/// that is it: ssh's own words are for someone at a terminal, and name
+/// files that are gone by now.
+fn with_ssh(error: String, said: &str) -> String {
+    let lines = || said.lines().map(str::trim).filter(|l| !l.is_empty());
+    if lines().any(|l| l.starts_with("Host key verification failed")) {
+        let sent = lines()
+            .find(|l| l.starts_with("SHA256:"))
+            .map(|l| format!(" ({})", l.trim_end_matches('.')))
+            .unwrap_or_default();
+        return format!("the server's host key{sent} is not one of backup.ssh.host_keys");
+    }
+    if let Some(l) = lines().find(|l| l.starts_with("Load key ")) {
+        let why = l.rsplit("\": ").next().unwrap_or(l);
+        return format!(
+            "ssh cannot use backup.ssh.key ({why}): it needs a private key without a passphrase"
+        );
+    }
+    if let Some(l) = lines().find(|l| l.contains("Permission denied (")) {
+        return format!("the server refused backup.ssh.key ({l})");
+    }
+    match lines().next_back() {
+        Some(l) => format!("{error} ({l})"),
+        None => error,
+    }
 }
 
 impl BackupRepository for Restic {
@@ -578,6 +720,100 @@ mod tests {
 
     const STABLE: &str = "ghcr.io/sparewall/sparewall:stable";
 
+    /// #595: ssh takes the settings written for it, and they go with the
+    /// backup.
+    #[test]
+    fn ssh_reads_its_settings_for_a_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let keys = [
+            "ssh-ed25519 AAAAkey1".to_string(),
+            "ecdsa-sha2-nistp256 AAAAkey2 c".into(),
+        ];
+        let f = SshFiles::write(&dir.path().join("sftp"), b"KEY\n\n", &keys).unwrap();
+        let args = f.args();
+        let args: Vec<&str> = args.split(' ').collect();
+        let d = f.0.path().to_path_buf();
+        assert_eq!(std::fs::read(d.join("key")).unwrap(), b"KEY\n");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&d), mode(&d.join("key"))), (0o700, 0o600));
+        assert_eq!(
+            std::fs::read_to_string(d.join("known_hosts")).unwrap(),
+            "sparewall-backup ssh-ed25519 AAAAkey1\n\
+             sparewall-backup ecdsa-sha2-nistp256 AAAAkey2 c\n"
+        );
+        if let Ok(out) = Command::new("ssh")
+            .arg("-G")
+            .args(&args)
+            .args(["-p", "2222", "nas"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for want in [
+                "batchmode yes",
+                "port 2222",
+                "hostkeyalias sparewall-backup",
+                "stricthostkeychecking true",
+                "identitiesonly yes",
+                &format!("identityfile {}/key", d.display()),
+                &format!("userknownhostsfile {}/known_hosts", d.display()),
+            ] {
+                assert!(text.lines().any(|l| l == want), "{want}:\n{text}");
+            }
+        }
+        std::fs::write(d.join("log"), "one\n").unwrap();
+        assert_eq!((f.said(), f.said()), ("one\n".into(), String::new()));
+        drop(f);
+        assert!(!d.exists());
+
+        // A run that was cut short leaves its keys, until the next start.
+        let run = dir.path().join("sftp");
+        let f = SshFiles::write(&run, b"KEY", &keys).unwrap();
+        let left = f.0.keep();
+        assert!(left.join("key").exists());
+        SshFiles::clear(&run).unwrap();
+        assert!(!run.exists());
+        SshFiles::clear(&run).unwrap();
+        // Without the runtime directory no key is written.
+        let missing = dir.path().join("none");
+        assert!(SshFiles::write(&missing.join("sftp"), b"KEY", &keys).is_err());
+        assert!(!missing.exists());
+    }
+
+    /// As ssh wrote them.
+    #[test]
+    fn what_stopped_ssh_names_the_setting() {
+        let t = |said: &str| with_ssh("Fatal: unexpected EOF".into(), said);
+        assert_eq!(
+            t(
+                "The fingerprint for the ED25519 key sent by the remote host is\n\
+               SHA256:gplyd+Abcy.\n\
+               Host key verification failed.\r\n"
+            ),
+            "the server's host key (SHA256:gplyd+Abcy) is not one of backup.ssh.host_keys"
+        );
+        let e = t(
+            "Load key \"/run/sparewall/sftp/run-4Cx0es/key\": invalid format\n\
+                   fw@nas: Permission denied (publickey).\n",
+        );
+        assert!(
+            e.starts_with("ssh cannot use backup.ssh.key (invalid format)"),
+            "{e}"
+        );
+        let e = t("fw@nas: Permission denied (publickey).\n");
+        assert!(e.starts_with("the server refused backup.ssh.key"), "{e}");
+        assert_eq!(
+            t("ssh: connect to host nas port 22: Connection refused\n"),
+            "Fatal: unexpected EOF (ssh: connect to host nas port 22: Connection refused)"
+        );
+        assert_eq!(t(""), "Fatal: unexpected EOF");
+    }
+
     /// #140, with the real restic (skipped without it): a node's forget
     /// keeps what its rules keep of its own snapshots and never touches
     /// its peer's, in one repository.
@@ -593,6 +829,7 @@ mod tests {
             password: b"pw".to_vec(),
             env: vec![],
             cache: dir.path().join("cache"),
+            ssh: None,
         };
         repo.init().unwrap();
         let bundle = dir.path().join("b.tar.gz");

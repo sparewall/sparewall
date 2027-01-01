@@ -13,7 +13,7 @@ const PLAIN = new Set(
   client clients cluster comment connections conntrack credentials daily
   days delay destination device devices direction directory discover domain down download dynamic elements email enabled endpoint
   established extra fairness filters forwarders forwards from gateway generations group
-  hairpin hash hold hook hostname hourly intercept interval kea keepalive key keys kill
+  hairpin hash hold hook host hostname hourly intercept interval kea keepalive key keys kill
   last lease length limit listen lists lockout log logging management max members name
   metrics minutes mode monthly names network networks node nodes objects offload
   options order overhead pair password peer peers ping policy pool port ports position post

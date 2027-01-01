@@ -579,6 +579,61 @@ fn rejects_unknown_providers() {
     assert!(has_error(&d, "neither rfc2136 nor a lego provider code"));
 }
 
+/// #595: an sftp repository needs both sides' keys, as nobody answers
+/// ssh's questions.
+#[test]
+fn an_sftp_repository_needs_both_keys() {
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+    let with = |repository: &str, ssh: serde_json::Value| {
+        edit(
+            STANDALONE,
+            json!({"backup": {"enabled": true, "repository": repository, "ssh": ssh}}),
+        )
+    };
+    let good = json!({"key": "secret:backup-ssh", "host_keys": [KEY, format!("{KEY} root@nas")]});
+    for r in [
+        "sftp:fw@nas.example.net:/srv/fw1",
+        "sftp://fw@nas.example.net:2222//srv/fw1",
+    ] {
+        let d = with(r, good.clone());
+        assert_valid(&d);
+        assert!(!warnings(&d).iter().any(|w| w.contains("backup")));
+        assert!(has_error(
+            &with(r, json!(null)),
+            "backup.ssh: an sftp repository needs"
+        ));
+    }
+    let d = with("rest:https://nas.example.net/fw1", good);
+    assert_valid(&d);
+    assert!(warnings(&d).iter().any(|w| w.contains("backup.ssh")));
+    let sftp = |key: &str, host_keys: serde_json::Value| {
+        with(
+            "sftp:fw@nas:/srv",
+            json!({"key": key, "host_keys": host_keys}),
+        )
+    };
+    assert!(has_error(
+        &sftp("-----BEGIN", json!([KEY])),
+        "backup.ssh.key"
+    ));
+    assert!(has_error(
+        &sftp("secret:k", json!([])),
+        "needs the server's public host key"
+    ));
+    for bad in [
+        format!("nas.example.net {KEY}"),
+        "ssh-ed25519".into(),
+        format!("{KEY}\n* {KEY}"),
+        "SHA256:abc".into(),
+    ] {
+        assert!(
+            has_error(&sftp("secret:k", json!([bad])), "host_keys[0]"),
+            "{bad}"
+        );
+    }
+}
+
 /// #610: the CA asks for an http-01 challenge on port 80 of the WAN
 /// address, so nothing else may take it there.
 #[test]

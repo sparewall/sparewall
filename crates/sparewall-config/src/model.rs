@@ -1662,7 +1662,8 @@ pub enum MetricsMode {
 #[serde(deny_unknown_fields)]
 pub struct Backup {
     pub enabled: bool,
-    /// restic repository URL.
+    /// The restic repository: `rest:https://host/path`, `s3:…`, another of
+    /// restic's own kinds, or `sftp:user@host:/path`, which needs `ssh`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
     /// systemd calendar expression. Default `hourly`.
@@ -1671,6 +1672,10 @@ pub struct Backup {
     /// Secret reference for repository credentials (not the password).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<String>,
+    /// The SSH keys for an `sftp:` repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-since" = 15))]
+    pub ssh: Option<BackupSsh>,
     /// Generations to include. Default 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generations: Option<u32>,
@@ -1682,6 +1687,19 @@ pub struct Backup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-since" = 3))]
     pub retention: Option<Retention>,
+}
+
+/// How the node and an `sftp:` repository's server know each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupSsh {
+    /// Secret reference, `secret:<name>`: the private key that the node logs
+    /// in with, as `ssh-keygen` writes it, without a passphrase.
+    pub key: String,
+    /// The server's public host keys, `ssh-ed25519 AAAA…`, from
+    /// `ssh-keyscan` or the server's own `/etc/ssh/ssh_host_*_key.pub`.
+    /// The node talks to no server with another.
+    pub host_keys: Vec<String>,
 }
 
 /// restic's keep rules (`restic forget --keep-*`): a snapshot is kept if

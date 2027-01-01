@@ -117,7 +117,8 @@ export interface Schemas {
     "enabled": boolean;
     /** Generations to include. Default 20. */
     "generations"?: number | null;
-    /** restic repository URL. */
+    /** The restic repository: `rest:https://host/path`, `s3:…`, another of
+     * restic's own kinds, or `sftp:user@host:/path`, which needs `ssh`. */
     "repository"?: string | null;
     /** What the repository keeps of this node's snapshots: after each
      * successful send the node runs `restic forget` on its own snapshots
@@ -127,6 +128,18 @@ export interface Schemas {
     "retention"?: Schemas["Document.Retention"] | null;
     /** systemd calendar expression. Default `hourly`. */
     "schedule"?: string | null;
+    /** The SSH keys for an `sftp:` repository. */
+    "ssh"?: Schemas["Document.BackupSsh"] | null;
+  };
+  /** How the node and an `sftp:` repository's server know each other. */
+  "Document.BackupSsh": {
+    /** The server's public host keys, `ssh-ed25519 AAAA…`, from
+     * `ssh-keyscan` or the server's own `/etc/ssh/ssh_host_*_key.pub`.
+     * The node talks to no server with another. */
+    "host_keys": Array<string>;
+    /** Secret reference, `secret:<name>`: the private key that the node logs
+     * in with, as `ssh-keygen` writes it, without a passphrase. */
+    "key": string;
   };
   /** An IP blocklist (`blocklists.<name>`, #379): one IPv4 or IPv6
    * address or prefix per line, `#` and `;` comments allowed. */

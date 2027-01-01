@@ -504,6 +504,46 @@ start_rest_server() {
     done
 }
 
+# An SFTP server on 127.0.0.1:2022, for one key, $WORK/sftp/client,
+# storing under $WORK/sftp/repo. $SFTP_REPO is its URL from a VM, and
+# $SFTP_HOST_KEY its host key.
+start_sftp_server() {
+    local d=$WORK/sftp
+    mkdir -p "$d/repo"
+    ssh-keygen -q -t ed25519 -N '' -f "$d/host"
+    ssh-keygen -q -t ed25519 -N '' -f "$d/client"
+    cat > "$d/sshd_config" <<CONF
+ListenAddress 127.0.0.1
+Port 2022
+HostKey $d/host
+PidFile $d/sshd.pid
+AuthorizedKeysFile $d/client.pub
+AuthenticationMethods publickey
+StrictModes no
+UsePAM no
+Subsystem sftp internal-sftp
+ForceCommand internal-sftp
+DisableForwarding yes
+CONF
+    /usr/sbin/sshd -f "$d/sshd_config" -E "$d/sshd.log" \
+        || fail "sshd did not start: $(cat "$d/sshd.log")"
+    SFTP_REPO=sftp://$(id -un)@10.0.2.2:2022/$d/repo
+    SFTP_HOST_KEY=$(cut -d' ' -f1,2 "$d/host.pub")
+}
+
+# An S3 server on 127.0.0.1:9010, with a bucket "backups" under $WORK/s3.
+start_s3_server() {
+    mkdir -p "$WORK/s3/backups"
+    sudo podman run -d --name sw-s3 -p 127.0.0.1:9010:9000 -v "$WORK/s3:/data:Z" \
+        "${S3_IMAGE:-ghcr.io/rclone/rclone:1.71@sha256:3103526c506266a9ecdf064efe99bf3677d92ef6407af124d8c56b4f49cbaa51}" \
+        serve s3 --addr :9000 --auth-key ci-id,ci-secret /data >/dev/null
+    local deadline=$((SECONDS + 30))
+    until curl -s -o /dev/null http://127.0.0.1:9010/; do
+        [ $SECONDS -lt $deadline ] || fail "the S3 server did not start: $(sudo podman logs sw-s3 2>&1)"
+        sleep 1
+    done
+}
+
 # Rebuild the node's policy without dontaudit rules, so that the report
 # below also sees denials the policy hides: hidden ones still fail once
 # sparewalld_t is enforcing. It persists across reboots.
@@ -557,7 +597,7 @@ selinux_report() { # run-command node-name
     # here): they are denied by design.
     denials=$($run 'sudo journalctl -b -k --no-pager; sudo journalctl -b --no-pager _TRANSPORT=audit' \
         | grep -oE 'avc: +denied .*' \
-        | grep -E 'scontext=[^ ]*:(sparewalld|sparewall_httpd|sparewall_capture|keepalived|keepalived_unconfined_script|conntrackd|bootupd|virt_qemu_ga|virt_qemu_ga_unconfined)_t:|tcontext=[^ ]*:(sparewalld|sparewall_httpd|sparewall_capture)_[a-z_]*:|comm="rsyslogd" .*scontext=[^ ]*:syslogd_t:|comm="prometheus" .*scontext=[^ ]*:container_t:' \
+        | grep -E 'scontext=[^ ]*:(sparewalld|sparewall_httpd|sparewall_capture|sparewall_sftp|keepalived|keepalived_unconfined_script|conntrackd|bootupd|virt_qemu_ga|virt_qemu_ga_unconfined)_t:|tcontext=[^ ]*:(sparewalld|sparewall_httpd|sparewall_capture|sparewall_sftp)_[a-z_]*:|comm="rsyslogd" .*scontext=[^ ]*:syslogd_t:|comm="prometheus" .*scontext=[^ ]*:container_t:' \
         | grep -vE 'denied +\{ (noatsecure|siginh|rlimitinh) \}' \
         | grep -vE 'denied +\{ create \} .*comm="dig" .*anonclass=\[io_uring\]' \
         | sed -E 's/ (pid|ino|dev)=[^ ]+//g; s/ permissive=[01]//' \

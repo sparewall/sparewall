@@ -24,6 +24,7 @@ sha-crypt = "0.6.0"
 sparewall-config = { version = "0.1.0", path = "../sparewall-config" }
 sparewall-render = { version = "0.1.0", path = "../sparewall-render" }
 tar = "0.4.46"
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tracing = "0.1.44"
 
@@ -32,4 +33,3 @@ workspace = true
 
 [dev-dependencies]
 jiff = "1.0.0"
-tempfile = "3.27.0"

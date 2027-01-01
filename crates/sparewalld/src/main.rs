@@ -378,6 +378,7 @@ fn run(args: Args) -> Result<(), String> {
     // Not in early boot: the admin account and its home are created by
     // systemd-sysusers and systemd-tmpfiles, which may not have run yet.
     if !args.fake_system && !args.early {
+        backup::clear_ssh_files();
         install_ssh_keys(Path::new(ADMIN_HOME), &identity);
     }
     let node = identity.node.clone();

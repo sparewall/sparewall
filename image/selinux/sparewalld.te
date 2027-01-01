@@ -1,4 +1,4 @@
-policy_module(sparewalld, 0.17.0)
+policy_module(sparewalld, 0.18.0)
 
 ########################################
 #
@@ -486,3 +486,54 @@ gen_require(`
 # bootupctl reads /sysroot/.bootc-aleph.json, which bootc's installer
 # writes and Fedora's policy labels default_t (#111).
 allow bootupd_t default_t:file { getattr open read };
+
+########################################
+#
+# ssh, as restic runs it for a backup to an sftp: repository (#595). It
+# has a domain of its own, so that the coordinator gets no ssh files and
+# the server at the other end, should it turn on its client, reaches
+# none of the coordinator's: this domain reads its settings and the two
+# keys written for the one backup, and talks to the server. The suites
+# fail on its denials too.
+#
+
+type sparewall_sftp_t;
+domain_type(sparewall_sftp_t)
+role system_r types sparewall_sftp_t;
+# /run/sparewall/sftp: one backup's settings and keys.
+type sparewall_sftp_conf_t;
+files_pid_file(sparewall_sftp_conf_t)
+filetrans_pattern(sparewalld_t, sparewalld_var_run_t, sparewall_sftp_conf_t, dir, "sftp")
+manage_dirs_pattern(sparewalld_t, sparewall_sftp_conf_t, sparewall_sftp_conf_t)
+manage_files_pattern(sparewalld_t, sparewall_sftp_conf_t, sparewall_sftp_conf_t)
+
+gen_require(`
+	type ssh_exec_t;
+')
+domain_entry_file(sparewall_sftp_t, ssh_exec_t)
+domtrans_pattern(sparewalld_t, ssh_exec_t, sparewall_sftp_t)
+# The coordinator's unit has NoNewPrivileges=yes, and so has what it runs.
+allow sparewalld_t sparewall_sftp_t:process2 nnp_transition;
+# restic gives ssh a process group of its own, out of a Ctrl-C's way.
+allow sparewalld_t self:process setpgid;
+# restic talks sftp over ssh's stdin and stdout, and ends it.
+allow sparewalld_t sparewall_sftp_t:process { signal sigkill signull };
+allow sparewall_sftp_t sparewalld_t:unix_stream_socket { getattr ioctl read write shutdown };
+
+search_dirs_pattern(sparewall_sftp_t, sparewalld_var_run_t, sparewall_sftp_conf_t)
+read_files_pattern(sparewall_sftp_t, sparewall_sftp_conf_t, sparewall_sftp_conf_t)
+# What it has to say goes into a file that is there for it (ssh -E).
+allow sparewall_sftp_t sparewall_sftp_conf_t:file append_file_perms;
+allow sparewall_sftp_t self:process { signal setrlimit getsched };
+allow sparewall_sftp_t self:fifo_file rw_fifo_file_perms;
+allow sparewall_sftp_t self:tcp_socket create_stream_socket_perms;
+corenet_tcp_connect_all_ports(sparewall_sftp_t)
+# Names, and the user it runs as.
+sysnet_dns_name_resolve(sparewall_sftp_t)
+auth_use_nsswitch(sparewall_sftp_t)
+# The crypto policy, and the kernel's FIPS switch.
+files_read_etc_files(sparewall_sftp_t)
+files_read_usr_files(sparewall_sftp_t)
+kernel_read_crypto_sysctls(sparewall_sftp_t)
+dev_read_urand(sparewall_sftp_t)
+miscfiles_read_localization(sparewall_sftp_t)

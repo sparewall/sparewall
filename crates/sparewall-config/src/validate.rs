@@ -3328,6 +3328,9 @@ impl Validator<'_> {
                 self.err("backup.repository", "not a restic repository");
             }
         }
+        if let Some(b) = &doc.backup {
+            self.backup_ssh(b);
+        }
         if let Some(b) = &doc.backup
             && let Some(r) = &b.retention
         {
@@ -3783,6 +3786,51 @@ impl Validator<'_> {
         }
     }
 
+    /// An `sftp:` repository needs both sides' keys: nobody is there to
+    /// answer ssh's questions.
+    fn backup_ssh(&mut self, b: &crate::model::Backup) {
+        let sftp = b
+            .repository
+            .as_deref()
+            .is_some_and(|r| r.starts_with("sftp:"));
+        let Some(s) = &b.ssh else {
+            if sftp {
+                self.err(
+                    "backup.ssh",
+                    "an sftp repository needs the node's key (backup.ssh.key) and the server's \
+                     (backup.ssh.host_keys)",
+                );
+            }
+            return;
+        };
+        if !sftp {
+            self.warn("backup.ssh", "used only with an sftp: repository");
+        }
+        if s.host_keys.is_empty() {
+            self.err("backup.ssh.host_keys", "needs the server's public host key");
+        }
+        for (i, k) in s.host_keys.iter().enumerate() {
+            let mut w = k.split(' ');
+            let word = |w: Option<&str>, more: &str| {
+                w.is_some_and(|w| {
+                    !w.is_empty()
+                        && w.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || more.contains(c))
+                })
+            };
+            // `TYPE BASE64`, and a comment as in a .pub file.
+            let ok = word(w.next().filter(|t| t.contains('-')), "-.@")
+                && word(w.next().filter(|b| b.starts_with("AAAA")), "+/=")
+                && !k.contains(['\n', '\r']);
+            if !ok {
+                self.err(
+                    format!("backup.ssh.host_keys[{i}]"),
+                    "not a public key such as \"ssh-ed25519 AAAA…\", without a host name before it",
+                );
+            }
+        }
+    }
+
     /// The CA asks at port 80 of each name, so the names lead to this
     /// firewall's WAN address, and nothing else takes the port there.
     fn http_01(&mut self, p: &str, c: &crate::model::Certificate, a: &crate::model::Acme) {
@@ -3931,6 +3979,9 @@ impl Validator<'_> {
             && let Some(c) = &b.credentials
         {
             refs.push(("backup.credentials".into(), c));
+        }
+        if let Some(s) = doc.backup.as_ref().and_then(|b| b.ssh.as_ref()) {
+            refs.push(("backup.ssh.key".into(), &s.key));
         }
         if let Some(c) = doc
             .logging
