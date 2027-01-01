@@ -273,7 +273,7 @@ fn with_ssh(error: String, said: &str) -> String {
     if let Some(l) = lines().find(|l| l.contains("Permission denied (")) {
         return format!("the server refused backup.ssh.key ({l})");
     }
-    match lines().last() {
+    match lines().next_back() {
         Some(l) => format!("{error} ({l})"),
         None => error,
     }

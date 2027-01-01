@@ -4944,7 +4944,7 @@
             ]
           },
           "confirmed": {
-            "description": "False while it waits for `Confirm`.",
+            "description": "False while it waits for `Confirm`, and once it was reverted.",
             "type": "boolean"
           },
           "hash": {
@@ -4954,6 +4954,13 @@
           "id": {
             "format": "int64",
             "type": "integer"
+          },
+          "reverted": {
+            "description": "Whether it ran but wasn't kept: discarded, or not confirmed in time. Releases before 0.16.0 don't say.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "schema": {
             "format": "int64",
@@ -7284,6 +7291,14 @@
               "application/json": {
                 "schema": {
                   "properties": {
+                    "active": {
+                      "description": "The generation the node runs, 0 for bootstrap. Releases before 0.16.0 don't say.",
+                      "format": "int64",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "generations": {
                       "items": {
                         "$ref": "#/components/schemas/org.sparewall.Firewall.Generation"
