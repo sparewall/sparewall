@@ -111,7 +111,8 @@ fn sync_views(doc: Option<&Document>, cache: &Path, dir: &Path) -> (bool, Vec<St
 
 /// [`sync_views`], with at most `room` names in all the files together.
 /// The files that shrink are written first: one that can't be written
-/// keeps its old names, and those that grow then get that much less.
+/// keeps its old names, and those that grow then grow by that much less.
+/// None of those shrinks for it: that write may fail as well.
 fn sync_views_with(
     doc: Option<&Document>,
     cache: &Path,
@@ -150,12 +151,15 @@ fn sync_views_with(
         keep.insert(file);
         let (body, kept, left_out) = view_body(doc, v, cache, room.min(filters::MAX_NAMES));
         room -= kept;
-        let old = std::fs::read_to_string(&p).ok();
-        let same = old.as_deref() == Some(body.as_str());
-        let had = old.map_or(0, |o| o.lines().count());
+        let (same, had) = match std::fs::read_to_string(&p) {
+            Ok(old) => (old == body, old.lines().count()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, 0),
+            // It may hold as many as a view can.
+            Err(_) => (false, filters::MAX_NAMES),
+        };
         if !same && kept > had {
             // Its body isn't held meanwhile: they may be large.
-            grow.push((doc, v, p, kept));
+            grow.push((doc, v, p, had, kept));
             continue;
         }
         if left_out {
@@ -165,8 +169,8 @@ fn sync_views_with(
             over += had - kept;
         }
     }
-    for (doc, v, p, planned) in grow {
-        let less = over.min(planned);
+    for (doc, v, p, had, planned) in grow {
+        let less = over.min(planned - had);
         over -= less;
         let (body, kept, left_out) = view_body(doc, v, cache, planned - less);
         if left_out {
@@ -754,38 +758,43 @@ mod tests {
         let d = doc(json!({
             "a": {"networks": ["users"], "lists": ["https://l.example/a"]},
             "b": {"networks": ["guests"], "lists": ["https://l.example/b"]},
+            "c": {"networks": ["mgmt"], "lists": ["https://l.example/c"]},
         }));
         let list = |u: &str, n: usize| {
             let names: String = (0..n).map(|i| format!("n{i}.example\n")).collect();
             std::fs::write(cached(&cache, &format!("https://l.example/{u}")), names).unwrap();
         };
-        let count = |v: &str| {
-            std::fs::read_to_string(dir.join(filters::view_file(v)))
-                .unwrap()
-                .lines()
-                .count()
+        let counts = || {
+            ["a", "b", "c"].map(|v| {
+                let f = std::fs::read_to_string(dir.join(filters::view_file(v)));
+                f.map_or(0, |f| f.lines().count())
+            })
         };
-        let sync = |fail: &str| {
+        let sync = |fail: &[&str]| {
             let write = |p: &Path, body: &str| {
-                if p.ends_with(filters::view_file(fail)) {
+                if fail.iter().any(|f| p.ends_with(filters::view_file(f))) {
                     return Err("no space left".to_string());
                 }
                 std::fs::write(p, body).map_err(|e| e.to_string())
             };
             sync_views_with(Some(&d), &cache, &dir, 6, &write)
         };
-        list("a", 1);
-        list("b", 5);
-        assert_eq!(sync("-"), (true, vec![]));
-        assert_eq!((count("a"), count("b")), (1, 5));
-        // a grows, and b has to shrink, but can't.
-        list("a", 4);
-        let (_, full) = sync("b");
-        assert_eq!((count("a"), count("b")), (1, 5));
+        list("a", 2);
+        list("c", 4);
+        assert_eq!(sync(&[]), (true, vec![]));
+        assert_eq!(counts(), [2, 0, 4]);
+        // a and b grow, and c has to shrink, but can't.
+        list("a", 3);
+        list("b", 3);
+        let (_, full) = sync(&["c"]);
+        assert_eq!(counts(), [2, 0, 4]);
         assert!(full.iter().any(|f| f.contains("no space left")), "{full:?}");
-        // Once it can, both get their share.
-        assert!(sync("-").0);
-        assert_eq!((count("a"), count("b")), (4, 2));
+        // Nor can a be written, which then keeps its own.
+        sync(&["c", "a"]);
+        assert_eq!(counts(), [2, 0, 4]);
+        // Once they can, each gets its share.
+        assert!(sync(&[]).0);
+        assert_eq!(counts(), [3, 3, 0]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
