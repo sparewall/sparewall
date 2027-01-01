@@ -83,7 +83,13 @@ export interface Schemas {
     /** PEM of the CA that signs the directory's TLS certificate, for a
      * private CA (default: the system trust store). */
     "ca"?: string | null;
-    /** `dns-01` (default) or `http-01`. */
+    /** How the CA checks that the names are yours. `dns-01` (default): a
+     * DNS record, which `dns` says how to set. `http-01`, which nodes
+     * answer from 0.16.0 on: a file the CA fetches from port 80 of each
+     * name, so they all have to lead to this firewall's WAN address.
+     * Sparewall itself answers there, and the port is open only while an
+     * order waits. Not for wildcard names, nor with a forward of TCP port
+     * 80 of that address. */
     "challenge"?: string | null;
     "directory": string;
     "dns"?: Schemas["Document.AcmeDns"] | null;

@@ -2,6 +2,7 @@
 
 mod access;
 mod acme;
+mod acme_http;
 mod author;
 mod backup;
 mod blocklists;

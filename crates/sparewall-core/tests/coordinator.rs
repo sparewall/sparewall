@@ -5038,6 +5038,40 @@ fn the_time_zone_follows_the_document() {
     assert_eq!(t.c.system().timezone.as_deref(), Some("UTC"));
 }
 
+/// #610: port 80 opens for an http-01 order, and there's nothing to open
+/// without a certificate that uses it.
+#[test]
+fn port_80_is_opened_for_http_01_only() {
+    let mut t = setup();
+    t.c.apply(example(), &opts(0, None)).unwrap();
+    let n = t.c.system().nft_scripts.len();
+    assert!(t.c.acme_http(true).is_err());
+    t.c.acme_http(false).unwrap();
+    assert_eq!(t.c.system().nft_scripts.len(), n);
+    let mut v = example();
+    // The example's web server has the port.
+    v["forwards"] = json!({});
+    v["tls"] = json!({"certificates": {"edge": {
+        "names": ["fw.example.org"],
+        "acme": {"directory": "https://ca.example/dir", "challenge": "http-01"}
+    }}});
+    t.c.apply(v, &opts(1, None)).unwrap();
+    t.c.acme_http(true).unwrap();
+    t.c.acme_http(false).unwrap();
+    let run = &t.c.system().nft_scripts[n..];
+    assert_eq!(run.len(), 2);
+    assert!(
+        run[0].ends_with("acme_http { 80 timeout 60s }\n"),
+        "{}",
+        run[0]
+    );
+    assert!(
+        run[1].ends_with("delete element inet sparewall acme_http { 80 }\n"),
+        "{}",
+        run[1]
+    );
+}
+
 /// #331: a scheduled rule's gates follow its schedule, in the document's
 /// zone: set when the table loads, and changed only when a schedule
 /// starts or ends.

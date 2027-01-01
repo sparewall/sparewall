@@ -2370,6 +2370,24 @@ impl<S: System> Coordinator<S> {
         Some(Value::Object(out))
     }
 
+    /// Let the CA's http-01 requests in from the WAN, for a minute at a
+    /// time, or no longer (#610). Nothing to close without a certificate
+    /// that asks for it: the ruleset has no such set then.
+    pub fn acme_http(&mut self, open: bool) -> Result<(), Error> {
+        let asked = self
+            .active_document()?
+            .is_some_and(|d| sparewall_render::nft::acme_http_ifaces(&d).is_some());
+        match (asked, open) {
+            (true, _) => self
+                .sys
+                .nft_script(sparewall_render::nft::acme_http_script(open)),
+            (false, false) => Ok(()),
+            (false, true) => Err(Error::Apply(
+                "no certificate of the running configuration uses http-01".into(),
+            )),
+        }
+    }
+
     fn set_schedules(
         &mut self,
         doc: &Document,

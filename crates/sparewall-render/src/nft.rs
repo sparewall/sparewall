@@ -1385,6 +1385,20 @@ pub(crate) fn render(doc: &Document, node: &str, out: &mut Rendered) -> Result<(
         }
     }
     service_rules(doc, &mut input);
+    if let Some(ifs) = acme_http_ifaces(doc) {
+        // Empty but while an order waits, and the port with it closed.
+        writeln!(
+            sc.sets,
+            "\tset {ACME_HTTP_SET} {{\n\t\ttype inet_service\n\t\tflags timeout\n\t}}"
+        )
+        .unwrap();
+        writeln!(
+            input,
+            "iifname {} tcp dport @{ACME_HTTP_SET} accept comment \"service:acme-http-01\"",
+            ifset(&ifs)
+        )
+        .unwrap();
+    }
     input.push_str(&raw_at_hook(doc, RawHook::Input));
     let mut in_map: Vec<String> = Vec::new();
     for (from, to, _, _) in &policies {
@@ -2431,6 +2445,34 @@ fn service_rules(doc: &Document, input: &mut String) {
             )
             .unwrap();
         }
+    }
+}
+
+/// The set with port 80 in it while a certificate order waits for the CA
+/// to ask there (#610).
+const ACME_HTTP_SET: &str = "acme_http";
+
+/// The WAN interfaces a CA's http-01 request comes in on, if a certificate
+/// uses that challenge.
+pub fn acme_http_ifaces(doc: &Document) -> Option<Vec<String>> {
+    let asked = doc.tls.iter().flat_map(|t| t.certificates.values());
+    let asked = asked
+        .filter_map(|c| c.acme.as_ref())
+        .any(|a| a.challenge.as_deref() == Some("http-01"));
+    let ifs = wan_input_ifaces(doc);
+    (asked && !ifs.is_empty()).then_some(ifs)
+}
+
+/// Open port 80 for a minute from now, or close it. Adding the element
+/// first has the delete find one, and lets a later minute replace it.
+pub fn acme_http_script(open: bool) -> &'static str {
+    if open {
+        "add element inet sparewall acme_http { 80 timeout 60s }\n\
+         delete element inet sparewall acme_http { 80 }\n\
+         add element inet sparewall acme_http { 80 timeout 60s }\n"
+    } else {
+        "add element inet sparewall acme_http { 80 timeout 60s }\n\
+         delete element inet sparewall acme_http { 80 }\n"
     }
 }
 

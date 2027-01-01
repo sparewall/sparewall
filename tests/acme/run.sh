@@ -1,7 +1,8 @@
 #!/bin/bash
 # ACME end to end: Pebble (a test CA) validates DNS-01 challenges that the
 # coordinator publishes to BIND with RFC 2136 dynamic updates, and then
-# the same through lego (its RFC 2136 provider) in the lego provider image.
+# the same through lego (its RFC 2136 provider) in the lego provider image,
+# and HTTP-01 challenges that the coordinator answers itself.
 #
 #   tests/acme/run.sh          (needs podman, nsupdate and dig)
 set -euo pipefail
@@ -40,6 +41,7 @@ $TTL 60
 ns  IN A   127.0.0.1
 fw  IN A   127.0.0.1
 vpn IN A   127.0.0.1
+elsewhere IN A 127.0.0.1
 ZONE
 chmod -R a+rwX "$WORK/zones"
 
@@ -73,7 +75,7 @@ done
 cd "$HERE/../.."
 LEGO_IMAGE=${LEGO_IMAGE:-localhost/sparewall-lego:test}
 podman build -q -t "$LEGO_IMAGE" image/providers/lego >/dev/null
-for t in against_pebble against_pebble_with_lego; do
+for t in against_pebble against_pebble_by_http against_pebble_with_lego; do
     # SPAREWALL_NO_HOST_RUN: run podman directly, even if the runner itself
     # is a systemd service.
     ACME_DIRECTORY=https://localhost:14000/dir \
