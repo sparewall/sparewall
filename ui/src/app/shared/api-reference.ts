@@ -71,7 +71,11 @@ export function apiReference(doc: OpenApi): Interface[] {
     if (!op || !path.startsWith(PREFIX)) continue;
     const method = path.slice(PREFIX.length);
     const iface = method.slice(0, method.lastIndexOf('.'));
-    const reply = op.responses?.['200']?.content?.['application/json']?.schema;
+    const content = op.responses?.['200']?.content;
+    // A call that only streams has a record's schema: the reply, or an error.
+    const reply =
+      content?.['application/json']?.schema ??
+      content?.['application/json-seq']?.schema?.oneOf?.[0];
     const call: Call = {
       method,
       interface: iface,

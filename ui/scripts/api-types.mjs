@@ -99,6 +99,9 @@ export type ApiError = Schemas['Error'];
 export interface Calls {
 `;
 const json = (c) => c?.content?.['application/json']?.schema;
+// A call that only streams has a record's schema: the reply, or an error,
+// which the client throws.
+const reply = (c) => json(c) ?? c?.content?.['application/json-seq']?.schema.oneOf[0];
 for (const [path, item] of Object.entries(doc.paths)) {
   const op = item.post;
   if (!path.startsWith('/call/') || !op) continue;
@@ -106,7 +109,7 @@ for (const [path, item] of Object.entries(doc.paths)) {
   out += comment(op.description ?? op.summary, 1);
   out += `  ${quote(path.slice('/call/'.length))}: {\n`;
   out += `    parameters: ${type(json(op.requestBody) ?? { type: 'object', additionalProperties: false }, 2)};\n`;
-  out += `    reply: ${type(json(op.responses['200']), 2)};\n`;
+  out += `    reply: ${type(reply(op.responses['200']), 2)};\n`;
   out += `    role: ${quote(op['x-sparewall-role'] ?? 'none')};\n`;
   out += `    streams: ${streams};\n`;
   out += '  };\n';

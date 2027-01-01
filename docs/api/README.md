@@ -30,19 +30,46 @@ curl -sk -H "Authorization: Bearer $TOKEN" --json '{"limit": 5}' \
     https://fw1/call/org.sparewall.Firewall.History
 ```
 
-A method that streams (`Subscribe`) takes `?more=true` and answers with
-an RFC 7464 JSON text sequence (`application/json-seq`): each reply is
-a record (RS, JSON, LF), until the connection closes. Any other
-method refuses `?more=true` with a 400.
+### Streams
+
+With `?more=true`, a method that streams answers with an RFC 7464 JSON
+text sequence (`application/json-seq`): each reply is a record (RS, JSON,
+LF). There are seven, and any other method refuses `?more=true` with a
+400:
+
+| Method | `?more=true` | It ends |
+| --- | --- | --- |
+| `Firewall.Subscribe` | optional; without it, you only get the first event | when you close the connection |
+| `Diagnostics.FollowLogs`, `FollowHits` | needed | when you close the connection |
+| `Diagnostics.Capture` | optional | after the record with `end`, which says why |
+| `Diagnostics.Ping`, `Traceroute`, `Lookup` | optional | after the record with `exit`, the tool's exit status |
+
+- **The first record** of `Subscribe` is an event of type `subscribed`,
+  and that of `FollowLogs` and `FollowHits` has no entry. It says that the
+  stream has started: whatever happens from then on is in it.
+- **An error comes as the last record,** also when the call is refused at
+  once, since the status is 200 by then. It looks like the body of any
+  other [error](#errors): a record with `error` is one, and no reply has
+  that field. A call refused before the stream starts has a status of
+  its own, as for a wrong or expired token. One with no token at all is
+  refused in the stream.
+- **A connection that closes without a last record** was cut: the node
+  went down, or restarted. A stream that ends by itself says so.
 
 ## What a later release may add
 
 Within 1.x, a call keeps its parameters and its role, and its reply keeps
 its fields, but a release may add to both. So ignore a reply field you
 don't know; the description leaves replies open for that. Parameters are
-closed: a node refuses one it doesn't know, so check the node's version
-before sending one that a later release added. The design has
-[everything 1.x promises](../design.md#what-1x-promises).
+closed: a node refuses one it doesn't know, with `InvalidParameter`, and
+does nothing. That holds since 0.15.0; up to 0.14.2, a node ignores one
+on any method that takes parameters, and goes on without it. The design
+has [everything 1.x promises](../design.md#what-1x-promises).
+
+- **The node's version** is `update.running` in `Status`'s reply. Check
+  it before sending a parameter that a later release added.
+- **The description's `info.version`** is the API's version, not a
+  node's: `0.1` before Sparewall 1.0, then `1` for as long as 1.x lasts.
 
 - **`Status`:** `Status.Sync`, `Status.Health` and the others describe
   its parts.
@@ -110,7 +137,7 @@ Both forms stay as they are through 1.x.
 
 | Status | Errors |
 | --- | --- |
-| 400 | `NotSupported`, `InvalidParameter`; a malformed call |
+| 400 | `NotSupported`, `InvalidParameter`, `ExpectedMore`; a malformed call |
 | 401 | `PermissionDenied` with role `none`: no valid credentials |
 | 403 | `PermissionDenied`: the role does not allow the call |
 | 404 | `NotFound`, `MethodNotFound`, `InterfaceNotFound`; `Httpd.NotFound`: no such path |
@@ -119,7 +146,7 @@ Both forms stay as they are through 1.x.
 | 413 | `Httpd.TooLarge`: a request body over 4 MiB |
 | 422 | `ValidationFailed` |
 | 502 | `Httpd.Unavailable`: the coordinator did not answer |
-| 503 | `PeerUnreachable` |
+| 503 | `PeerUnreachable`, `ServiceUnavailable` |
 | 500 | Anything else (`ApplyFailed`) |
 
 The `org.sparewall.Httpd` errors are the gateway's own, and have no
