@@ -15,7 +15,7 @@ const PLAIN = new Set(
   established extra fairness filters forwarders forwards from gateway generations group
   hairpin hash hold hook hostname hourly intercept interval kea keepalive key keys kill
   last lease length limit listen lists lockout log logging management max members name
-  metrics minutes mode monthly names network networks nodes objects offload
+  metrics minutes mode monthly names network networks node nodes objects offload
   options order overhead pair password peer peers ping policy pool port ports position post
   preempt prefix preshared primary priority private proto protocol provider
   public quantum rate raw records refresh remote resolved repository reservation reservations retention role route

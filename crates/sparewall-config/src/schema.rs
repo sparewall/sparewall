@@ -492,6 +492,13 @@ mod tests {
         assert_eq!(rev(serde_json::json!({"alias": "nas"})), 14);
     }
 
+    /// The node's own lookups (#659).
+    #[test]
+    fn serve_node_needs_revision_15() {
+        let doc = serde_json::json!({"schema": 1, "dns": {"enabled": true, "serve_node": false}});
+        assert_eq!(revision(&doc), 15);
+    }
+
     /// Hosts by suffix on a delegated network need revision 6, though
     /// `suffixes` is from 5: earlier releases refuse them there (#245).
     #[test]
