@@ -238,11 +238,16 @@ wait_screen "Health   ok"
 vm 'test ! -e /etc/issue' || screen_fail "/etc/issue masks /run/issue"
 label=$(vm 'ls -Z /run/sparewall-console/issue') || screen_fail "no screen file"
 [[ $label == *:sparewalld_issue_t:* ]] || screen_fail "the file is labelled $label"
-# The machine's own screen: kmscon runs agetty. Its pixels aren't checked.
+# The machine's own screen: kmscon runs agetty, and both stay up. Its pixels
+# aren't checked.
 [ "$(vm 'systemctl is-active kmsconvt@tty1' || true)" = active ] \
     || screen_fail "kmsconvt@tty1 is not active"
-child=$(vm 'ps -o args= --ppid "$(pgrep -x kmscon)"' || true)
-[[ $child == *agetty* ]] || screen_fail "kmscon does not run agetty: $child"
+pid=$(vm 'systemctl show -P MainPID kmsconvt@tty1' || true)
+[[ $pid =~ ^[1-9][0-9]*$ ]] || screen_fail "kmsconvt@tty1 has MainPID '$pid'"
+child=$(vm "ps -o args= --ppid $pid" || true)
+[[ $child == *agetty* ]] || screen_fail "kmsconvt@tty1 (MainPID $pid) does not run agetty: '$child'"
+restarts=$(vm 'systemctl show kmsconvt@tty1 -p NRestarts --value' || true)
+[ "$restarts" = 0 ] || screen_fail "kmsconvt@tty1 restarted: NRestarts='$restarts'"
 
 log "an unconfirmed change reverts"
 vm 'sudo sparewall set "policy.mgmt->self.action=reject" --confirm 15 --no-prompt'
