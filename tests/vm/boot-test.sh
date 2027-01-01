@@ -42,7 +42,7 @@ CRED=$(base64 -w0 identity.json)
 # and longer than systemd waits for a device by default (#599).
 SLOW=$(base64 -w0 <<'CONF'
 [Service]
-ExecStartPre=/bin/sh -c "test -e /var/lib/sparewall/slowed || { touch /var/lib/sparewall/slowed; sleep 60; }"
+ExecStartPre=/bin/sh -c "test -e /var/lib/slowed || { touch /var/lib/slowed; sleep 60; }"
 CONF
 )
 # A software TPM 2.0 for the node; it ends when QEMU does. A new state
@@ -125,7 +125,8 @@ log "up: $(vm uname -r)"
 usec() { vm "systemctl show $1 -p $2 --value"; }
 began=$(usec sparewall-label-sysroot.service ExecMainStartTimestampMonotonic)
 booted=$(usec boot.mount ActiveEnterTimestampMonotonic)
-[ "$began" -gt 60000000 ] || fail "the walk of /sysroot was not held up (started at $began us)"
+held=$((began - $(usec sparewall-label-sysroot.service InactiveExitTimestampMonotonic)))
+[ "$held" -ge 60000000 ] || fail "the walk of /sysroot was held up for $held us only"
 [ "$booted" -gt 0 ] && [ "$booted" -lt "$began" ] \
     || fail "/boot was mounted at $booted us, not before the walk of /sysroot at $began us"
 full_audit vm fw1
