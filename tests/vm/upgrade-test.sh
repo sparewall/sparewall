@@ -286,6 +286,19 @@ fi
 at fw1 "SPAREWALL_TOKEN=$TOKEN sparewall status" >/dev/null \
     || fail "the token made on $FROM is refused"
 
+log "each upgraded node has the console login screen (#590)"
+for n in $NODES; do
+    # The upgrade's /etc merge has to drop the old release's link, which
+    # would mask /run/issue.
+    at "$n" 'test ! -e /etc/issue && test ! -L /etc/issue' || fail "$n still has /etc/issue"
+    at "$n" 'grep -qx no-issue /etc/kmscon/kmscon.conf' || fail "$n's kmscon.conf has no no-issue"
+    [ "$(at "$n" 'systemctl is-active sparewall-issue.path' || true)" = active ] \
+        || fail "$n's sparewall-issue.path is not active"
+    # Through the link to the file the coordinator writes: the fallback it
+    # dangles to names no node.
+    wait_for 30 "$n's login screen names it" at "$n" "sudo grep -qF '$n' /run/issue"
+done
+
 if [ "$MODE" = pair ]; then
     log "the gateway moved once, and the connection carried over"
     cat gateway.log

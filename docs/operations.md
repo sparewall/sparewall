@@ -1379,6 +1379,27 @@ The coordinator rewrites the banner (`/run/motd.d/50-sparewall`) within
 seconds of a change and removes it when it stops; each version shows
 when it was written.
 
+**Before login**, both consoles, the machine's own screen and the serial
+console, show the Sparewall logo with the node's facts beside it: the
+Sparewall version, the node's name, its role (in a pair, with the other
+node's name, as "in sync with" or "paired with" it), its health level,
+and `admin@ADDRESS` for SSH, with the web UI's address too when
+`management.web` is on. The address is the node's own on the management
+network, never the shared one; where the document gives it no static
+address there, as for a DHCP client, no address is shown. A node with no
+configuration yet says how to apply one instead. Anyone at the console
+can read the screen without logging in, so it leaves out check names,
+messages and update notices: a level other than ok says to log in for
+details.
+
+The screen follows a change within seconds. While the coordinator isn't
+running (not yet started, stopped or crashed), it says "Sparewall is not
+running on this node." and shows no facts. The machine's own screen goes
+dark after ten minutes idle (kmscon's default), and any key wakes it.
+Both consoles read `/run/issue`, a link to the file the coordinator
+writes, `/run/sparewall-console/issue`. An `/etc/issue` of your own
+would replace the screen on both.
+
 **In the web UI**, the status page and the node's dot in the toolbar
 are read again on each of the node's events, and every 30 seconds while
 the page is visible. If the node stops answering, the page says "Health
