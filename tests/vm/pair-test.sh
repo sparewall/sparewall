@@ -294,6 +294,31 @@ check_wan6() { # master backup
 wait_for 30 "fw1 reaches the outside" egress fw1
 check_wan fw1 fw2
 
+# keepalived (2.3.4 to 2.4.3 at least) takes the whole sync group out of
+# MASTER for a few seconds at a reload that adds an instance to it, and
+# comes back without the IPv6 default route, which it still counts as
+# set. The master's coordinator reloads keepalived once more, which puts
+# the route back and moves no address.
+log "the master's IPv6 default route outlives a network added to the pair"
+route6() { at "$1" 'ip -6 route show default' | grep 'via 2001:db8:10::fffe dev swwan' >/dev/null; }
+at fw1 'sudo sparewall merge -f - --confirm 0' <<'JSON'
+{"networks": {"added": {"port": "trunk", "vlan": 40, "vrid": 40, "vip": "10.40.0.1/24",
+                        "addresses": {"fw1": "10.40.0.2/24", "fw2": "10.40.0.3/24"}}},
+ "zones": {"added": {"networks": ["added"]}}}
+JSON
+wait_for 120 "fw1 in sync with the added network" in_sync fw1
+wait_for 60 "fw2 in sync with the added network" in_sync fw2
+wait_for 30 "fw1 is the master with the added network" is_master fw1
+wait_for 60 "fw1 (master) has its IPv6 default route again after a network was added" route6 fw1
+check_wan fw1 fw2
+echo '{"networks": {"added": null}, "zones": {"added": null}}' \
+    | at fw1 'sudo sparewall merge -f - --confirm 0'
+wait_for 120 "fw1 in sync without the added network" in_sync fw1
+wait_for 60 "fw2 in sync without the added network" in_sync fw2
+wait_for 30 "fw1 is the master without the added network" is_master fw1
+wait_for 60 "fw1 (master) has its IPv6 default route after a network was removed" route6 fw1
+check_wan fw1 fw2
+
 log "nothing the pair serves inside answers from the WAN (#363)"
 # At the gateway addresses, on the master, and at each node's own WAN
 # address, which the ISP reaches from one of the nodes' private subnet.
