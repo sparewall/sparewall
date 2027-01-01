@@ -28,6 +28,7 @@ mod lease;
 mod listeners;
 mod motd;
 mod network;
+mod node_dns;
 mod ntp_nts;
 mod peer;
 mod qos_metrics;
@@ -647,6 +648,13 @@ fn run(args: Args) -> Result<(), String> {
                     std::future::pending::<()>().await
                 }
                 dns_listen::dns_listen_loop(core.clone(), tx.clone()).await
+            } => Ok(()),
+            () = async {
+                // A fake system's lookups are the test host's.
+                if args.fake_system {
+                    std::future::pending::<()>().await
+                }
+                node_dns::node_dns_loop(core.clone(), tx.clone()).await
             } => Ok(()),
             () = async {
                 // A fake system has no chrony.

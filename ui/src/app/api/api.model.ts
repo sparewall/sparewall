@@ -315,6 +315,10 @@ export interface Schemas {
     /** Extra local names: each an address, a list of them (IPv4 or IPv6),
      * or `{ alias: <name> }`, answered with that name's addresses. */
     "records"?: Record<string, Schemas["Document.DnsRecord"]>;
+    /** The firewall's own lookups use this resolver too, while it can
+     * answer, else the DNS servers DHCP gives the node (#659). Default
+     * true. With `false`, always DHCP's. */
+    "serve_node"?: boolean | null;
     /** PEM of a CA that signs a TLS forwarder's certificate, for a private
      * resolver: trusted for every TLS forwarder, besides the system
      * trust store. */
