@@ -3774,14 +3774,51 @@ impl Validator<'_> {
                         }
                     }
                 },
-                "http-01" => {
-                    self.warn(format!("{p}.acme.challenge"), "http-01 is not built in yet")
-                }
+                "http-01" => self.http_01(&p, c, a),
                 other => self.err(
                     format!("{p}.acme.challenge"),
                     format!("unknown challenge {other:?}"),
                 ),
             }
+        }
+    }
+
+    /// The CA asks at port 80 of each name, so the names lead to this
+    /// firewall's WAN address, and nothing else takes the port there.
+    fn http_01(&mut self, p: &str, c: &crate::model::Certificate, a: &crate::model::Acme) {
+        let doc = self.doc;
+        let challenge = format!("{p}.acme.challenge");
+        for (i, n) in c.names.iter().enumerate() {
+            if n.starts_with("*.") {
+                self.err(
+                    format!("{p}.names[{i}]"),
+                    "http-01 can't prove a wildcard name: use dns-01",
+                );
+            }
+        }
+        if a.dns.is_some() {
+            self.warn(format!("{p}.acme.dns"), "not used with http-01");
+        }
+        if doc.networks_with_role(NetworkRole::Wan).next().is_none() {
+            self.err(
+                challenge,
+                "http-01 needs a network with role wan, where the CA asks",
+            );
+        } else if let Some(f) = wan_http_forward(doc) {
+            self.err(
+                challenge,
+                format!(
+                    "forwards.{} takes TCP port 80 of the WAN address, where the CA asks for \
+                     {p}: use dns-01, or give the forward another port or address (dst)",
+                    seg(f)
+                ),
+            );
+        } else {
+            self.warn(
+                challenge,
+                "opens port 80 to the internet while an order waits for the CA, about a minute \
+                 each time; only the challenge is answered there",
+            );
         }
     }
 
@@ -3958,6 +3995,31 @@ pub fn wan_udp_forward(doc: &Document, port: u16) -> Option<&str> {
             f.proto == "udp"
                 && wan_zone(doc, f.from.as_deref().unwrap_or("wan"))
                 && match_has_port(doc, &f.dport, port)
+        })
+        .map(|(n, _)| n.as_str())
+}
+
+/// The forward that takes TCP port 80 of a WAN address of the firewall's
+/// own, if any. Not one for an address of its own (`dst`), such as one of
+/// `extra_vips`.
+fn wan_http_forward(doc: &Document) -> Option<&str> {
+    // A WAN address from DHCP isn't known here: a `dst` filled as the node
+    // runs, or of every address, may have it.
+    let own: Vec<Ipv4Addr> = doc
+        .networks_with_role(NetworkRole::Wan)
+        .flat_map(|(_, n)| n.addresses.values().chain(n.vip.iter()))
+        .map(|a| a.0.addr())
+        .chain([Ipv4Addr::UNSPECIFIED])
+        .collect();
+    doc.forwards
+        .iter()
+        .find(|(_, f)| {
+            f.proto == "tcp"
+                && wan_zone(doc, f.from.as_deref().unwrap_or("wan"))
+                && match_has_port(doc, &f.dport, 80)
+                && f.dst
+                    .as_ref()
+                    .is_none_or(|m| own.iter().any(|a| match_may_have_addr(doc, m, *a)))
         })
         .map(|(n, _)| n.as_str())
 }

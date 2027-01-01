@@ -2722,6 +2722,65 @@ fn a_pairs_nodes_answer_on_their_own_addresses() {
     assert!(!r.files["dns/unbound.conf"].contains("interface: 192.0.2.2\n"));
 }
 
+/// Load `script` in a namespace and have an outside host try each port on
+/// its WAN; `want` says whether it's open.
+fn probe_wan(script: &str, probes: &[(&str, &str)]) {
+    let available = Command::new("unshare")
+        .args([
+            "-rn",
+            "sh",
+            "-c",
+            "unshare -n true && nft --version && ip -V && python3 -V",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !available {
+        // CI sets this, so the probe can't be skipped there unnoticed.
+        assert!(
+            std::env::var_os("SPAREWALL_REQUIRE_NETNS").is_none(),
+            "no unprivileged namespaces, nft, ip or python3"
+        );
+        eprintln!("skipping the WAN probe: no unprivileged namespaces, nft, ip or python3");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "sparewall-wan-probe-{}-{}",
+        std::process::id(),
+        PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ruleset = dir.join("ruleset.nft");
+    std::fs::write(&ruleset, script).unwrap();
+    let probe = format!("{}/tests/wan-probe.sh", env!("CARGO_MANIFEST_DIR"));
+    let list: Vec<&str> = probes.iter().map(|(p, _)| *p).collect();
+    let out = Command::new("unshare")
+        .arg("-rn")
+        .arg("sh")
+        .arg(&probe)
+        .arg(&ruleset)
+        .arg("wan0")
+        .arg(list.join(" "))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "the probe failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut got: Vec<&str> = stdout.lines().collect();
+    got.sort_unstable();
+    let mut want: Vec<String> = probes.iter().map(|(p, s)| format!("{p} {s}")).collect();
+    want.sort_unstable();
+    assert_eq!(got, want, "\n{script}");
+}
+
+/// Tests run side by side, each with a directory of its own.
+static PROBE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// #363: whatever the policies say, the WAN never reaches DNS, DHCP or NTP
 /// on the node. Validation refuses a policy that opens them, so this one
 /// bypasses it, and a real ruleset in a namespace takes packets from an
@@ -2755,53 +2814,7 @@ fn wan_services_stay_closed_whatever_the_policy() {
         ("6/udp:5353", "open"),
         ("6/tcp:5353", "open"),
     ];
-    let available = Command::new("unshare")
-        .args([
-            "-rn",
-            "sh",
-            "-c",
-            "unshare -n true && nft --version && ip -V && python3 -V",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !available {
-        // CI sets this, so the probe can't be skipped there unnoticed.
-        assert!(
-            std::env::var_os("SPAREWALL_REQUIRE_NETNS").is_none(),
-            "no unprivileged namespaces, nft, ip or python3"
-        );
-        eprintln!("skipping the WAN probe: no unprivileged namespaces, nft, ip or python3");
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!("sparewall-wan-probe-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let ruleset = dir.join("ruleset.nft");
-    std::fs::write(&ruleset, script).unwrap();
-    let probe = format!("{}/tests/wan-probe.sh", env!("CARGO_MANIFEST_DIR"));
-    let list: Vec<&str> = probes.iter().map(|(p, _)| *p).collect();
-    let out = Command::new("unshare")
-        .arg("-rn")
-        .arg("sh")
-        .arg(&probe)
-        .arg(&ruleset)
-        .arg("wan0")
-        .arg(list.join(" "))
-        .output()
-        .unwrap();
-    std::fs::remove_dir_all(&dir).ok();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "the probe failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let mut got: Vec<&str> = stdout.lines().collect();
-    got.sort_unstable();
-    let mut want: Vec<String> = probes.iter().map(|(p, s)| format!("{p} {s}")).collect();
-    want.sort_unstable();
-    assert_eq!(got, want, "\n{script}");
+    probe_wan(script, &probes);
 }
 
 /// #357: NTS on every server, and a private CA beside the configuration.
@@ -3782,4 +3795,51 @@ fn a_name_cannot_leave_its_quotes() {
         script.contains("forward:x__}_}_table inet other {}_#"),
         "{script}"
     );
+}
+
+/// Port 80 is closed on the WAN but while a certificate order waits for
+/// the CA's http-01 request (#610), over both families, and the element
+/// that opens it can be set again and taken away at any time.
+#[test]
+fn port_80_opens_for_a_certificate_order_only() {
+    let doc = |challenge: &str| {
+        let mut v = sparewall_config::to_value(&ipv6_two_nic());
+        sparewall_config::merge_patch(
+            &mut v,
+            &serde_json::json!({"tls": {"certificates": {"edge": {
+                "names": ["fw.example.org"],
+                "acme": {"directory": "https://ca.example/dir", "challenge": challenge}
+            }}}}),
+        );
+        sparewall_config::from_value(v).unwrap()
+    };
+    let script = |d| {
+        let r = render(&d, "fw1").unwrap();
+        r.files[&format!("nftables/{}", nft::SCRIPT)].clone()
+    };
+    assert!(!script(doc("dns-01")).contains("acme"));
+    let closed = script(doc("http-01"));
+    assert!(
+        closed.contains(
+            "iifname \"wan0\" tcp dport @acme_http accept comment \"service:acme-http-01\""
+        ),
+        "{closed}"
+    );
+    let (open, close) = (nft::acme_http_script(true), nft::acme_http_script(false));
+    for (script, state) in [
+        (closed.clone(), "closed"),
+        (format!("{closed}\n{open}"), "open"),
+        (format!("{closed}\n{open}{open}"), "open"),
+        (format!("{closed}\n{open}{close}"), "closed"),
+        (format!("{closed}\n{close}"), "closed"),
+    ] {
+        probe_wan(
+            &script,
+            &[
+                ("4/tcp:80", state),
+                ("6/tcp:80", state),
+                ("4/tcp:8080", "closed"),
+            ],
+        );
+    }
 }

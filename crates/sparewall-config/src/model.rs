@@ -1528,7 +1528,13 @@ pub struct Acme {
     pub directory: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
-    /// `dns-01` (default) or `http-01`.
+    /// How the CA checks that the names are yours. `dns-01` (default): a
+    /// DNS record, which `dns` says how to set. `http-01`, which nodes
+    /// answer from 0.16.0 on: a file the CA fetches from port 80 of each
+    /// name, so they all have to lead to this firewall's WAN address.
+    /// Sparewall itself answers there, and the port is open only while an
+    /// order waits. Not for wildcard names, nor with a forward of TCP port
+    /// 80 of that address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

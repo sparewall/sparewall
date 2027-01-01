@@ -579,6 +579,75 @@ fn rejects_unknown_providers() {
     assert!(has_error(&d, "neither rfc2136 nor a lego provider code"));
 }
 
+/// #610: the CA asks for an http-01 challenge on port 80 of the WAN
+/// address, so nothing else may take it there.
+#[test]
+fn http_01_needs_port_80_of_the_wan() {
+    let with = |names: serde_json::Value, more: serde_json::Value| {
+        let mut v = json!({"tls": {"certificates": {"edge": {
+            "names": names,
+            "acme": {"directory": "https://ca.example/dir", "challenge": "http-01"}
+        }}}});
+        crate::merge_patch(&mut v, &more);
+        edit(PAIR, v)
+    };
+    let ok = with(json!(["fw.example.org"]), json!({}));
+    assert_valid(&ok);
+    assert!(
+        warnings(&ok)
+            .iter()
+            .any(|w| w.contains("edge.acme.challenge") && w.contains("opens port 80")),
+        "{:?}",
+        warnings(&ok)
+    );
+    let d = with(json!(["fw.example.org", "*.example.org"]), json!({}));
+    assert!(has_error(
+        &d,
+        "edge.names[1]: http-01 can't prove a wildcard"
+    ));
+
+    let (wan, net) = ok
+        .networks_with_role(model::NetworkRole::Wan)
+        .next()
+        .unwrap();
+    let own = net.vip.as_ref().unwrap().0.addr().to_string();
+    let web = |f: serde_json::Value| {
+        let mut f = f;
+        f["to"] = json!("192.0.2.25");
+        with(json!(["fw.example.org"]), json!({"forwards": {"web": f}}))
+    };
+    for f in [
+        json!({"proto": "tcp", "dport": 80}),
+        json!({"proto": "tcp", "dport": [443, 80]}),
+        json!({"proto": "tcp", "dport": "1-1024"}),
+        json!({"proto": "tcp", "dport": 80, "src": "192.0.2.0/24"}),
+        json!({"proto": "tcp", "dport": 80, "dst": own}),
+    ] {
+        let d = web(f.clone());
+        assert!(
+            has_error(&d, "edge.acme.challenge: forwards.web takes TCP port 80"),
+            "{f}: {:?}",
+            error_paths(&d)
+        );
+    }
+    for f in [
+        json!({"proto": "tcp", "dport": 8080, "to_port": 80}),
+        json!({"proto": "udp", "dport": 80}),
+        json!({"proto": "tcp", "dport": 80, "dst": "192.0.2.200"}),
+    ] {
+        let d = web(f.clone());
+        assert!(!has_error(&d, "challenge"), "{f}: {:?}", error_paths(&d));
+    }
+    // Without the challenge, the forward is fine.
+    let mut d = web(json!({"proto": "tcp", "dport": 80}));
+    d.tls = None;
+    assert!(!has_error(&d, "forwards.web"), "{:?}", error_paths(&d));
+    // No WAN, nowhere to ask.
+    let mut d = ok.clone();
+    d.networks.get_mut(wan).unwrap().role = Default::default();
+    assert!(has_error(&d, "needs a network with role wan"));
+}
+
 /// Certificate names become file and secret names: no separators or
 /// traversal (#38 review).
 #[test]

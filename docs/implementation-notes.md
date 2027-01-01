@@ -720,7 +720,6 @@ through the cut network do not survive that long a stall.
 
 ## Not built yet
 
-- ACME `http-01`.
 - An alternative DHCP provider, such as networkd's DHCP server (#146).
   Builds before 0.1.0 accepted `dhcp.provider: networkd` and then
   rendered nothing, silently turning DHCP off. Releases refused it as
