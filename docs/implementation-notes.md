@@ -483,6 +483,15 @@ Where the implementation departs from, or settles open questions in,
   after a failover the UI asks for the password again. Failed logins are
   counted per user name in memory, at most five in 15 minutes, and each
   failure answers a second late.
+- **The node's own lookups** go through systemd-resolved, which sends
+  them to Unbound on loopback while that can answer (#659). resolved asks
+  a global server with the domain `~.` before any link's and never falls
+  back when it fails, so `sparewalld` makes the choice, in a file that a
+  drop-in of resolved's links to, and reloads it. It asks Unbound for the
+  root zone's NS records: they're signed, so an answer means that Unbound
+  runs, reaches its servers, and that the clock is right. To change back
+  it writes empty settings, since resolved keeps a domain that is only
+  gone from its files.
 - **Kea pings an address before offering it** (its open-source
   `ping_check` hook, #52): one echo request, a 200 ms timeout, and no
   ping for an address leased in the last 60 s. An answer means a host is

@@ -970,6 +970,14 @@
             "description": "Extra local names: each an address, a list of them (IPv4 or IPv6),\nor `{ alias: <name> }`, answered with that name's addresses.",
             "type": "object"
           },
+          "serve_node": {
+            "description": "The firewall's own lookups use this resolver too, while it can\nanswer, else the DNS servers DHCP gives the node (#659). Default\ntrue. With `false`, always DHCP's.",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "x-since": 15
+          },
           "tls_ca": {
             "description": "PEM of a CA that signs a TLS forwarder's certificate, for a private\nresolver: trusted for every TLS forwarder, besides the system\ntrust store.",
             "type": [

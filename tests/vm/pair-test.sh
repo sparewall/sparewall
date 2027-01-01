@@ -601,6 +601,15 @@ listen_ok() {
     status "$1" | jq -e '.health.checks[] | select(.name == "dns-listen") | .level == "ok"' >/dev/null
 }
 wait_for 60 "fw2's (backup) dns-listen check" listen_ok fw2
+# Each node's own lookups use its own resolver, on loopback, whichever
+# holds the gateway addresses (#659).
+own_dns() {
+    local d a
+    d=$(at "$1" 'resolvectl dns') && a=$(at "$1" 'getent ahostsv4 printer.home.arpa') \
+        && grep -q '^Global: 127.0.0.1$' <<<"$d" && grep -q '^192.0.2.9 ' <<<"$a"
+}
+wait_for 90 "fw1's lookups to use its own resolver" own_dns fw1
+wait_for 90 "fw2's (backup) lookups to use its own resolver" own_dns fw2
 
 log "a blocklist is fetched once for the pair, and the backup takes the master's copy (#410)"
 # A publisher may refuse a second fetch of the same list (CrowdSec's
