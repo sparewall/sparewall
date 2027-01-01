@@ -303,6 +303,9 @@ mod tests {
         f.address = Some("2001:db8:1234:5678:9abc:def0:1234:5678".parse().unwrap());
         let p = plain(&render(&f));
         assert!(p.lines().all(|l| l.chars().count() <= 80));
+        // SSH fits it; the URL, which is longer, is left out.
+        assert!(p.contains("SSH      admin@2001:db8:1234:5678:9abc:def0:1234:5678"));
+        assert!(!p.contains("https://"));
         // Wherever it appears, it appears whole.
         assert_eq!(
             p.matches("2001:db8").count(),

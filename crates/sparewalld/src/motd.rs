@@ -75,6 +75,40 @@ pub fn facts(s: &StatusReply, doc: Option<&Document>) -> issue::Facts {
     }
 }
 
+/// Failed status reads in a row after which the console screen stops showing
+/// the last level as if it were current.
+const STALE_AFTER: u32 = 3;
+
+/// A running coordinator that cannot read its status: how often in a row,
+/// and what the console screen last said.
+#[derive(Default)]
+struct ReadFailures {
+    count: u32,
+    /// The facts of the screen on disk.
+    shown: Option<issue::Facts>,
+}
+
+impl ReadFailures {
+    /// Count a failed read. True at the third in a row, once, with the
+    /// screen to write then: the last one with its level unknown, if there
+    /// was one.
+    fn failed(&mut self) -> (bool, Option<String>) {
+        self.count = self.count.saturating_add(1);
+        if self.count != STALE_AFTER {
+            return (false, None);
+        }
+        let screen = self.shown.as_mut().map(|f| {
+            f.level = "unknown".into();
+            issue::render(f)
+        });
+        (true, screen)
+    }
+
+    fn succeeded(&mut self) {
+        self.count = 0;
+    }
+}
+
 /// Keep the banner at `path` and the console login screen at `issue` current.
 pub async fn motd_loop(
     core: Core,
@@ -85,6 +119,7 @@ pub async fn motd_loop(
 ) {
     let mut last = String::new();
     let mut last_screen = String::new();
+    let mut failures = ReadFailures::default();
     loop {
         let p = pair.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let read = with_core(&core, &events, move |c| {
@@ -92,6 +127,7 @@ pub async fn motd_loop(
         });
         match read.await {
             Ok((s, doc)) => {
+                failures.succeeded();
                 if let Some(path) = &path {
                     let text = render(&s);
                     if text != last {
@@ -112,11 +148,15 @@ pub async fn motd_loop(
                     }
                 }
                 if let Some(path) = &issue {
-                    let screen = issue::render(&facts(&s, doc.as_ref()));
+                    let facts = facts(&s, doc.as_ref());
+                    let screen = issue::render(&facts);
                     if screen != last_screen {
                         // In place, for the same reason as the banner.
                         match std::fs::write(path, &screen) {
-                            Ok(()) => last_screen = screen,
+                            Ok(()) => {
+                                last_screen = screen;
+                                failures.shown = Some(facts);
+                            }
                             Err(e) => {
                                 tracing::warn!(path = %path.display(), error = %e, "cannot write the console login screen")
                             }
@@ -124,7 +164,23 @@ pub async fn motd_loop(
                     }
                 }
             }
-            Err(e) => tracing::debug!(error = %e, "login banner status"),
+            Err(e) => {
+                tracing::debug!(error = %e, "cannot read status for the login banner and screen");
+                let (third, screen) = failures.failed();
+                if third {
+                    tracing::warn!(error = %e, "cannot read status for the login banner and screen, three times in a row");
+                }
+                if let (Some(path), Some(screen)) = (&issue, screen) {
+                    // `last_screen` is what is on disk, so the next good
+                    // read writes the real facts again.
+                    match std::fs::write(path, &screen) {
+                        Ok(()) => last_screen = screen,
+                        Err(e) => {
+                            tracing::warn!(path = %path.display(), error = %e, "cannot write the console login screen")
+                        }
+                    }
+                }
+            }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
@@ -215,6 +271,51 @@ mod tests {
             (f.address, f.web),
             (Some("10.0.99.2".parse().unwrap()), true)
         );
+    }
+
+    #[test]
+    fn a_pairs_console_address_is_the_nodes_own_not_the_shared_one() {
+        let text = include_str!("../../../examples/two-nic-pair.yaml");
+        let d = sparewall_config::parse(text, sparewall_config::Format::Yaml).unwrap();
+        let vip = d.networks[&d.management.network].vip.as_ref();
+        let shared = std::net::IpAddr::V4(vip.unwrap().0.addr());
+        for (node, own) in [("fw1", "192.168.1.2"), ("fw2", "192.168.1.3")] {
+            let mut s = status(json!({"level": "ok", "checks": []}), Value::Null);
+            s.node = node.into();
+            let address = facts(&s, Some(&d)).address;
+            assert_eq!(address, Some(own.parse().unwrap()), "{node}");
+            assert_ne!(address, Some(shared), "{node}");
+        }
+    }
+
+    #[test]
+    fn the_third_failed_read_in_a_row_makes_the_screen_unknown_once() {
+        let ok = status(json!({"level": "ok", "checks": []}), Value::Null);
+        let mut f = ReadFailures {
+            shown: Some(facts(&ok, None)),
+            ..Default::default()
+        };
+        assert_eq!(f.failed(), (false, None));
+        assert_eq!(f.failed(), (false, None));
+        let mut unknown = facts(&ok, None);
+        unknown.level = "unknown".into();
+        let want = (true, Some(issue::render(&unknown)));
+        assert_eq!(f.failed(), want);
+        assert_eq!(f.failed(), (false, None));
+
+        // A good read starts the count again.
+        f.succeeded();
+        assert_eq!(f.failed(), (false, None));
+        assert_eq!(f.failed(), (false, None));
+        assert_eq!(f.failed(), want);
+    }
+
+    #[test]
+    fn with_no_screen_written_there_is_none_to_make_unknown() {
+        let mut f = ReadFailures::default();
+        assert_eq!(f.failed(), (false, None));
+        assert_eq!(f.failed(), (false, None));
+        assert_eq!(f.failed(), (true, None));
     }
 
     #[test]
