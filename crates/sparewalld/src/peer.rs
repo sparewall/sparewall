@@ -50,6 +50,9 @@ pub struct PairStatus {
     /// hello; none while it doesn't answer (#569).
     #[serde(skip)]
     pub peer_health: Option<String>,
+    /// Its health level with every check, for the status reply (#554).
+    #[serde(skip)]
+    pub peer_level: Option<String>,
     pub last_error: Option<String>,
     /// VRRP role from keepalived (`MASTER`, `BACKUP`, `FAULT`).
     pub role: Option<String>,
@@ -1008,6 +1011,7 @@ async fn sync_once(
                 status.peer_image = h.image.clone();
                 status.peer_version = h.version.clone();
                 status.peer_health = crate::failover::fitness(&h).map(str::to_string);
+                status.peer_level = h.health.clone();
                 status.peer_role = h.role.clone();
                 // What the peer reads, for refusing a change it could not
                 // (#168). One that does not say reads revision 1 only.

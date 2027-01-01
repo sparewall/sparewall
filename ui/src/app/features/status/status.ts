@@ -13,7 +13,7 @@ import { ApiClient, CallFailed } from '../../api/api-client';
 import { NodeStatus } from '../../core/node-status';
 import { Session } from '../../core/session';
 import { ConfirmData, ConfirmDialog } from '../../shared/confirm-dialog';
-import { HealthState, Lifetimed } from '../../api/status.model';
+import { HealthState, Lifetimed, SyncState } from '../../api/status.model';
 import { checkProblem, mixedImages, updateNotice } from '../../shared/update-notice';
 import { BackupCard } from './backup-card';
 import { MetricsHistory } from './history';
@@ -116,6 +116,7 @@ export class Status {
   private readonly value = this.status.current;
 
   protected readonly sync = computed(() => this.value()?.sync);
+  protected readonly peer = computed(() => peerHealth(this.sync()));
   protected readonly health = computed(() => this.value()?.health);
   /** The checks to act on: failed, then degraded, each in the node's order (#553). */
   protected readonly problems = computed(() => problemsFirst(this.health()?.checks ?? []));
@@ -209,6 +210,19 @@ export class Status {
       ? `Needs attention: ${bad.join(', ')}.`
       : `All ${h.checks.length} checks pass.`;
   }
+}
+
+/** The other node's health, as this one last heard it (#554); null on a single node. */
+export function peerHealth(
+  y: SyncState | undefined,
+): { name: string; role: string | null; level: string | null; text: string } | null {
+  if (!y?.peer) return null;
+  const level = (y.peer_reachable && y.peer_level) || null;
+  let text = `${y.peer} can't say yet how its health is.`;
+  if (!y.peer_reachable) text = `${y.peer} doesn't answer.`;
+  else if (level === 'ok') text = 'Nothing needs attention there.';
+  else if (level) text = `Something there needs attention: see ${y.peer}'s own Status page.`;
+  return { name: y.peer, role: (y.peer_reachable && y.peer_role) || null, level, text };
 }
 
 /**

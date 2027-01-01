@@ -1329,8 +1329,12 @@ export interface Schemas {
     "peer_health": string | null;
     /** The peer's booted image. */
     "peer_image": string | null;
+    /** The peer's health level, `ok`, `degraded` or `failed`, with every check, as its own `health` has it. Null while the peer doesn't answer or can't say yet. Absent from nodes older than 0.16.0. */
+    "peer_level": string | null;
     /** Whether the peer answers. */
     "peer_reachable": boolean;
+    /** The peer's VRRP role. Null while the peer doesn't answer or doesn't know it. Absent from nodes older than 0.16.0. */
+    "peer_role": string | null;
     /** The peer's Sparewall version. */
     "peer_version": string | null;
     /** The generation that waits to be confirmed. */
