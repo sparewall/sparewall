@@ -23,6 +23,9 @@ mod hits;
 mod http;
 #[cfg(test)]
 mod isolation_tests;
+// The banner loop calls it next (#590); until then only its tests do.
+#[allow(dead_code)]
+mod issue;
 mod journal;
 mod kept;
 mod lease;
