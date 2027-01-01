@@ -11,6 +11,7 @@
 //! Generation 0 is bootstrap mode; it has no document and is rendered from
 //! the identity whenever it is needed.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -118,6 +119,10 @@ pub struct State {
     /// to the peer) until the peer is seen to have followed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_decision: Option<LinkDecision>,
+    /// Generations that ran but weren't kept: discarded, or not confirmed
+    /// in time (#664). They stay in the history.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reverted: BTreeSet<u64>,
 }
 
 /// The outcome of a sync-link change, as its accepting node decided it.
@@ -296,6 +301,17 @@ impl Store {
     }
 
     pub fn try_set_state(&self, s: &State) -> Result<(), WriteFailure<Error>> {
+        // Only what the history still has, and not what runs: a peer's
+        // generation that was reverted can be taken again by its id.
+        let mut s = s.clone();
+        let live = [
+            s.active,
+            s.confirmed,
+            s.pending.as_ref().map_or(0, |p| p.id),
+        ];
+        s.reverted
+            .retain(|id| !live.contains(id) && self.exists(*id));
+        let s = &s;
         self.try_write(&self.root.join("state.json"), &to_json(s))
     }
 

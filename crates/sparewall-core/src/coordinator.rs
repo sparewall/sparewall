@@ -254,6 +254,58 @@ fn link_change(old: &Value, new: &Value) -> bool {
     paired(old) && sync_link(old) != sync_link(new)
 }
 
+/// What a change does to the VRRP adverts between a node that runs it and
+/// a peer that doesn't yet (#663): while neither hears the other, both
+/// hold the gateway addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Adverts {
+    Heard,
+    /// How they are sent changed, or every network's VRID: both nodes hold
+    /// the same addresses on the same networks.
+    Split,
+    /// No shared network stays where it was: its port, its VLAN, or the
+    /// nodes' addresses, the only ones the firewall takes adverts from.
+    Moved,
+}
+
+fn adverts(old: &Value, new: &Value) -> Adverts {
+    let unicast = |d: &Value| d["cluster"]["vrrp"]["unicast"].as_bool().unwrap_or(false);
+    // The networks with a gateway address in both: each is a VRRP instance,
+    // and one the peer still hears holds all of them (the sync group).
+    let shared: Vec<(&Value, &Value)> = old["networks"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, o)| (o, &new["networks"][name]))
+        .filter(|(o, n)| {
+            [o, n]
+                .iter()
+                .all(|v| !v["vip"].is_null() && !v["vrid"].is_null())
+        })
+        .collect();
+    let pair = |d: &Value| {
+        d["cluster"]["nodes"]
+            .as_array()
+            .is_some_and(|n| n.len() > 1)
+    };
+    if !pair(old) || !pair(new) || shared.is_empty() {
+        return Adverts::Heard;
+    }
+    if unicast(old) != unicast(new) || shared.iter().all(|(o, n)| o["vrid"] != n["vrid"]) {
+        return Adverts::Split;
+    }
+    let stays = |(o, n): &(&Value, &Value)| {
+        ["vrid", "port", "vlan", "addresses"]
+            .iter()
+            .all(|k| o[k] == n[k])
+    };
+    if shared.iter().any(stays) {
+        Adverts::Heard
+    } else {
+        Adverts::Moved
+    }
+}
+
 /// Whether a pending change's window has closed (#417): its revert
 /// started, or its deadline passed. No confirmation, the admin's or the
 /// peer's, takes it then: one would stop the retries of a failed revert
@@ -598,6 +650,7 @@ impl<S: System> Coordinator<S> {
             let mut with = state.clone();
             with.pending = Some(p.clone());
             state.link_decision = self.decision(&with, false)?;
+            state.reverted.extend(self.undone_by_reverting(&p));
             state.active = p.revert_to;
             self.store.set_state(&state)?;
         }
@@ -830,6 +883,33 @@ impl<S: System> Coordinator<S> {
                 dry_run: opts.dry_run,
                 staged: false,
             });
+        }
+        // The peer runs what was last confirmed until this is confirmed too.
+        let peer_runs = match &state.pending {
+            Some(p) => self.document_value(p.revert_to)?,
+            None => old_value.clone(),
+        };
+        let window = opts.confirm_seconds.unwrap_or(0) > 0;
+        match adverts(&peer_runs, &new_value) {
+            Adverts::Split if window => {
+                return Err(Error::invalid(
+                    "a change to cluster.vrrp.unicast, or to every network's vrid, can't wait \
+                     for confirmation: the peer gets it once it's confirmed, and until then \
+                     neither node hears the other and both hold the gateway addresses. Apply \
+                     it without a confirm window (sparewall --confirm 0)",
+                ));
+            }
+            Adverts::Split if opts.dry_run => warnings.push(
+                "cluster.vrrp: apply this without a confirm window (0 seconds). The peer gets a \
+                 change once it's confirmed, and until then neither node would hear the other"
+                    .into(),
+            ),
+            Adverts::Moved if window || opts.dry_run => warnings.push(
+                "networks: until this is confirmed, the peer runs the old configuration, neither \
+                 node hears the other, and both hold the gateway addresses"
+                    .into(),
+            ),
+            _ => {}
         }
         self.dry_run(&doc, &rendered, Some(&old_rendered))?;
 
@@ -1525,16 +1605,37 @@ impl<S: System> Coordinator<S> {
         self.switch_from(&old, target, why)
     }
 
+    /// The generations that reverting `p` undoes: itself, and any it was
+    /// made on that waited too.
+    fn undone_by_reverting(&self, p: &Pending) -> Vec<u64> {
+        let mut out = vec![p.id];
+        let mut id = p.id;
+        while let Ok(Some(base)) = self.store.meta(id).map(|g| g.base) {
+            // A peer's generation can name a base that isn't here.
+            if base <= p.revert_to || base >= id || !self.store.exists(base) {
+                break;
+            }
+            out.push(base);
+            id = base;
+        }
+        out
+    }
+
     /// Switch to `target`, reloading what differs from `old`.
     fn switch_from(&mut self, old: &Rendered, target: u64, why: &str) -> Result<(), Error> {
         let state = self.store.state()?;
         self.activate(target, Some(old), false)?;
+        let mut reverted = state.reverted.clone();
+        if let Some(p) = &state.pending {
+            reverted.extend(self.undone_by_reverting(p));
+        }
         let new_state = State {
             active: target,
             confirmed: target,
             pending: None,
             rejected: state.rejected.clone(),
             link_decision: self.decision(&state, false)?,
+            reverted,
         };
         self.store.set_state(&new_state)?;
         tracing::info!(to = target, from = state.active, why, "switched generation");
@@ -1713,7 +1814,7 @@ impl<S: System> Coordinator<S> {
         let state = self.store.state()?;
         let replace = self.store.exists(g.id);
         if replace && self.store.meta(g.id)?.hash == g.hash {
-            return Ok(());
+            return self.kept_by_the_peer(g.id);
         }
         // As in `receive`: a different local generation with this id
         // never ran here.
@@ -1738,6 +1839,18 @@ impl<S: System> Coordinator<S> {
         // Not pruned here: a push stores history before the generation it
         // leads to, and pruning between could remove a base that one
         // needs (review of #461). The receive that runs it prunes.
+        self.kept_by_the_peer(g.id)
+    }
+
+    /// Generation `id` is in the peer's history, so it was kept, whatever
+    /// became of a local one with that number (review of #671). The receive
+    /// of a generation that runs needs no such thing: see
+    /// `Store::try_set_state`.
+    fn kept_by_the_peer(&self, id: u64) -> Result<(), Error> {
+        let mut state = self.store.state()?;
+        if state.reverted.remove(&id) {
+            self.store.set_state(&state)?;
+        }
         Ok(())
     }
 

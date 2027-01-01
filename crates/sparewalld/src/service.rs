@@ -427,13 +427,28 @@ pub fn api_generation(g: &Generation, confirmed: bool) -> sparewall_api::Generat
         author: g.author.clone(),
         applied: g.created.clone(),
         confirmed,
+        reverted: Some(false),
         summary: g.summary.clone(),
+    }
+}
+
+/// A stored generation, with what became of it.
+fn listed(c: &Coordinator<Box<dyn System>>, g: &Generation) -> sparewall_api::Generation {
+    sparewall_api::Generation {
+        reverted: Some(c.state().is_ok_and(|s| s.reverted.contains(&g.id))),
+        ..api_generation(g, is_confirmed(c, g.id))
     }
 }
 
 fn is_confirmed(c: &Coordinator<Box<dyn System>>, id: u64) -> bool {
     c.state()
-        .map(|s| s.pending.is_none_or(|p| p.id != id) && id <= s.active.max(s.confirmed))
+        .map(|s| {
+            s.pending.is_none_or(|p| p.id != id)
+                // Newer than what runs: not decided yet. After a rollback to
+                // bootstrap (0) that says nothing.
+                && (s.active == 0 || id <= s.active.max(s.confirmed))
+                && !s.reverted.contains(&id)
+        })
         .unwrap_or(false)
 }
 
@@ -714,7 +729,7 @@ where
             let g = c.generation(id)?;
             Ok(ConfigReply {
                 config: c.document_value(id)?,
-                generation: api_generation(&g, is_confirmed(c, id)),
+                generation: listed(c, &g),
             })
         })
         .await
@@ -766,10 +781,8 @@ where
         with_core(&fw.core, &fw.events, move |c| {
             let gens = c.history(limit.map(|l| l.max(0) as usize))?;
             Ok(HistoryReply {
-                generations: gens
-                    .iter()
-                    .map(|g| api_generation(g, is_confirmed(c, g.id)))
-                    .collect(),
+                generations: gens.iter().map(|g| listed(c, g)).collect(),
+                active: Some(c.active()? as i64),
             })
         })
         .await
@@ -2413,6 +2426,31 @@ mod tests {
         );
         c.boot(false).unwrap();
         (dir, c)
+    }
+
+    /// #664: only a change that waits is shown as waiting, whatever the
+    /// node went back to.
+    #[test]
+    fn the_history_says_what_became_of_each_change() {
+        let (_dir, mut c) = node();
+        apply(&mut c, 1500, None);
+        apply(&mut c, 1400, None);
+        apply(&mut c, 1300, Some(600));
+        let states = |c: &Coordinator<Box<dyn System>>| -> Vec<(i64, bool, Option<bool>)> {
+            c.history(None)
+                .unwrap()
+                .iter()
+                .map(|g| listed(c, g))
+                .map(|g| (g.id, g.confirmed, g.reverted))
+                .collect()
+        };
+        let kept = |id| (id, true, Some(false));
+        assert_eq!(states(&c), [(3, false, Some(false)), kept(2), kept(1)]);
+        c.rollback(None, "admin").unwrap();
+        assert_eq!(states(&c), [(3, false, Some(true)), kept(2), kept(1)]);
+        c.rollback(Some(0), "admin").unwrap();
+        assert_eq!(c.active().unwrap(), 0);
+        assert_eq!(states(&c), [(3, false, Some(true)), kept(2), kept(1)]);
     }
 
     /// #142: the node compares a backup password with its own and tries
