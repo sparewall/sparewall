@@ -1,0 +1,11 @@
+[Unit]
+Description=Redraw the waiting console login prompts
+Documentation=https://github.com/sparewall/sparewall
+# Started by sparewall-issue.path on each change of the console login
+# screen (#590). No start limit: a coordinator that restarts in a loop
+# would pass the default, and fail the path unit with this one.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/agetty --reload

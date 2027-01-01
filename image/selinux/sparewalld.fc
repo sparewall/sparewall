@@ -5,6 +5,7 @@
 /run/sparewall(/.*)?	gen_context(system_u:object_r:sparewalld_var_run_t,s0)
 /run/sparewall/(dhcp|dns|metrics|rosenpass|rosenpass-peer)(/.*)?	gen_context(system_u:object_r:sparewalld_provider_conf_t,s0)
 /run/sparewall-api(/.*)?	gen_context(system_u:object_r:sparewalld_api_var_run_t,s0)
+/run/sparewall-console(/.*)?	gen_context(system_u:object_r:sparewalld_issue_t,s0)
 /run/sparewall-httpd(/.*)?	gen_context(system_u:object_r:sparewall_httpd_var_run_t,s0)
 /usr/share/sparewall/ui(/.*)?	gen_context(system_u:object_r:sparewall_httpd_content_t,s0)
 /run/sparewall/sftp(/.*)?	gen_context(system_u:object_r:sparewall_sftp_conf_t,s0)

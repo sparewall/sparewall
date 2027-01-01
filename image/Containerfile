@@ -210,6 +210,9 @@ RUN sed -i "s/^enabled = yes$/enabled = verity/" /usr/lib/ostree/prepare-root.co
     && dracut --force --no-hostonly --omit "clevis clevis-pin-tpm2" \
         "/usr/lib/modules/$kver/initramfs.img" "$kver"
 
+# The console login screen (#590) is read from /run/issue, which Fedora's
+# /etc/issue link would mask. systemd's etc.conf copies a factory
+# /etc/issue into place at boot when there is none, so that line goes too.
 RUN test -L /usr/sbin \
     && sed -i -e "s|@KEA_IMAGE@|${KEA_IMAGE}|" /usr/share/containers/systemd/sparewall-kea.container \
     && sed -i -e "s|@UNBOUND_IMAGE@|${UNBOUND_IMAGE}|" /usr/share/containers/systemd/sparewall-unbound.container \
@@ -219,6 +222,10 @@ RUN test -L /usr/sbin \
     && semodule -i /usr/share/selinux/packages/sparewalld.pp \
     && semodule -l | grep -qx sparewalld \
     && systemctl preset-all \
+    && rm /etc/issue \
+    && sed -i '\|^C! /etc/issue |d' /usr/lib/tmpfiles.d/etc.conf \
+    && ! grep -q ' /etc/issue ' /usr/lib/tmpfiles.d/etc.conf \
+    && test ! -e /etc/issue \
     && systemctl mask bootc-fetch-apply-updates.timer \
     && chmod 0440 /etc/sudoers.d/sparewall \
     && /usr/bin/sparewall --version \

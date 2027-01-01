@@ -43,6 +43,10 @@ files_pid_file(sparewalld_sshd_conf_t)
 # with an API token (systemd creates the directory, RuntimeDirectory=).
 type sparewalld_api_var_run_t;
 files_pid_file(sparewalld_api_var_run_t)
+# /run/sparewall-console: the console login screen, which agetty reads
+# (systemd creates the directory, RuntimeDirectory=).
+type sparewalld_issue_t;
+files_pid_file(sparewalld_issue_t)
 # Its private /tmp (restic's temporary packs).
 type sparewalld_tmp_t;
 files_tmp_file(sparewalld_tmp_t)
@@ -300,6 +304,16 @@ gen_require(`
 ')
 allow sparewalld_t motd_var_run_t:dir { getattr search open read write add_name remove_name };
 allow sparewalld_t motd_var_run_t:file { create getattr open write setattr unlink };
+
+# The console login screen, /run/sparewall-console/issue (#590), written
+# in place. agetty follows /run/issue to it: getty_t could not read it as
+# sparewalld_var_run_t, and the denial was not logged.
+manage_files_pattern(sparewalld_t, sparewalld_issue_t, sparewalld_issue_t)
+gen_require(`
+	type getty_t;
+')
+allow getty_t sparewalld_issue_t:dir search_dir_perms;
+allow getty_t sparewalld_issue_t:file read_file_perms;
 
 # Kernel state: net sysctls, sysfs, network namespaces.
 kernel_rw_net_sysctls(sparewalld_t)
