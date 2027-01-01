@@ -57,7 +57,8 @@
   column-gap: 16px;
 
   .node {
-    margin: 0 0 2px;
+    display: block;
+    margin-bottom: 2px;
     font: var(--mat-sys-label-large);
   }
 }

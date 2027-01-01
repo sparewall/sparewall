@@ -18,13 +18,20 @@
     </section>
   } @else if (health(); as h) {
     <div class="nodes">
-      <section [class]="'hero ' + h.level" aria-live="polite" data-testid="health">
+      <section
+        [class]="'hero ' + h.level"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="health"
+      >
         <mat-icon class="big" aria-hidden="true">{{ levelIcon(h.level) }}</mat-icon>
         <div>
-          @if (peer()) {
-            <p class="node">{{ s.node }} · {{ s.role }}</p>
-          }
-          <h2>{{ levelText(h.level) }}</h2>
+          <h2>
+            @if (peer()) {
+              <span class="node">{{ s.node }} · {{ s.role }}</span>
+            }
+            {{ levelText(h.level) }}
+          </h2>
           <p>{{ summary(h) }}</p>
         </div>
       </section>
@@ -32,14 +39,17 @@
         <section
           [class]="'hero ' + (p.level ?? 'old')"
           aria-live="polite"
+          aria-atomic="true"
           data-testid="peer-health"
         >
           <mat-icon class="big" aria-hidden="true">{{
             p.level ? levelIcon(p.level) : 'help'
           }}</mat-icon>
           <div>
-            <p class="node">{{ p.name }}{{ p.role ? ' · ' + p.role : '' }}</p>
-            <h2>{{ p.level ? levelText(p.level) : 'Health not known' }}</h2>
+            <h2>
+              <span class="node">{{ p.name }}{{ p.role ? ' · ' + p.role : '' }}</span>
+              {{ p.level ? levelText(p.level) : 'Health not known' }}
+            </h2>
             <p>{{ p.text }}</p>
           </div>
         </section>

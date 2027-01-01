@@ -3145,10 +3145,11 @@ fn schedule_line(st: &serde_json::Value) -> String {
 /// a node too old to say.
 fn peer_health_line(sync: &Value) -> Option<String> {
     let peer = sync["peer"].as_str()?;
-    Some(match sync.get("peer_level")?.as_str() {
+    let up = sync["peer_reachable"] == true;
+    Some(match sync.get("peer_level")?.as_str().filter(|_| up) {
         Some("ok") => format!("ok on {peer}"),
         Some(l) => format!("{l} on {peer}: see sparewall status there"),
-        None if sync["peer_reachable"] == true => format!("not known: {peer} can't say yet"),
+        None if up => format!("not known: {peer} can't say yet"),
         None => format!("not known: {peer} doesn't answer"),
     })
 }
