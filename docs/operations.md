@@ -1895,6 +1895,13 @@ installed from a release's ISO or disk image, which come from a build tag)
 follows `stable`. `--channel` is for one upgrade; the node then tracks
 that channel.
 
+**On slow storage,** an upgrade to 0.15 or older can stop a node in
+emergency mode, where it answers a ping but not SSH. Each new version
+checks the labels of the files on its disk first, and before 0.16.0 that
+could hold up `/boot` for too long. Give it several minutes, then restart
+it from the console; it may take more than one restart. From 0.16.0 on
+the check is made once per disk, and holds up nothing but that boot.
+
 **Fedora's security fixes** come with each new release for now, since
 every release is built on the current Fedora base images. Nothing is
 rebuilt between releases yet, so staying up to date means moving to each

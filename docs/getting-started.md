@@ -106,6 +106,11 @@ sudo podman run --rm --privileged --security-opt label=type:unconfined_t \
 
 Use `--type raw` for a USB stick or `--type anaconda-iso` for an installer.
 
+**On slow storage,** the first boot can take several minutes, while the
+node checks the labels of the files on its disk. It does that once. Until
+then it may answer a ping but not SSH. Give it time: a restart begins the
+check again.
+
 ## 2. Give the node an identity
 
 A fresh node needs its name, an admin SSH key and its management NIC:

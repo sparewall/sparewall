@@ -96,7 +96,10 @@ gen_require(`
 # ip and its own netlink requests; the base policy hides its denial, so
 # the suites saw it only once dontaudit rules were off (full_audit).
 # net_raw: ping from the node (#264), where it takes a raw socket.
-allow sparewalld_t self:capability { chown dac_override fowner net_admin net_bind_service net_raw sys_admin };
+# dac_read_search: /run/chrony is chronyd's, closed to others, and is there
+# before sparewall-early on a boot that labels /sysroot first (#599). The
+# kernel asks for this before dac_override, which would do.
+allow sparewalld_t self:capability { chown dac_override dac_read_search fowner net_admin net_bind_service net_raw sys_admin };
 allow sparewalld_t self:tcp_socket { accept bind connect create getattr getopt listen setopt shutdown read write };
 allow sparewalld_t self:unix_dgram_socket { connect create getattr getopt ioctl setattr setopt read write };
 allow sparewalld_t self:unix_stream_socket connectto;

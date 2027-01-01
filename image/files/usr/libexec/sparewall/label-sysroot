@@ -13,10 +13,11 @@
 # bin_t, ...), and the policy's label for their path would overwrite
 # those.
 #
-# After a run that leaves nothing unlabelled, a stamp records the booted
-# deployment, and later boots of it skip the walk (#172). Deployments
-# bootc stages on a running node are labelled as they are written, so
-# only a new deployment (an upgrade, a rollback, a fresh disk) is walked.
+# After a run that leaves nothing unlabelled, a stamp on the disk records
+# the booted deployment, and later boots skip the walk (#172), also those
+# of another deployment: bootc labels what it stages on a running node as
+# it writes it. So a disk is walked once; on a slow one that takes
+# minutes (#599).
 set -eu
 stamp=/var/lib/sparewall/sysroot-labelled
 # The booted deployment, from ostree= on the kernel command line: a link
@@ -30,8 +31,8 @@ deployment() {
     done
 }
 booted=$(deployment)
-if [ -n "$booted" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$booted" ]; then
-    echo "$booted was scanned on an earlier boot; nothing to do"
+if [ -s "$stamp" ]; then
+    echo "/sysroot was scanned on an earlier boot, of $(cat "$stamp"); nothing to do"
     exit 0
 fi
 # Only after a scan that succeeded and left nothing unlabelled. Not
