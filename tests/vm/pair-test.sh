@@ -310,6 +310,17 @@ wait_for 120 "fw1 in sync with the added network" in_sync fw1
 wait_for 60 "fw2 in sync with the added network" in_sync fw2
 wait_for 30 "fw1 is the master with the added network" is_master fw1
 wait_for 60 "fw1 (master) has its IPv6 default route again after a network was added" route6 fw1
+# The repair takes no address away: none leaves the WAN link after it.
+t=$(at fw1 'sudo journalctl -b -u sparewalld --no-pager -o short-unix' \
+    | awk '/reloaded keepalived to put it back/ {t = int($1)} END {print t}')
+if [ -n "$t" ]; then
+    sleep 5 # longer than keepalived takes to become the master again
+    gone=$(at fw1 "sudo journalctl -b -u sw-route-monitor --since @$t --no-pager -o cat" \
+        | grep 'Deleted.* swwan .*inet' | grep -v 'inet6 fe80:' || true)
+    [ -z "$gone" ] || fail "the repair's reload took addresses away: $gone"
+else
+    echo "keepalived kept the route: nothing to repair"
+fi
 check_wan fw1 fw2
 echo '{"networks": {"added": null}, "zones": {"added": null}}' \
     | at fw1 'sudo sparewall merge -f - --confirm 0'

@@ -435,21 +435,40 @@ pub async fn lease_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair
         // nothing changed makes it, and moves no address. Through the
         // coordinator, so never in the middle of an apply.
         if repair.due(master, !lost.is_empty(), Instant::now()) {
-            let unit = sparewall_render::keepalived::UNIT;
-            let ok = with_core_raw(&core, &events, move |c| c.system().service_reload(unit))
-                .await
-                .is_ok();
+            // Looked at again with the coordinator held: an apply may have
+            // gone first, and the role moved, since the answer above.
+            let still_master = {
+                let pair = pair.clone();
+                move || {
+                    let p = pair.lock().unwrap_or_else(|p| p.into_inner());
+                    p.role.as_deref() == Some("MASTER")
+                }
+            };
+            let reloaded = with_core_raw(&core, &events, move |c| {
+                let Some(d) = c.active_document()? else {
+                    return Ok(false);
+                };
+                let links = c.system().ipv6_links();
+                if !still_master() || ipv6::keepalived_route_missing(&d, &links).is_empty() {
+                    return Ok(false);
+                }
+                c.system()
+                    .service_reload(sparewall_render::keepalived::UNIT)
+                    .map(|()| true)
+            })
+            .await;
             let wans = lost.join(", ");
-            if ok {
-                tracing::warn!(
+            match reloaded {
+                Ok(true) => tracing::warn!(
                     wans,
                     "the master has no IPv6 default route that keepalived holds: reloaded keepalived to put it back"
-                );
-            } else {
-                tracing::warn!(
+                ),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
                     wans,
+                    error = %e,
                     "the master has no IPv6 default route that keepalived holds, and keepalived cannot be reloaded"
-                );
+                ),
             }
         }
         let peer = {
