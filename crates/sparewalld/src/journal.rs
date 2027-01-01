@@ -312,7 +312,13 @@ pub(crate) fn base_args(follow: bool, limit: usize) -> Vec<String> {
     ];
     if follow {
         a.push("--follow".into());
-        a.push("--lines=0".into());
+        // From now, not from when journalctl gets there: nothing logged in
+        // between is lost to a caller that reads the past next (#655).
+        a.push("--no-tail".into());
+        a.push(format!(
+            "--since={}",
+            at(jiff::Timestamp::now().as_microsecond())
+        ));
     } else {
         a.push("--reverse".into());
         a.push(format!("--lines={limit}"));
@@ -800,11 +806,14 @@ mod tests {
             ]
         );
         let f = q.unit_args(true);
-        assert!(f.contains(&"--follow".to_string()) && f.contains(&"--lines=0".to_string()));
+        assert!(f.contains(&"--follow".to_string()) && f.contains(&"--no-tail".to_string()));
+        // From now on, whatever the query's own times.
+        let since: Vec<_> = f.iter().filter(|a| a.starts_with("--since=")).collect();
         assert!(
-            !f.iter()
-                .any(|a| a.starts_with("--since") || a.starts_with("--until"))
+            since.len() == 1 && since[0].starts_with("--since=@"),
+            "{f:?}"
         );
+        assert!(!f.iter().any(|a| a.starts_with("--until")));
         let s = q.selinux_args(false);
         assert!(s.contains(&"_TRANSPORT=audit".to_string()));
         // The caller's text is matched by journalctl too, in any case,
