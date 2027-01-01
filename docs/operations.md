@@ -1389,8 +1389,8 @@ network, never the shared one; where the document gives it no static
 address there, as for a DHCP client, no address is shown. A node with no
 configuration yet says how to apply one instead. Anyone at the console
 can read the screen without logging in, so it leaves out check names,
-messages and update notices: a level other than ok says to log in for
-details.
+messages and update notices, and gives no notice that the other node is
+unreachable. A level other than ok says to log in for details.
 
 The screen follows a change within seconds. While the coordinator isn't
 running (not yet started, stopped or crashed), it says "Sparewall is not

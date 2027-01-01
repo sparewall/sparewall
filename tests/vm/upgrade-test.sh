@@ -294,9 +294,12 @@ for n in $NODES; do
     at "$n" 'grep -qx no-issue /etc/kmscon/kmscon.conf' || fail "$n's kmscon.conf has no no-issue"
     [ "$(at "$n" 'systemctl is-active sparewall-issue.path' || true)" = active ] \
         || fail "$n's sparewall-issue.path is not active"
-    # Through the link to the file the coordinator writes: the fallback it
-    # dangles to names no node.
+    # Through the link to the file the coordinator writes. A dangling link
+    # fails grep; only agetty then falls back to /usr/lib/issue.
     wait_for 30 "$n's login screen names it" at "$n" "sudo grep -qF '$n' /run/issue"
+    # sudo would read a mislabelled file; agetty couldn't.
+    label=$(at "$n" 'ls -Z /run/sparewall-console/issue') || fail "$n has no screen file"
+    [[ $label == *:sparewalld_issue_t:* ]] || fail "$n's screen file is labelled $label"
 done
 
 if [ "$MODE" = pair ]; then

@@ -911,7 +911,7 @@ Results have three levels: **ok** (HTTP 200), **degraded** (HTTP 200 with the re
 
 ### Console login screen
 
-Before login, the machine's own screen and the serial console show the Sparewall logo with the node's version, name, role, health level and own management address (#590). Anyone at the console can read it, so, like an unauthenticated health request, it gets the level and no reasons, and no update notice. It is another view of the same status as the after-login banner (`/run/motd.d/50-sparewall`).
+Before login, the machine's own screen and the serial console show the Sparewall logo with the node's version, name, role, health level and own management address (#590). Anyone at the console can read it, so, like an unauthenticated health request, it gets the level and no reasons, no update notice, and no notice that the other node is unreachable. It is another view of the same status as the after-login banner (`/run/motd.d/50-sparewall`).
 
 The coordinator writes one file, `/run/sparewall-console/issue`, from the loop that writes the banner, only when a fact changes (the text has no timestamp), and runs no command to refresh the consoles. `agetty` expands backslash escapes, so no value keeps a backslash or a control character. The image does the rest:
 
