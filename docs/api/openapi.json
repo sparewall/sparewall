@@ -2812,7 +2812,7 @@
         "type": "object"
       },
       "Error": {
-        "description": "A Varlink error: its name and parameters, and a message in words. The HTTP status follows the error (422 ValidationFailed, 409 Conflict, NotPending and ConfirmTimeout, 401 PermissionDenied without credentials and 403 with them, 404 NotFound, MethodNotFound and InterfaceNotFound, 503 PeerUnreachable and ServiceUnavailable, 400 NotSupported, InvalidParameter and malformed calls, 500 the rest; the gateway's own: 502 Unavailable, 404 NotFound, 405 MethodNotAllowed, 413 TooLarge). A later release may add errors: go by the status for one you don't know.",
+        "description": "A Varlink error: its name and parameters, and a message in words. The HTTP status follows the error (422 ValidationFailed, 409 Conflict, NotPending and ConfirmTimeout, 401 PermissionDenied without credentials and 403 with them, 404 NotFound, MethodNotFound and InterfaceNotFound, 503 PeerUnreachable and ServiceUnavailable, 400 NotSupported, InvalidParameter and malformed calls, 500 the rest; the gateway's own: 502 Unavailable, 404 NotFound, 405 MethodNotAllowed, 413 TooLarge, 429 TooManyLogins). A later release may add errors: go by the status for one you don't know.",
         "oneOf": [
           {
             "properties": {
@@ -3199,6 +3199,34 @@
           {
             "properties": {
               "error": {
+                "const": "org.sparewall.Httpd.TooManyLogins"
+              },
+              "message": {
+                "type": "string"
+              },
+              "parameters": {
+                "description": "Too many failed logins from the caller's address: password logins from it are refused for `retry_after` more seconds. Sessions and tokens go on working.",
+                "properties": {
+                  "retry_after": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "retry_after"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "error",
+              "parameters"
+            ],
+            "title": "org.sparewall.Httpd.TooManyLogins",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "error": {
                 "const": "org.sparewall.Httpd.Unavailable"
               },
               "message": {
@@ -3414,6 +3442,7 @@
                     "org.sparewall.Httpd.MethodNotAllowed",
                     "org.sparewall.Httpd.NotFound",
                     "org.sparewall.Httpd.TooLarge",
+                    "org.sparewall.Httpd.TooManyLogins",
                     "org.sparewall.Httpd.Unavailable",
                     "org.varlink.service.ExpectedMore",
                     "org.varlink.service.ExpectedUpgrade",
@@ -5302,7 +5331,7 @@
     },
     "/call/org.sparewall.Auth.Login": {
       "post": {
-        "description": "Check a user's password and open a session of 12 hours; the connection is bound to it. Failed logins are rate-limited per user.",
+        "description": "Check a user's password and open a session of 12 hours; the connection is bound to it. After five failed logins in 15 minutes, a user's next ones take a few seconds longer.",
         "operationId": "Auth.Login",
         "requestBody": {
           "content": {

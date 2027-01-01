@@ -338,10 +338,25 @@ login opens a session of 12 hours on the node that took it. Changing a
 user's password or role, or removing it, ends its sessions at once.
 Streams already open get nothing new after a second or two, as with a
 revoked token.
-After five failed logins, a user's logins are refused for 15 minutes
-(attempts made at once count before any is checked). Attempts with
-names that are not users are counted apart, so they cannot lock a user
-out.
+
+**Failed logins** block the address they come from, not the user. After
+five in 15 minutes, whoever the user, logins from that address are
+refused for 15 minutes, and the login page says how long is left:
+
+- **Everything else goes on:** SSH, sessions that are already open, and
+  API tokens work from that address as before.
+- **A shared address** is blocked for everyone behind it: clients behind
+  one NAT or proxy, and for IPv6 all of a /64, since one device can use any
+  address in it.
+- **To get in sooner,** log in from another address, or run
+  `sudo systemctl restart sparewall-httpd` on the node, which forgets all
+  of them. Each node of a pair counts for itself.
+- **In the log:** `sparewall logs -u sparewall-httpd` has each
+  address with a failed login, and each one blocked.
+
+After five failed logins for one user, from any addresses, that user's
+next ones take three seconds longer, so guessing from many addresses is
+slow. Logging in, or a new password, ends that.
 
 ### The web UI and HTTP API
 
@@ -1568,7 +1583,9 @@ sparewall hits -f                              # and new hits as they come
 A rule matches exactly (`users->self:ssh`, `guests->users:default`,
 `forward:web`). A zone pair, an address or prefix and a port each match
 either end of the packet; with any of them, a call looks at up to 5000
-hits and the next page goes on from there. Over the HTTP API:
+hits and the next page goes on from there. The command goes on by itself
+until it has as many as you asked for or there are no more, which can take
+a while on a node with a long journal: `--since` limits it. Over the HTTP API:
 `org.sparewall.Diagnostics.Hits` and `FollowHits`.
 
 ### The peer's diagnostics
@@ -1932,6 +1949,13 @@ channel it tracks, and a node that tracks a build or a release (one
 installed from a release's ISO or disk image, which come from a build tag)
 follows `stable`. `--channel` is for one upgrade; the node then tracks
 that channel.
+
+**On slow storage,** an upgrade to 0.15 or older can stop a node in
+emergency mode, where it answers a ping but not SSH. Each new version
+checks the labels of the files on its disk first, and before 0.16.0 that
+could hold up `/boot` for too long. Give it several minutes, then restart
+it from the console; it may take more than one restart. From 0.16.0 on
+the check is made once per disk, and holds up nothing but that boot.
 
 **Fedora's security fixes** come with each new release for now, since
 every release is built on the current Fedora base images. Nothing is

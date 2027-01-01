@@ -145,6 +145,7 @@ Both forms stay as they are through 1.x.
 | 409 | `Conflict`, `NotPending`, `ConfirmTimeout` |
 | 413 | `Httpd.TooLarge`: a request body over 4 MiB |
 | 422 | `ValidationFailed` |
+| 429 | `Httpd.TooManyLogins`: `Login` only, for `retry_after` more seconds (also the `Retry-After` header), after [failed logins](../operations.md#users) from the same address |
 | 502 | `Httpd.Unavailable`: the coordinator did not answer |
 | 503 | `PeerUnreachable`, `ServiceUnavailable` |
 | 500 | Anything else (`ApplyFailed`) |

@@ -885,33 +885,34 @@ mod tests {
         }
     }
 
+    /// Past the limit a login waits, and no one is refused (#667).
     #[test]
-    fn failed_logins_are_limited_per_user() {
+    fn failed_logins_slow_a_user_down() {
         let l = crate::service::Logins::default();
         for exists in [true, false] {
             for _ in 0..5 {
-                assert!(l.attempt("alice", exists));
+                assert!(!l.waits("alice", exists));
             }
-            assert!(!l.attempt("alice", exists));
-            assert!(l.attempt("bob", exists));
+            assert!(l.waits("alice", exists));
+            assert!(!l.waits("bob", exists));
         }
-        l.succeeded("alice");
-        assert!(l.attempt("alice", true));
+        l.forget("alice");
+        assert!(!l.waits("alice", true));
     }
 
     /// Made-up names cannot fill the table: they make room for each
-    /// other, and users, admin included, can still log in.
+    /// other, and don't slow users down.
     #[test]
-    fn made_up_names_lock_no_one_out() {
+    fn made_up_names_slow_no_one_down() {
         let l = crate::service::Logins::default();
         for round in 0..3 {
             for i in 0..10_000 {
-                assert!(l.attempt(&format!("u{round}-{i}"), false));
+                assert!(!l.waits(&format!("u{round}-{i}"), false));
             }
         }
-        assert!(l.attempt("admin", true));
-        assert!(l.attempt("alice", true));
-        assert!(l.attempt("mallory", false));
+        assert!(!l.waits("admin", true));
+        assert!(!l.waits("alice", true));
+        assert!(!l.waits("mallory", false));
     }
 
     /// A method the role table doesn't name, as a client could call it.

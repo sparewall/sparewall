@@ -148,9 +148,13 @@ Where the implementation departs from, or settles open questions in,
   policy labels its path with `/sysroot` taken off (ostree's own rule);
   `restorecon -R` would replace the file objects' labels, which are the
   labels of the files they are. The VM suites fail on anything
-  unlabelled under `/sysroot`. A deployment it found clean is recorded
-  in `/var/lib/sparewall/sysroot-labelled`, and later boots of it skip
-  the walk, which costs a few seconds on every boot otherwise.
+  unlabelled under `/sysroot`. Once it found the disk clean it says so
+  in `/var/lib/sparewall/sysroot-labelled`, and later boots skip the
+  walk, also an upgrade's, as bootc labels what it stages. The walk can
+  take minutes on slow storage, and udev's coldplug waits for it (the
+  ports' names have to be there first), so the unit asks udev for disks
+  and terminals itself before it starts. Otherwise `/boot`'s device times
+  out and the node stops in emergency mode (#599).
 - **Readiness for verified boot is a boot-time unit, not the
   coordinator** (#526). `sparewall-verity-ready` needs `/sysroot`
   read-write, which it gets in a mount namespace of its own, as
@@ -481,8 +485,11 @@ Where the implementation departs from, or settles open questions in,
   password is set again. Sessions are tokens in the node's token store,
   tied to the user and ending after 12 hours. They are not synced, so
   after a failover the UI asks for the password again. Failed logins are
-  counted per user name in memory, at most five in 15 minutes, and each
-  failure answers a second late.
+  counted in memory, by address in `sparewall-httpd` (#667), which has the
+  client's from the `Forwarded` header that the coordinator's listener
+  sets, and by user name in the coordinator, which only delays a login,
+  since a refusal would let anyone lock a user out. Each failure answers a
+  second late.
 - **The node's own lookups** go through systemd-resolved, which sends
   them to Unbound on loopback while that can answer (#659). resolved asks
   a global server with the domain `~.` before any link's and never falls

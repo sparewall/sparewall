@@ -38,6 +38,13 @@ cat > identity.json <<JSON
 {"node": "fw1", "ssh_keys": ["$(cat id_ed25519.pub)"], "management": {"nic": "$MAC"}}
 JSON
 CRED=$(base64 -w0 identity.json)
+# Once per disk, a walk of /sysroot that takes as long as on slow storage,
+# and longer than systemd waits for a device by default (#599).
+SLOW=$(base64 -w0 <<'CONF'
+[Service]
+ExecStartPre=/bin/sh -c "test -e /var/lib/slowed || { touch /var/lib/slowed; sleep 60; }"
+CONF
+)
 # A software TPM 2.0 for the node; it ends when QEMU does. A new state
 # directory is a new TPM, as on reinstalled hardware.
 start_tpm() {
@@ -75,6 +82,7 @@ start_vm() {
         -chardev "socket,id=qga0,path=$WORK/qga.sock,server=on,wait=off" \
         -device virtserialport,chardev=qga0,name=org.qemu.guest_agent.0 \
         -smbios "type=11,value=io.systemd.credential.binary:sparewall.identity=$CRED" \
+        -smbios "type=11,value=io.systemd.credential.binary:systemd.unit-dropin.sparewall-label-sysroot.service~slow=$SLOW" \
         -display none -serial file:serial.log \
         -pidfile qemu.pid -daemonize
 }
@@ -113,6 +121,15 @@ wait_ssh() {
 }
 wait_ssh 900
 log "up: $(vm uname -r)"
+# /boot doesn't wait for the walk: its device would time out, and the node
+# stop in emergency mode (#599).
+usec() { vm "systemctl show $1 -p $2 --value"; }
+began=$(usec sparewall-label-sysroot.service ExecMainStartTimestampMonotonic)
+booted=$(usec boot.mount ActiveEnterTimestampMonotonic)
+held=$((began - $(usec sparewall-label-sysroot.service InactiveExitTimestampMonotonic)))
+[ "$held" -ge 60000000 ] || fail "the walk of /sysroot was held up for $held us only"
+[ "$booted" -gt 0 ] && [ "$booted" -lt "$began" ] \
+    || fail "/boot was mounted at $booted us, not before the walk of /sysroot at $began us"
 full_audit vm fw1
 verity_fs vm fw1
 
@@ -215,6 +232,9 @@ log "the configuration survives a reboot"
 vm 'test ! -s /usr/etc/machine-id' || fail "the image ships a machine ID: $(vm 'cat /usr/etc/machine-id' || true)"
 MACHINE_ID=$(vm 'cat /etc/machine-id')
 [ -n "$MACHINE_ID" ] || fail "the node has no machine ID"
+# The stamp of another deployment, as an upgrade finds it.
+vm 'sudo test -s /var/lib/sparewall/sysroot-labelled' || fail "the walk of /sysroot left no stamp"
+vm 'echo /sysroot/ostree/deploy/default/deploy/older.0 | sudo tee /var/lib/sparewall/sysroot-labelled >/dev/null'
 vm 'sudo systemctl reboot' || true
 sleep 15
 wait_ssh 600
@@ -232,7 +252,7 @@ if vm 'sudo journalctl -b -u sparewalld --no-pager' | grep -q 'renaming interfac
 fi
 [ "$(jq -r .health.level status.json)" = ok ] || fail "health not ok after reboot: $(jq -c .health status.json)"
 # The first boot found /sysroot labelled (or labelled it) and stamped
-# the deployment; this boot of the same deployment skips the walk (#172).
+# the disk; later boots skip the walk, also an upgrade's (#172, #599).
 vm 'sudo journalctl -b -u sparewall-label-sysroot --no-pager' > label-sysroot.txt || true
 grep -q 'was scanned on an earlier boot' label-sysroot.txt \
     || fail "sparewall-label-sysroot walked /sysroot again on a second boot: $(cat label-sysroot.txt; vm 'sudo cat /var/lib/sparewall/sysroot-labelled' || true)"
