@@ -57,11 +57,15 @@ fn lease_file(doc: Option<&sparewall_config::Document>) -> Option<std::path::Pat
     find(Role::Dhcp, name)?.state?.path.map(Into::into)
 }
 
-/// Where a backup's ssh files go: the runtime directory, which is not on
-/// the disk, where there is one.
-fn ssh_dir(root: &Path) -> std::path::PathBuf {
-    let run = Path::new("/run/sparewall");
-    if run.is_dir() { run } else { root }.join("sftp")
+/// Where a backup's ssh files go: never on the disk.
+const SSH_DIR: &str = "/run/sparewall/sftp";
+
+/// Remove the keys a run that was cut short left. Before anything can
+/// start another.
+pub fn clear_ssh_files() {
+    if let Err(e) = SshFiles::clear(Path::new(SSH_DIR)) {
+        tracing::warn!(error = %e, "cannot remove an earlier backup's ssh keys in {SSH_DIR}");
+    }
 }
 
 /// Write a bundle and send it to the repository, if one is configured.
@@ -102,27 +106,28 @@ pub async fn run(
                     }
                     None => vec![],
                 };
-                let ssh = match &b.ssh {
-                    Some(s)
-                        if b.repository
-                            .as_deref()
-                            .is_some_and(|r| r.starts_with("sftp:")) =>
-                    {
-                        let name = s.key.strip_prefix("secret:").unwrap_or(&s.key);
-                        let key = c.secret_get(name)?.ok_or_else(|| {
-                            sparewall_core::Error::invalid(format!(
-                                "backup.ssh.key: no secret {name:?}"
-                            ))
-                        })?;
-                        // The key stays off the disk, and has a type that
-                        // only ssh's own domain reads.
-                        let dir = ssh_dir(c.store().root());
-                        Some(SshFiles::write(&dir, &key, &s.host_keys).map_err(|e| {
-                            sparewall_core::Error::Apply(format!("{}: {e}", dir.display()))
-                        })?)
-                    }
-                    _ => None,
-                };
+                let ssh =
+                    match &b.ssh {
+                        Some(s)
+                            if b.repository
+                                .as_deref()
+                                .is_some_and(|r| r.starts_with("sftp:")) =>
+                        {
+                            let name = s.key.strip_prefix("secret:").unwrap_or(&s.key);
+                            let key = c.secret_get(name)?.ok_or_else(|| {
+                                sparewall_core::Error::invalid(format!(
+                                    "backup.ssh.key: no secret {name:?}"
+                                ))
+                            })?;
+                            // The key stays off the disk, and has a type that
+                            // only ssh's own domain reads.
+                            let dir = Path::new(SSH_DIR);
+                            Some(SshFiles::write(dir, &key, &s.host_keys).map_err(|e| {
+                                sparewall_core::Error::Apply(format!("{SSH_DIR}: {e}"))
+                            })?)
+                        }
+                        _ => None,
+                    };
                 let repo = Restic {
                     repository: b.repository.clone().expect("matched"),
                     password,
@@ -522,8 +527,6 @@ pub fn metrics(root: &Path) -> String {
 /// backups come.
 pub async fn schedule_loop(core: Core, events: broadcast::Sender<Value>) {
     let _ = with_core_raw(&core, &events, |c| {
-        // A run that was cut short left its keys.
-        let _ = std::fs::remove_dir_all(ssh_dir(c.store().root()));
         if let Some(r) = read_retention(c.store().root()) {
             c.set_named_checks(RETENTION_CHECK, vec![retention_check(&r)]);
         }

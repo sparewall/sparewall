@@ -115,11 +115,15 @@ const BACKUP_SERVER: &str = "sparewall-backup";
 pub struct SshFiles(tempfile::TempDir);
 
 impl SshFiles {
-    /// In a directory of their own under `dir`.
+    /// In a directory of their own under `dir`, which is made, but not its
+    /// parent: without the runtime directory there's no place for a key.
     pub fn write(dir: &Path, key: &[u8], host_keys: &[String]) -> std::io::Result<Self> {
         use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        std::fs::create_dir_all(dir)?;
+        match std::fs::create_dir(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
         let d = tempfile::Builder::new()
             .prefix("run-")
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -145,6 +149,14 @@ impl SshFiles {
         put("config", Self::config(d.path()).as_bytes())?;
         put("log", b"")?;
         Ok(SshFiles(d))
+    }
+
+    /// Remove what runs that were cut short left under `dir`.
+    pub fn clear(dir: &Path) -> std::io::Result<()> {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Nothing of the system's ssh settings but its choice of ciphers, and
@@ -758,6 +770,19 @@ mod tests {
         assert_eq!((f.said(), f.said()), ("one\n".into(), String::new()));
         drop(f);
         assert!(!d.exists());
+
+        // A run that was cut short leaves its keys, until the next start.
+        let run = dir.path().join("sftp");
+        let f = SshFiles::write(&run, b"KEY", &keys).unwrap();
+        let left = f.0.keep();
+        assert!(left.join("key").exists());
+        SshFiles::clear(&run).unwrap();
+        assert!(!run.exists());
+        SshFiles::clear(&run).unwrap();
+        // Without the runtime directory no key is written.
+        let missing = dir.path().join("none");
+        assert!(SshFiles::write(&missing.join("sftp"), b"KEY", &keys).is_err());
+        assert!(!missing.exists());
     }
 
     /// As ssh wrote them.
