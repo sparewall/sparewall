@@ -14,6 +14,16 @@ use crate::model::Document;
 /// health says so: Unbound keeps every one in memory.
 pub const MAX_NAMES: usize = 1_000_000;
 
+/// The most names all views block together: Unbound takes about 400 MiB
+/// for a million, and a node may have 2 GiB in all.
+pub const MAX_NAMES_IN_ALL: usize = 2_000_000;
+
+/// The most different names read for one view, and the most bytes of them,
+/// before those that others cover are left out. It is what keeps a list
+/// of very many names from taking a node's memory (#685).
+pub const MAX_READ: usize = 2_000_000;
+pub const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
+
 /// The most a list may take to download.
 pub const MAX_LIST_BYTES: usize = 64 * 1024 * 1024;
 
@@ -40,13 +50,73 @@ pub fn normalize(s: &str) -> String {
     s.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Different names, up to a limit that holds while they are read.
+#[derive(Debug)]
+pub struct Names {
+    names: BTreeSet<String>,
+    bytes: usize,
+    max: usize,
+    max_bytes: usize,
+    /// How often a name was left out past the limit.
+    pub left_out: usize,
+}
+
+impl Names {
+    pub fn new(max: usize, max_bytes: usize) -> Names {
+        Names {
+            names: BTreeSet::new(),
+            bytes: 0,
+            max,
+            max_bytes,
+            left_out: 0,
+        }
+    }
+
+    /// For the names of one view.
+    pub fn of_view() -> Names {
+        Names::new(MAX_READ, MAX_READ_BYTES)
+    }
+
+    /// For the names of one list: a little more than a view takes, so that
+    /// a view of a list that was cut short is over its limit too, and
+    /// says so.
+    pub fn of_list() -> Names {
+        Names::new(MAX_READ + 1, MAX_READ_BYTES + 256)
+    }
+
+    pub fn add(&mut self, name: &str) {
+        if self.names.contains(name) {
+            return;
+        }
+        if self.names.len() >= self.max || self.bytes + name.len() > self.max_bytes {
+            self.left_out += 1;
+            return;
+        }
+        self.bytes += name.len();
+        self.names.insert(name.to_string());
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The names, sorted.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(String::as_str)
+    }
+}
+
 /// The names in a list, in any of the common formats: a hosts file
 /// (`0.0.0.0 ads.example`), one name per line, adblock-style lines
 /// (`||ads.example^`), or names with a `*.` in front. Comments (`#`,
 /// `!`) and anything that isn't a name are skipped; `localhost` and its
 /// kin too, which hosts files list for themselves.
-pub fn parse_list(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
+pub fn parse_list(text: &str) -> Names {
+    let mut out = Names::of_list();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
@@ -56,18 +126,15 @@ pub fn parse_list(text: &str) -> Vec<String> {
         let first = words.next().unwrap_or("");
         // A hosts line names an address first; each name after it is
         // blocked.
-        let names: Vec<&str> = if first.parse::<std::net::IpAddr>().is_ok() {
-            words.collect()
-        } else {
-            vec![first]
-        };
-        for n in names {
+        let first = (first.parse::<std::net::IpAddr>().is_err()).then_some(first);
+        let hosts = words.take_while(|_| first.is_none());
+        for n in first.into_iter().chain(hosts) {
             let n = n.strip_prefix("||").unwrap_or(n);
             let n = n.strip_suffix('^').unwrap_or(n);
             let n = n.strip_prefix("*.").unwrap_or(n);
             let n = normalize(n);
             if is_name(&n) && !is_local(&n) && n.parse::<std::net::IpAddr>().is_err() {
-                out.push(n);
+                out.add(&n);
             }
         }
     }
@@ -91,43 +158,37 @@ pub fn within(name: &str, zone: &str) -> bool {
 
 /// The names a view blocks: every name given, less those an allowed name
 /// covers, and less those a blocked parent already covers; sorted. Past
-/// [`MAX_NAMES`] the rest are left out, and the second value is how many.
-pub fn compact<'a>(
-    names: impl IntoIterator<Item = &'a str>,
-    allow: &[String],
-) -> (Vec<String>, usize) {
+/// `max` the rest are left out, and the second value is how many.
+pub fn compact<'a>(names: &'a mut Names, allow: &[String], max: usize) -> (Vec<&'a str>, usize) {
     let allow: BTreeSet<String> = allow.iter().map(|a| normalize(a)).collect();
-    let allowed = |n: &str| {
-        let mut z = n;
-        loop {
-            if allow.contains(z) {
+    // Whether `n` or a name it lies under is in `set`.
+    let under = |set: &BTreeSet<String>, n: &str| {
+        let mut z = Some(n);
+        while let Some(x) = z {
+            if set.contains(x) {
                 return true;
             }
-            match z.split_once('.') {
-                Some((_, rest)) => z = rest,
-                None => return false,
-            }
-        }
-    };
-    let all: BTreeSet<&str> = names.into_iter().filter(|n| !allowed(n)).collect();
-    // A name whose parent is blocked too adds nothing.
-    let covered = |n: &str| {
-        let mut z = n;
-        while let Some((_, rest)) = z.split_once('.') {
-            if all.contains(rest) {
-                return true;
-            }
-            z = rest;
+            z = x.split_once('.').map(|(_, rest)| rest);
         }
         false
     };
-    let mut out: Vec<String> = all
+    if !allow.is_empty() {
+        names.names.retain(|n| !under(&allow, n));
+    }
+    let all = &names.names;
+    let mut out = Vec::new();
+    let mut dropped = 0;
+    // A name whose parent is blocked too adds nothing.
+    for n in all
         .iter()
-        .filter(|n| !covered(n))
-        .map(|n| n.to_string())
-        .collect();
-    let dropped = out.len().saturating_sub(MAX_NAMES);
-    out.truncate(MAX_NAMES);
+        .filter(|n| !n.split_once('.').is_some_and(|(_, up)| under(all, up)))
+    {
+        if out.len() < max {
+            out.push(n.as_str());
+        } else {
+            dropped += 1;
+        }
+    }
     (out, dropped)
 }
 
@@ -234,12 +295,12 @@ com
 x.localhost
 ";
         assert_eq!(
-            parse_list(text),
+            parse_list(text).iter().collect::<Vec<_>>(),
             [
-                "ads.example.com",
-                "tracker.example.net",
-                "pixel.example.org",
                 "adblock.example",
+                "ads.example.com",
+                "pixel.example.org",
+                "tracker.example.net",
                 "wild.example",
             ]
         );
@@ -268,9 +329,43 @@ x.localhost
             "tracker.example.org",
             "ok.example.org",
         ];
-        let (out, dropped) = compact(names, &["cdn.example.net".into(), "OK.example.org".into()]);
+        let read = || {
+            let mut n = Names::of_view();
+            names.iter().for_each(|x| n.add(x));
+            n
+        };
+        let allow = ["cdn.example.net".into(), "OK.example.org".into()];
+        let mut n = read();
+        let (out, dropped) = compact(&mut n, &allow, MAX_NAMES);
         assert_eq!(out, ["ads.example.com", "tracker.example.org"]);
         assert_eq!(dropped, 0);
+        let mut n = read();
+        assert_eq!(compact(&mut n, &allow, 1), (vec!["ads.example.com"], 1));
+    }
+
+    /// #685: the limit holds while names are read, by count and by size,
+    /// and a name already there costs nothing.
+    #[test]
+    fn reading_stops_at_the_limit() {
+        let mut n = Names::new(2, 1000);
+        for x in [
+            "a.example",
+            "b.example",
+            "a.example",
+            "c.example",
+            "b.example",
+        ] {
+            n.add(x);
+        }
+        assert_eq!((n.len(), n.left_out), (2, 1));
+        let mut n = Names::new(100, 20);
+        for x in ["a.example", "b.example", "c.example"] {
+            n.add(x);
+        }
+        assert_eq!((n.len(), n.left_out), (2, 1));
+        // A list cut short is more than a view takes, either way.
+        let (l, v) = (Names::of_list(), Names::of_view());
+        assert!(l.max > v.max && l.max_bytes - 253 > v.max_bytes);
     }
 
     #[test]
