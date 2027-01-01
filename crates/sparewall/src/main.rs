@@ -1461,6 +1461,36 @@ async fn follow_on<T: PartialEq>(
     }
 }
 
+/// Print an upgrade's steps up to its last one. A stream that ends before
+/// that says nothing about the upgrade, which goes on without us (#652). A
+/// pair's standby sends a last step of its own before it reboots.
+async fn follow_upgrade(
+    events: impl futures_util::Stream<Item = Result<serde_json::Value, String>>,
+) -> Result<(), Fail> {
+    pin_mut!(events);
+    let why = loop {
+        let ev = match events.next().await {
+            Some(Ok(ev)) => ev,
+            Some(Err(e)) => break e,
+            None => break "the node closed it".into(),
+        };
+        if ev["type"] != "upgrade" {
+            continue;
+        }
+        let step = ev["step"].as_str().unwrap_or("");
+        println!("[{step}] {}", ev["detail"].as_str().unwrap_or(""));
+        match step {
+            "failed" => return Err(Fail::other("upgrade stopped")),
+            "reboot" | "done" => return Ok(()),
+            _ => {}
+        }
+    };
+    Err(Fail::unreachable(format!(
+        "lost the connection during the upgrade ({why}), so how it ended isn't known: \
+         see sparewall status, or the journal of the node that runs it"
+    )))
+}
+
 fn generation_line(g: &Generation) -> String {
     format!(
         "{:>5}  {:<12}  {:<20}  {:<9}  {}",
@@ -2712,22 +2742,12 @@ impl App {
                 for (i, step) in plan.plan.iter().enumerate() {
                     println!("{}. {step}", i + 1);
                 }
-                pin_mut!(stream);
-                while let Some(item) = stream.next().await {
-                    let Ok(Ok(ev)) = item else { break };
-                    if ev.event["type"] == "upgrade" {
-                        println!(
-                            "[{}] {}",
-                            ev.event["step"].as_str().unwrap_or(""),
-                            ev.event["detail"].as_str().unwrap_or("")
-                        );
-                        match ev.event["step"].as_str() {
-                            Some("failed") => return Err(Fail::other("upgrade stopped")),
-                            Some("reboot" | "done") => break,
-                            _ => {}
-                        }
-                    }
-                }
+                follow_upgrade(stream.map(|item| match item {
+                    Ok(Ok(ev)) => Ok(ev.event),
+                    Ok(Err(e)) => Err(Fail::from(e).message),
+                    Err(e) => Err(e.to_string()),
+                }))
+                .await?;
             }
             Cmd::Context(_)
             | Cmd::Init { .. }
@@ -3422,6 +3442,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(printed, [4, 5]);
+    }
+
+    /// #652: only an upgrade that is known to have worked exits 0.
+    #[tokio::test]
+    async fn an_upgrades_end_decides_the_exit_code() {
+        let run = |items: Vec<Result<&str, &str>>| {
+            super::follow_upgrade(futures_util::stream::iter(
+                items
+                    .into_iter()
+                    .map(|i| match i {
+                        Ok(step) => {
+                            Ok(serde_json::json!({"type": "upgrade", "step": step, "detail": "x"}))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        assert!(run(vec![Ok("stage"), Ok("reboot")]).await.is_ok());
+        assert!(run(vec![Ok("done")]).await.is_ok());
+        let e = run(vec![Ok("stage"), Ok("failed")]).await.unwrap_err();
+        assert_eq!(e.code, 1);
+        for items in [
+            vec![Ok("stage")],
+            vec![],
+            vec![Ok("stage"), Err("broken pipe"), Ok("done")],
+        ] {
+            let e = run(items).await.unwrap_err();
+            assert_eq!(e.code, 5);
+            assert!(e.message.contains("isn't known"), "{}", e.message);
+        }
     }
 
     #[test]
