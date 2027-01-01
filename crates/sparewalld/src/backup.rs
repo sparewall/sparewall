@@ -298,6 +298,57 @@ const MISSED: usize = 3;
 /// start too: the timer catches up on a run missed while the node was off.
 const GRACE: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
 
+/// Since when the schedule applies, kept beside the backup record: a run
+/// that came before says nothing about it, also after a restart.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Since {
+    schedule: String,
+    since: jiff::Timestamp,
+}
+
+impl Since {
+    /// The start of `schedule`: the stored one, or `now` for a new one,
+    /// backups turned on again, or a stored one in the future, as the
+    /// clock was set back. `None` turns backups off.
+    fn keep(root: &Path, schedule: Option<&str>, now: jiff::Timestamp) -> jiff::Timestamp {
+        let p = root.join("backups").join("schedule.json");
+        let Some(schedule) = schedule else {
+            let _ = std::fs::remove_file(&p);
+            return now;
+        };
+        let kept = std::fs::read(&p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Since>(&b).ok())
+            .filter(|s| s.schedule == schedule && s.since <= now);
+        if let Some(k) = kept {
+            return k.since;
+        }
+        let new = Since {
+            schedule: schedule.into(),
+            since: now,
+        };
+        let written = std::fs::create_dir_all(root.join("backups"))
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                sparewall_core::store::write_atomic(&p, &serde_json::to_vec(&new).expect("json"))
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = written {
+            tracing::warn!(error = %e, "cannot record the backup schedule's start");
+        }
+        now
+    }
+}
+
+/// What runs are counted from: the last that worked, or the schedule's
+/// start if that's later. A run in the future was under a wrong clock.
+fn baseline(active: jiff::Timestamp, last: Option<&Last>, now: jiff::Timestamp) -> jiff::Timestamp {
+    last.and_then(|l| l.success.as_ref())
+        .and_then(|t| t.parse().ok())
+        .filter(|t| *t <= now)
+        .map_or(active, |t: jiff::Timestamp| t.max(active))
+}
+
 /// When backups count as missed: a while after the [`MISSED`]th time that
 /// `next` gives after `since`. `None` if the schedule ends before.
 fn due(
@@ -450,13 +501,9 @@ pub async fn schedule_loop(core: Core, events: broadcast::Sender<Value>) {
     .await;
     let started = std::time::Instant::now();
     let mut current: Option<Option<String>> = None;
-    // When the schedule was last changed or turned on; before the process
-    // started isn't known, and then only a run that worked counts.
-    let mut changed: Option<jiff::Timestamp> = None;
     // What the time after which backups are missed was worked out from,
     // and that time.
     let mut deadline: Option<((String, jiff::Timestamp), Option<jiff::Timestamp>)> = None;
-    let first = jiff::Timestamp::now();
     loop {
         let found = with_core_raw(&core, &events, |c| {
             let want = c
@@ -464,10 +511,12 @@ pub async fn schedule_loop(core: Core, events: broadcast::Sender<Value>) {
                 .and_then(|d| d.backup)
                 .filter(|b| b.enabled)
                 .map(|b| b.schedule.unwrap_or_else(|| DEFAULT_SCHEDULE.into()));
-            Ok((want, sparewall_core::backup::read_last(c.store().root())))
+            let root = c.store().root();
+            let since = Since::keep(root, want.as_deref(), jiff::Timestamp::now());
+            Ok((want, since, sparewall_core::backup::read_last(root)))
         })
         .await;
-        let Ok((want, last)) = found else {
+        let Ok((want, active, last)) = found else {
             tokio::time::sleep(ROUND).await;
             continue;
         };
@@ -484,18 +533,11 @@ pub async fn schedule_loop(core: Core, events: broadcast::Sender<Value>) {
                 Some(e) => tracing::warn!(error = %e, "cannot set the backup timer"),
             }
             trouble().timer = failed;
-            if current.as_ref().is_some_and(|c| *c != want) {
-                changed = Some(jiff::Timestamp::now());
-            }
             current = Some(want.clone());
         }
         let missed = match &want {
             Some(expr) => {
-                let success = last
-                    .as_ref()
-                    .and_then(|l| l.success.as_ref())
-                    .and_then(|t| t.parse().ok());
-                let since = success.max(changed).unwrap_or(first);
+                let since = baseline(active, last.as_ref(), jiff::Timestamp::now());
                 let key = (expr.clone(), since);
                 if deadline.as_ref().is_none_or(|(k, _)| *k != key) {
                     let e = expr.clone();
@@ -503,8 +545,11 @@ pub async fn schedule_loop(core: Core, events: broadcast::Sender<Value>) {
                         due(since, |t| crate::schedule::next_after(&e, t))
                     })
                     .await;
-                    // A schedule that can't be read has no timer either.
-                    deadline = Some((key, at.ok().and_then(Result::ok).flatten()));
+                    // Asked again next round if it couldn't be told.
+                    deadline = match at {
+                        Ok(Ok(at)) => Some((key, at)),
+                        _ => None,
+                    };
                 }
                 let at = deadline.as_ref().and_then(|(_, at)| *at);
                 started.elapsed() > GRACE.unsigned_abs()
@@ -798,6 +843,46 @@ mod tests {
             assert_eq!(level, Level::Degraded);
             assert!(m.contains(want), "{m}");
         }
+    }
+
+    #[test]
+    fn runs_are_counted_from_the_schedules_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let t = |h: &str| -> jiff::Timestamp { format!("2026-12-31T{h}:00Z").parse().unwrap() };
+        let last = |h: &str| Last {
+            time: t(h).to_string(),
+            bundle: None,
+            snapshot: None,
+            error: None,
+            success: Some(t(h).to_string()),
+        };
+        let keep = |s, h| Since::keep(root, s, t(h));
+        assert_eq!(keep(Some("weekly"), "01:00"), t("01:00"));
+        assert_eq!(keep(Some("weekly"), "02:00"), t("01:00"), "kept");
+        // Changed, then read again as after a restart: the old success
+        // doesn't make the new schedule's runs missed.
+        assert_eq!(keep(Some("hourly"), "03:00"), t("03:00"));
+        let active = keep(Some("hourly"), "03:20");
+        assert_eq!(
+            baseline(active, Some(&last("00:10")), t("03:20")),
+            t("03:00")
+        );
+        assert_eq!(
+            baseline(active, Some(&last("03:10")), t("03:20")),
+            t("03:10")
+        );
+        assert_eq!(baseline(active, None, t("03:20")), t("03:00"));
+        // Turned off and on again.
+        keep(None, "04:00");
+        assert_eq!(keep(Some("hourly"), "05:00"), t("05:00"));
+        // The clock was set back: neither counts any more.
+        let active = keep(Some("hourly"), "02:00");
+        assert_eq!(active, t("02:00"));
+        assert_eq!(
+            baseline(active, Some(&last("05:30")), t("02:30")),
+            t("02:00")
+        );
     }
 
     /// Missed after the third run that didn't come, whatever the schedule.
