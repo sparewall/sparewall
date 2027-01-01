@@ -1070,7 +1070,7 @@ Regenerating node identity instead of backing it up keeps node private keys from
 
 ### The bundle
 
-`sparewall backup` writes one archive with the active document, the last N generations, the encrypted cluster secrets, a lease export, the running image digest and the node's public keys. A systemd timer runs it on a configurable schedule (hourly by default) and sends it with restic, which encrypts the repository itself, to a configurable repository: a local path, SFTP, S3-compatible storage or a restic REST server. Backups can be turned off. Standalone nodes have no peer copy, so a shorter schedule is recommended where lease continuity matters.
+`sparewall backup` writes one archive with the active document, the last N generations, the encrypted cluster secrets, a lease export, the running image digest and the node's public keys. A systemd timer runs it on a configurable schedule (hourly by default) and sends it with restic, which encrypts the repository itself, to a configurable repository: a local path, SFTP, S3-compatible storage or a restic REST server. For SFTP, `ssh` runs in an SELinux domain of its own, `sparewall_sftp_t`, which reads only the settings and keys written for that one backup. Backups can be turned off. Standalone nodes have no peer copy, so a shorter schedule is recommended where lease continuity matters.
 
 ### Restore by scenario
 

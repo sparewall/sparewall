@@ -496,6 +496,9 @@ enum Cmd {
         /// The node whose bundle to fetch (default: this node's name).
         #[arg(long, requires = "repository")]
         node: Option<String>,
+        /// The private key for an `sftp:` repository (default: ssh's own).
+        #[arg(long, requires = "repository")]
+        ssh_key: Option<PathBuf>,
         /// A file holding the backup password (default: a prompt).
         #[arg(long)]
         password_file: Option<PathBuf>,
@@ -744,6 +747,7 @@ fn fetch_bundle(
     repository: &str,
     node: &str,
     password: Option<&str>,
+    ssh_key: Option<&Path>,
 ) -> Result<tempfile::NamedTempFile, Fail> {
     let out = tempfile::NamedTempFile::new().map_err(|e| Fail::other(e.to_string()))?;
     let mut cmd = std::process::Command::new("restic");
@@ -761,6 +765,17 @@ fn fetch_bundle(
     .stdout(out.reopen().map_err(|e| Fail::other(e.to_string()))?);
     if let Some(pw) = password {
         cmd.env("RESTIC_PASSWORD", pw);
+    }
+    if let Some(k) = ssh_key {
+        let k = k.display().to_string();
+        if k.contains(['\'', '"', ',']) {
+            return Err(Fail::usage(
+                "restic takes no --ssh-key with a quote or a comma in its path",
+            ));
+        }
+        // ssh asks on the terminal whether the server's host key is right.
+        cmd.arg("-o")
+            .arg(format!("sftp.args=-i '{k}' -o IdentitiesOnly=yes"));
     }
     let st = cmd
         .status()
@@ -2830,6 +2845,7 @@ fn local(cmd: &Cmd, remote: bool) -> Result<bool, Fail> {
             file,
             repository,
             node,
+            ssh_key,
             password_file,
             no_secrets,
             fake_system,
@@ -2858,7 +2874,7 @@ fn local(cmd: &Cmd, remote: bool) -> Result<bool, Fail> {
                         Some(n) => n.clone(),
                         None => local_node(state)?,
                     };
-                    fetched = fetch_bundle(repo, &node, password.as_deref())?;
+                    fetched = fetch_bundle(repo, &node, password.as_deref(), ssh_key.as_deref())?;
                     fetched.path()
                 }
                 (None, None) => unreachable!("clap requires one"),

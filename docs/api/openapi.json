@@ -356,7 +356,7 @@
             ]
           },
           "repository": {
-            "description": "restic repository URL.",
+            "description": "The restic repository: `rest:https://host/path`, `s3:…`, another of\nrestic's own kinds, or `sftp:user@host:/path`, which needs `ssh`.",
             "type": [
               "string",
               "null"
@@ -380,10 +380,43 @@
               "string",
               "null"
             ]
+          },
+          "ssh": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Document.BackupSsh"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The SSH keys for an `sftp:` repository.",
+            "x-since": 15
           }
         },
         "required": [
           "enabled"
+        ],
+        "type": "object"
+      },
+      "Document.BackupSsh": {
+        "description": "How the node and an `sftp:` repository's server know each other.",
+        "properties": {
+          "host_keys": {
+            "description": "The server's public host keys, `ssh-ed25519 AAAA…`, from\n`ssh-keyscan` or the server's own `/etc/ssh/ssh_host_*_key.pub`.\nThe node talks to no server with another.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "key": {
+            "description": "Secret reference, `secret:<name>`: the private key that the node logs\nin with, as `ssh-keygen` writes it, without a passphrase.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "host_keys"
         ],
         "type": "object"
       },
