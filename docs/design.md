@@ -1117,24 +1117,33 @@ The image ships a containers signature policy requiring the project's signature;
 | Version | Changes when | Rule |
 | --- | --- | --- |
 | Release (image, semver) | Every release | The image carries the coordinator with the daemons and providers it renders for, so they never skew within a node |
-| Config schema (integer revision) | A field is added, or the format changes | Each field names the revision that added it, and a document records the newest revision among the fields it uses, so a release reads every document that needs nothing newer. A format change that is not just an added field needs a migration, which is an explicit step |
+| Config schema (integer revision) | A field is added, or the format changes | Each field names the revision that added it, and a document records the newest revision among the fields it uses, so a release reads every document that needs nothing newer. A format change that is not just an added field needs a migration, so it waits for the next major version |
 | Peer protocol (Varlink interface) | Node-to-node calls change | Only additive changes within an interface; breaking changes get a new interface name; nodes negotiate the highest common version |
 
 #### What 1.x promises
 
-From 1.0.0 on, a document, client or script that works with one release works with every later 1.x release, as long as a client or script accepts the additions listed here. A 1.x release may add; it never removes or changes what's there, but for what's listed as not promised. What can't be done that way waits for 2.0.
+From 1.0.0 on, a document, client or script that works with one release works with every later 1.x release, as long as a client or script accepts the additions listed here. A 1.x release may add; it never removes or changes what's there, except what's listed as not promised. What can't be done that way waits for 2.0.
 
 - **The schema:** a valid document stays valid and means the same. No field, value or default is removed or changed. A release may add fields, values, and new forms of a value, each with its schema revision. A field that takes text may later take a list or a map too, as `networks.<name>.gateway` did in 0.14.0, so a program that reads documents has to expect that.
+  - **A new field's default** does what the release before did, so a document that doesn't use the field behaves as it did.
+  - **A new check** doesn't refuse a document that an earlier 1.x release accepted: it's a warning. Refusing it waits for 2.0, unless it's a security fix.
+  - **A bug fix** makes a setting do what its description says. Changing what the description says isn't a fix, and waits for 2.0.
+  - **A setting that's on its way out,** such as `cake.bandwidth`, `upload`'s old name, works through all of 1.x. Its description names what replaces it, and `validate` doesn't warn of it. Only 2.0 can remove it.
 - **The Varlink and HTTP APIs:** a method keeps its name, its parameters and its role, and its reply keeps its fields. A release may add methods, optional parameters, reply fields, events and errors, so a client skips the fields and events it doesn't know ([HTTP API](api/README.md#what-a-later-release-may-add)). A node refuses a parameter it doesn't know, so one added in 1.3 needs a node that runs 1.3.
-- **The CLI:** commands, options, exit codes, and the fields of `-o json` and `-o yaml`, which can gain more. The text a command prints otherwise is for people, and may change.
+- **Roles:** a role keeps every call it may make. A release may add a role, and a user or token keeps the one it has.
+- **The CLI:** commands, options, exit codes, and the fields of `-o json` and `-o yaml`, which can gain more. The text a command prints otherwise is for people, and may change. An exit code keeps its meaning, and a release may add one, so treat a code you don't know as an error.
+- **A newer CLI with an older node** of the same major version works, for what that node has. A command that needs more fails with an error that says so, and changes nothing.
 - **Metrics:** names, labels and units, and [some rules' names](operations.md#metrics-to-rely-on) as the `rule` label has them. A label may gain values.
-- **Health checks** keep their names. What one looks at may change.
+- **Health checks** keep their names. What one looks at may change, and a release may add one. A new one can be degraded on a node that was `ok` before, so `sparewall health --strict` may then exit 7.
+- **Upgrades:** within a major version, a node goes [straight to the latest release](operations.md#upgrades), and a pair can run two 1.x releases while it's upgraded. A planned change of the signing key doesn't add a stop: later 1.x images are signed with the old key too ([releasing.md](releasing.md#the-signing-key)).
+- **Backups:** a bundle made by a 1.x release can be restored on every later 1.x release.
 - **Certificates by `http-01`:** the challenge is answered on port 80 of the WAN address, and the certificate is issued and renewed, as long as the name leads to that address, port 80 there can be reached from outside, and the CA accepts the order. Which program answers it, and whether port 80 is open at other times, may change; the setting's description says what a release does.
 
 Not promised:
 
 - **`provider_options`:** it follows Kea's and Unbound's own versions. Another default provider would be a changed default, so that waits for 2.0.
 - **Events for diagnosis:** those whose description in [`openapi.json`](api/openapi.json) says "For diagnosis". They may change in any release, in `sparewall events` too.
+- **The web UI:** its pages and their addresses.
 - **Words for people:** log lines, health messages, and errors' and warnings' text.
 - **The inside of a node:** the files Sparewall writes, the nftables rules and other names in them, the services' and containers' names, and the calls between a pair's nodes, which have a rule of their own (the peer protocol, above).
 - **Security:** if a flaw can only be fixed by breaking one of these promises, the fix comes first, and the release notes say so.
@@ -1143,13 +1152,13 @@ Patch releases carry bug fixes only, and no new schema revision.
 
 #### Schema revisions and rollback
 
-An added field needs no migration: a document that does not use it keeps its revision, and every release that reads that revision still reads it. New fields are gated on the oldest release in the pair: each node reports the newest revision it reads in its hello (a node that does not say reads revision 1), and the coordinator refuses a change, rollback included, that needs a newer one. A format change that is more than an added field goes: upgrade the BACKUP node, fail over, upgrade the other node, then migrate the document as an ordinary generation, with a command added in that release. None has been needed so far.
+An added field needs no migration: a document that does not use it keeps its revision, and every release that reads that revision still reads it. New fields are gated on the oldest release in the pair: each node reports the newest revision it reads in its hello (a node that does not say reads revision 1), and the coordinator refuses a change, rollback included, that needs a newer one. A format change that is more than an added field needs a migration, so it waits for 2.0. None has been needed, and nothing for one is built yet. It would go: upgrade the BACKUP node, fail over, upgrade the other node, then migrate the document as an ordinary generation, with a command that release adds.
 
 Rollback rules:
 
 - Rolling the image back is safe while the active generation needs no newer revision than the older release reads.
 - Otherwise the older coordinator cannot read it. At boot it runs the newest generation in its history that it reads, or the bootstrap configuration if there is none, and reports `generation` failed, naming the generation it skipped and why. Releases before 0.3.2 lack this fallback: roll the configuration back to a generation they read first.
-- Migrations ship with a down-migration where possible, to run before an intentional image rollback.
+- A migration would come with a way back where possible, to run before an intentional image rollback.
 - Backup bundles record their schema version; restores follow the same rules.
 
 ## Performance and sizing
@@ -1278,7 +1287,7 @@ Build bottom-up: a bootable image, then a standalone firewall, then services, th
 | 2 | Services | Provider interface; Kea 3.0 and Unbound providers with conformance suites; chrony; log forwarding; `/metrics`; backup bundle and restore | DHCP leases and reservations on every VLAN; local DNS; standalone backup-and-restore drill |
 | 3 | High availability | Sync VLAN and WireGuard tunnel; keepalived and conntrackd; Kea HA; peer push, hashes and divergence handling; health-driven VRRP priority | Two-node suite: failover scenarios, flow survival, lease continuity, `sync --from` |
 | 4 | Access and secrets | Secret store; users, tokens and roles; ACME (RFC 2136 and lego) with self-signed fallback; remote-access WireGuard | Token and role tests; certificate issuance against a test CA; VPN client survives failover |
-| 5 | Releases and upgrades | `sparewall upgrade` with channels and health gates; signature enforcement on nodes; schema versioning and migrations; installer images on GitHub Releases | Rolling upgrade from the previous release; schema upgrade and downgrade; unsigned image refused |
+| 5 | Releases and upgrades | `sparewall upgrade` with channels and health gates; signature enforcement on nodes; schema versioning; installer images on GitHub Releases | Rolling upgrade from the previous release; schema upgrade and downgrade; unsigned image refused |
 | 6 | First production deployments | 0.x releases: hardening pass (SELinux module, sandboxing score), benchmarks on real hardware, documentation | Runs in production at two sites; restore drill passes on real hardware |
 | 7 | Web UI and HTTP API | Role checks on a restricted socket (#11); `sparewall-httpd`; the UI; opt-in through the document | The UI and the HTTP API drive every operation the CLI does, under each role's limits; 1.0 released, after which [1.x only adds](#what-1x-promises) to the schema, the Varlink API and the HTTP API |
 
