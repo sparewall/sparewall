@@ -338,10 +338,25 @@ login opens a session of 12 hours on the node that took it. Changing a
 user's password or role, or removing it, ends its sessions at once.
 Streams already open get nothing new after a second or two, as with a
 revoked token.
-After five failed logins, a user's logins are refused for 15 minutes
-(attempts made at once count before any is checked). Attempts with
-names that are not users are counted apart, so they cannot lock a user
-out.
+
+**Failed logins** block the address they come from, not the user. After
+five in 15 minutes, whoever the user, logins from that address are
+refused for 15 minutes, and the login page says how long is left:
+
+- **Everything else goes on:** SSH, sessions that are already open, and
+  API tokens work from that address as before.
+- **A shared address** is blocked for everyone behind it: clients behind
+  one NAT or proxy, and for IPv6 all of a /64, since one device can use any
+  address in it.
+- **To get in sooner,** log in from another address, or run
+  `sudo systemctl restart sparewall-httpd` on the node, which forgets all
+  of them. Each node of a pair counts for itself.
+- **In the log:** `sparewall logs -u sparewall-httpd` has each
+  address with a failed login, and each one blocked.
+
+After five failed logins for one user, from any addresses, that user's
+next ones take three seconds longer, so guessing from many addresses is
+slow. Logging in, or a new password, ends that.
 
 ### The web UI and HTTP API
 

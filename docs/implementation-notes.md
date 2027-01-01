@@ -485,8 +485,11 @@ Where the implementation departs from, or settles open questions in,
   password is set again. Sessions are tokens in the node's token store,
   tied to the user and ending after 12 hours. They are not synced, so
   after a failover the UI asks for the password again. Failed logins are
-  counted per user name in memory, at most five in 15 minutes, and each
-  failure answers a second late.
+  counted in memory, by address in `sparewall-httpd` (#667), which has the
+  client's from the `Forwarded` header that the coordinator's listener
+  sets, and by user name in the coordinator, which only delays a login,
+  since a refusal would let anyone lock a user out. Each failure answers a
+  second late.
 - **The node's own lookups** go through systemd-resolved, which sends
   them to Unbound on loopback while that can answer (#659). resolved asks
   a global server with the domain `~.` before any link's and never falls

@@ -7,7 +7,7 @@ import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
 import { Router } from '@angular/router';
 
-import { CallFailed } from '../../api/api-client';
+import { CallFailed, parametersOf } from '../../api/api-client';
 import { NeedsViewer, Session } from '../../core/session';
 
 @Component({
@@ -54,6 +54,11 @@ function message(e: unknown): string {
   if (e instanceof NeedsViewer) return e.message;
   if (e instanceof CallFailed) {
     if (e.status === 401 || e.status === 403) return 'The user name or password is wrong.';
+    const blocked = parametersOf(e, 'org.sparewall.Httpd.TooManyLogins');
+    if (blocked) {
+      const minutes = Math.ceil(blocked.retry_after / 60);
+      return `Too many failed sign-ins from your address. Try again in ${minutes === 1 ? 'a minute' : `${minutes} minutes`}.`;
+    }
     if (e.status === 0 || e.status === 502) return 'The node did not answer. Try again.';
     return e.message;
   }
