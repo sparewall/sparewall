@@ -1974,14 +1974,25 @@ as to any image.
 **Never backwards by accident.** Images carry their Sparewall version
 (`org.sparewall.version`), and `--check` shows it next to the node's own.
 A newer version is offered; the same version is offered when the image
-differs (a rebuild, such as base image updates); an older one is not, and
-`sparewall upgrade` refuses it. Moving to `stable` from a newer `testing`
+differs (a rebuild, such as base image updates); an older one is not, nor
+an earlier rebuild, and `sparewall upgrade` refuses it, for either node of
+a pair. Moving to `stable` from a newer `testing`
 build therefore waits until `stable` passes it. `--allow-downgrade` moves
 to an older release anyway: roll the configuration back to a generation
 that release reads first ([a generation the node cannot
-read](#a-generation-the-node-cannot-read)). Images from before 0.3.2 carry
-no version, so they are compared as before, by digest only, and
-`--check` says so.
+read](#a-generation-the-node-cannot-read)). An image that doesn't say its
+version, as those from before 0.3.2 don't, may be an older release, so it
+needs `--allow-downgrade` too.
+
+What a registry says of a tag isn't signed. So the node that runs the
+upgrade downloads the image without applying it, then reads the version and
+the labels of that very image, by the digest whose signature was checked. If
+it's refused, or can't be read, it's removed again and nothing has changed.
+In a pair, the standby then installs that same image or none: if the tag
+moves in between, the upgrade stops, and running it again finishes it.
+A standby older than 0.15.0 is asked for the image by its digest, and then
+tracks no channel: the next upgrade started from it goes to `stable`, unless
+`updates.channel` or `--channel` says otherwise.
 
 **Major versions, one gate at a time.** Within a major version, a node can
 always go straight to the latest release, and what works with one release
@@ -2008,8 +2019,7 @@ sparewall upgrade --image ghcr.io/sparewall/sparewall:0.16.1. …
   doesn't override the check for [verified boot](#verified-boot).
 - **Not covered:** `bootc upgrade` and `bootc switch` don't check. A node
   on 0.14.x or older doesn't either, and goes to whatever its channel
-  offers. An image that says neither its version nor the label (a mirror
-  that drops labels) goes ahead, as before.
+  offers.
 
 **Never onto a disk that can't boot it.** An image that requires
 [verified boot](#verified-boot) carries the label
@@ -2181,9 +2191,7 @@ there, starts the upgrade. It skips the window, and records why, unless:
   doesn't say its version, and one that either node has to reach through
   another release. Only the image that was checked is installed: if the
   channel moves during the run, it stops, which counts as a failure (below).
-  The next try may then find the other image already staged: reboot, or
-  remove it with `ostree admin undeploy 0`. A window never moves either
-  node to an older release;
+  A window never moves either node to an older release;
 - no change waits for confirmation, and the pair is not held
   (`cluster.hold`);
 - in a pair, the two are in sync;

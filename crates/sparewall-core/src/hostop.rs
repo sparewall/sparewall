@@ -28,6 +28,9 @@ pub enum HostOp {
     },
     /// `bootc upgrade --from-downloaded`.
     BootcApplyDownloaded,
+    /// `ostree admin undeploy 0`: remove the staged deployment, which is
+    /// the first one while there is one.
+    UndeployStaged,
     /// `skopeo inspect --no-tags docker://IMAGE`.
     SkopeoInspect { image: String, timeout_s: u64 },
     /// `skopeo inspect --raw docker://IMAGE`: the manifest as the registry
@@ -172,6 +175,7 @@ impl HostOp {
                 a
             }
             HostOp::BootcApplyDownloaded => v(&["bootc", "upgrade", "--from-downloaded"]),
+            HostOp::UndeployStaged => v(&["ostree", "admin", "undeploy", "0"]),
             HostOp::SkopeoInspect { image, timeout_s } => {
                 image_ok(image)?;
                 if !(1..=3600).contains(timeout_s) {

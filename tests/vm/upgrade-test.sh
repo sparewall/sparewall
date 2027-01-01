@@ -347,6 +347,29 @@ for n in $NODES; do
         || fail "$n has an image staged after the refusal"
 done
 
+log "an older release is refused by what was downloaded, and removed (#686)"
+# The registry is down while the upgrade is planned, so the node can't tell
+# the version until it has the image.
+printf 'FROM %s\nLABEL org.sparewall.version=0.0.1\n' "$IMAGE" \
+    | sudo podman build -q -t localhost/sparewall:older -f - "$(mktemp -d)" >/dev/null
+sudo podman push -q --tls-verify=false localhost/sparewall:older docker://127.0.0.1:5000/sparewall:older
+before=$(for n in $NODES; do at "$n" 'sudo bootc status --format=json' | jq -c '[.spec.image.image, .status.booted.image.imageDigest]'; done)
+sudo podman stop -t 2 sw-registry >/dev/null
+AT_TIMEOUT=600 at "$M" 'sudo sparewall upgrade --image 10.0.2.2:5000/sparewall:older' > older.log 2>&1 &
+older=$!
+planned() { grep -q '^\[download\]\|^\[stage\]' older.log; }
+wait_for 180 "the upgrade to start" planned
+sudo podman start sw-registry >/dev/null
+if wait $older; then fail "$M upgraded to an older release: $(cat older.log)"; fi
+grep -q "is 0.0.1, older than $M's $CANDIDATE" older.log || fail "$M didn't refuse the download for its version: $(cat older.log)"
+for n in $NODES; do
+    at "$n" 'sudo bootc status --format=json' | jq -e '.status.staged == null' >/dev/null \
+        || fail "$n has the older image staged"
+done
+after=$(for n in $NODES; do at "$n" 'sudo bootc status --format=json' | jq -c '[.spec.image.image, .status.booted.image.imageDigest]'; done)
+[ "$after" = "$before" ] || fail "the nodes' images changed: $before, then $after"
+[ "$MODE" = single ] || roles_are BACKUP MASTER "after the refusal"
+
 log "a change on $CANDIDATE, confirmed"
 if [ "$MODE" = single ]; then V=stable; else V=1800; fi
 at "$M" "sudo sparewall set $CHANGE=$V --confirm 120 --no-prompt"
