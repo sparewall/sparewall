@@ -416,6 +416,40 @@ describe('Status, checks (#553)', () => {
   });
 });
 
+describe("Status, the peer's health (#554)", () => {
+  const peer = { state: 'in-sync', peer: 'fw2', peer_reachable: true };
+
+  it('shows both nodes, and an unwell peer first thing', async () => {
+    const { el } = await render(
+      reply(undefined, { ...peer, peer_level: 'degraded', peer_role: 'BACKUP' }),
+    );
+    const ours = el.querySelector('[data-testid=health]')!;
+    expect(ours.classList).toContain('ok');
+    expect(ours.textContent).toContain('fw1 · MASTER');
+    const theirs = el.querySelector('[data-testid=peer-health]')!;
+    expect(theirs.classList).toContain('degraded');
+    expect(theirs.textContent).toContain('fw2 · BACKUP');
+    expect(theirs.textContent).toContain("see fw2's own Status page");
+  });
+
+  it.each([
+    ["can't be reached", { peer_reachable: false, peer_level: 'ok' }, "fw2 doesn't answer."],
+    ["can't say yet", { peer_level: null }, "fw2 can't say yet"],
+  ])('is not known from a peer that %s', async (_, over, text) => {
+    const { el } = await render(reply(undefined, { ...peer, ...over }));
+    const theirs = el.querySelector('[data-testid=peer-health]')!;
+    expect(theirs.classList).toContain('old');
+    expect(theirs.textContent).toContain('Health not known');
+    expect(theirs.textContent).toContain(text);
+    expect(theirs.textContent).not.toContain('Healthy');
+  });
+
+  it('shows one node without a peer', async () => {
+    const { el } = await render(reply(undefined));
+    expect(el.querySelectorAll('.hero')).toHaveLength(1);
+  });
+});
+
 describe('Status, links (#551)', () => {
   it('tells up, down and no carrier state apart, and leaves out lo', async () => {
     const { el } = await render({

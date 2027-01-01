@@ -4274,9 +4274,23 @@
               "null"
             ]
           },
+          "peer_level": {
+            "description": "The peer's health level, `ok`, `degraded` or `failed`, with every check, as its own `health` has it. Null while the peer doesn't answer or can't say yet. Absent from nodes older than 0.16.0.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "peer_reachable": {
             "description": "Whether the peer answers.",
             "type": "boolean"
+          },
+          "peer_role": {
+            "description": "The peer's VRRP role. Null while the peer doesn't answer or doesn't know it. Absent from nodes older than 0.16.0.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "peer_version": {
             "description": "The peer's Sparewall version.",
@@ -4336,6 +4350,8 @@
           "peer_image",
           "peer_version",
           "peer_health",
+          "peer_level",
+          "peer_role",
           "sync_public_key",
           "last_error",
           "last_apply_ms"

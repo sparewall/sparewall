@@ -23,6 +23,8 @@ const sync = (over: Partial<SyncState> = {}): SyncState => ({
   peer_image: null,
   peer_version: null,
   peer_health: 'ok',
+  peer_level: 'ok',
+  peer_role: 'BACKUP',
   sync_public_key: null,
   last_error: null,
   last_apply_ms: null,
