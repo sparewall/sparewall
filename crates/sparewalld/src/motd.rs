@@ -2,15 +2,18 @@
 //! health, so a degraded node says so to whoever logs in. Written when
 //! the summary changes, not on each login, so a login never waits on the
 //! coordinator; it carries the time it was written, and is removed when
-//! the coordinator stops.
+//! the coordinator stops. The same loop keeps the console login screen
+//! (#590, [`crate::issue`]), which carries no time.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
 use sparewall_api::StatusReply;
+use sparewall_config::model::Document;
 use tokio::sync::broadcast;
 
+use crate::issue;
 use crate::peer::Pair;
 use crate::service::{Core, status, with_core};
 
@@ -54,27 +57,69 @@ pub fn render(s: &StatusReply) -> String {
     out
 }
 
-/// Keep the banner at `path` current.
-pub async fn motd_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair, path: PathBuf) {
+/// What the console login screen says, from a status and the live document.
+pub fn facts(s: &StatusReply, doc: Option<&Document>) -> issue::Facts {
+    issue::Facts {
+        version: sparewall_core::VERSION.into(),
+        node: s.node.clone(),
+        role: s.role.clone(),
+        peer: s.sync["peer"].as_str().map(Into::into),
+        in_sync: s.sync["state"] == "in-sync",
+        level: s.health["level"].as_str().unwrap_or("unknown").into(),
+        address: doc.and_then(|d| {
+            d.management_addresses(&s.node, std::slice::from_ref(&d.management.network))
+                .first()
+                .copied()
+        }),
+        web: doc.is_some_and(|d| d.management.web),
+    }
+}
+
+/// Keep the banner at `path` and the console login screen at `issue` current.
+pub async fn motd_loop(
+    core: Core,
+    events: broadcast::Sender<Value>,
+    pair: Pair,
+    path: Option<PathBuf>,
+    issue: Option<PathBuf>,
+) {
     let mut last = String::new();
+    let mut last_screen = String::new();
     loop {
         let p = pair.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        match with_core(&core, &events, move |c| status(c, &p)).await {
-            Ok(s) => {
-                let text = render(&s);
-                if text != last {
-                    let stamped = format!(
-                        "{}  (as of {})\n",
-                        text.trim_end(),
-                        jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S UTC")
-                    );
-                    // In place, not renamed into place: a file made
-                    // elsewhere would keep a label login sessions cannot
-                    // read. It is a single small write.
-                    match std::fs::write(&path, stamped) {
-                        Ok(()) => last = text,
-                        Err(e) => {
-                            tracing::warn!(path = %path.display(), error = %e, "cannot write the login banner")
+        let read = with_core(&core, &events, move |c| {
+            Ok((status(c, &p)?, c.active_document()?))
+        });
+        match read.await {
+            Ok((s, doc)) => {
+                if let Some(path) = &path {
+                    let text = render(&s);
+                    if text != last {
+                        let stamped = format!(
+                            "{}  (as of {})\n",
+                            text.trim_end(),
+                            jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S UTC")
+                        );
+                        // In place, not renamed into place: a file made
+                        // elsewhere would keep a label login sessions cannot
+                        // read. It is a single small write.
+                        match std::fs::write(path, stamped) {
+                            Ok(()) => last = text,
+                            Err(e) => {
+                                tracing::warn!(path = %path.display(), error = %e, "cannot write the login banner")
+                            }
+                        }
+                    }
+                }
+                if let Some(path) = &issue {
+                    let screen = issue::render(&facts(&s, doc.as_ref()));
+                    if screen != last_screen {
+                        // In place, for the same reason as the banner.
+                        match std::fs::write(path, &screen) {
+                            Ok(()) => last_screen = screen,
+                            Err(e) => {
+                                tracing::warn!(path = %path.display(), error = %e, "cannot write the console login screen")
+                            }
                         }
                     }
                 }
@@ -85,7 +130,8 @@ pub async fn motd_loop(core: Core, events: broadcast::Sender<Value>, pair: Pair,
     }
 }
 
-/// Remove the banner, so a stopped coordinator leaves no stale one.
+/// Remove the banner or the console login screen, so a stopped coordinator
+/// leaves no stale one.
 pub fn remove(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
@@ -140,6 +186,35 @@ mod tests {
         assert!(!text.contains("nft"));
         // The countdown is left out, so the file is not rewritten each second.
         assert!(!text.contains("87"));
+    }
+
+    #[test]
+    fn the_console_facts_come_from_status_and_the_document() {
+        let mut s = status(json!({"level": "degraded", "checks": []}), Value::Null);
+        s.sync = json!({"active": 4, "pending": null, "peer": "fw2", "state": "in-sync"});
+        let f = facts(&s, None);
+        assert_eq!(
+            (f.node.as_str(), f.role.as_str(), f.level.as_str()),
+            ("fw1", "MASTER", "degraded")
+        );
+        assert_eq!(
+            (f.peer.as_deref(), f.in_sync, f.address, f.web),
+            (Some("fw2"), true, None, false)
+        );
+        assert_eq!(f.version, sparewall_core::VERSION);
+    }
+
+    #[test]
+    fn the_console_address_and_web_come_from_the_document() {
+        let text = include_str!("../../../examples/standalone.yaml");
+        let mut d = sparewall_config::parse(text, sparewall_config::Format::Yaml).unwrap();
+        d.management.web = true;
+        let s = status(json!({"level": "ok", "checks": []}), Value::Null);
+        let f = facts(&s, Some(&d));
+        assert_eq!(
+            (f.address, f.web),
+            (Some("10.0.99.2".parse().unwrap()), true)
+        );
     }
 
     #[test]

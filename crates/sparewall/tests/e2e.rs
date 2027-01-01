@@ -57,6 +57,8 @@ fn start_with_files(dir: tempfile::TempDir, files: u32) -> Option<Daemon> {
         .arg("--fake-system")
         .arg("--motd")
         .arg(dir.path().join("motd"))
+        .arg("--issue")
+        .arg(dir.path().join("issue"))
         .env("SPAREWALL_LOG", "info")
         .env_remove("JOURNAL_STREAM")
         .stderr(std::fs::File::create(dir.path().join("log")).unwrap())
@@ -848,6 +850,41 @@ fn login_banner_follows_health() {
     ok(&d, &["confirm", "1"]);
     let text = wait_for("generation 1, health");
     assert!(text.contains("(as of "), "{text}");
+}
+
+#[test]
+fn console_screen_follows_health() {
+    let Some(d) = start() else { return };
+    let issue = d.dir.path().join("issue");
+    let wait_for = |wants: &[&str]| {
+        let t0 = Instant::now();
+        loop {
+            let text = std::fs::read_to_string(&issue).unwrap_or_default();
+            if wants.iter().all(|w| text.contains(w)) {
+                return text;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(20),
+                "no {wants:?} in: {text}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    // A colour reset sits between a label and its value.
+    let text = wait_for(&["Node", "fw1", "bootstrap"]);
+    assert!(text.starts_with("\x1b[H\x1b[2J\n"), "{text:?}");
+    assert!(!text.contains("(as of"), "{text}");
+    // The banner, written from the same status, has the check's message.
+    let banner = std::fs::read_to_string(d.dir.path().join("motd")).unwrap();
+    assert!(banner.contains("bootstrap mode"), "{banner}");
+    assert!(!text.contains("bootstrap mode"), "{text}");
+    // The address comes from the applied document.
+    ok(
+        &d,
+        &["apply", "-f", &example(), "--confirm", "60", "--no-prompt"],
+    );
+    ok(&d, &["confirm", "1"]);
+    wait_for(&["admin@10.0.99.2"]);
 }
 
 #[test]

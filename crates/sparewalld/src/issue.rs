@@ -100,7 +100,9 @@ pub fn render(f: &Facts) -> String {
 }
 
 /// The screen when there is no coordinator to say anything, which the image
-/// ships as `/usr/lib/issue`.
+/// ships as `/usr/lib/issue`. Only the test that keeps the file in step
+/// calls it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn not_running() -> String {
     let mut rows: [String; 8] = Default::default();
     rows[0] = title();
