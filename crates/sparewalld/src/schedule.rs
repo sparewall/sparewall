@@ -228,7 +228,8 @@ pub fn parse_next(out: &str) -> Option<jiff::Timestamp> {
 }
 
 /// The first time `expr` elapses after `base`.
-fn next_after(expr: &str, base: jiff::Timestamp) -> Result<Option<jiff::Timestamp>, String> {
+/// The first time `expr` names after `base`.
+pub fn next_after(expr: &str, base: jiff::Timestamp) -> Result<Option<jiff::Timestamp>, String> {
     let out = crate::upgrade::host_run(&sparewall_core::hostop::HostOp::CalendarNext {
         expr: expr.into(),
         base: Some(base.as_second()),
