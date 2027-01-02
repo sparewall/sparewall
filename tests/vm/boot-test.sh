@@ -214,6 +214,42 @@ vm 'ip -br link' | grep -q '^uplink ' || fail "port not renamed to uplink"
 vm 'sudo nft list chain inet sparewall in_mgmt' | grep -q 'rule:mgmt->self:ping' || fail "policy not loaded"
 wait_banner "Sparewall fw1: standalone, generation 1, health ok"
 
+log "the console login screen (#590)"
+# What the serial console printed, without the escape sequences. The log
+# only grows (until the VM restarts), so a later screen is a later line.
+# Captured or counted to the end, never piped into grep -q (#370).
+screen() { sudo sed 's/\x1b\[[0-9;]*[A-Za-z]//g' serial.log | tr -d '\r\000'; }
+screen_fail() {
+    echo "--- the screen"
+    screen | tail -30
+    vm 'ls -ldZ /run/issue /run/sparewall-console /run/sparewall-console/issue; ls -l /etc/issue
+        systemctl status --no-pager sparewalld sparewall-issue.path sparewall-issue.service kmsconvt@tty1' || true
+    fail "console login screen: $*"
+}
+wait_screen() { # what (a fixed string)
+    local deadline=$((SECONDS + 30))
+    until grep -aqF "$1" <<<"$(screen)"; do
+        [ $SECONDS -lt $deadline ] || screen_fail "'$1' expected"
+        sleep 2
+    done
+}
+wait_screen "Node     fw1"
+wait_screen "Role     standalone"
+wait_screen "Health   ok"
+vm 'test ! -e /etc/issue' || screen_fail "/etc/issue masks /run/issue"
+label=$(vm 'ls -Z /run/sparewall-console/issue') || screen_fail "no screen file"
+[[ $label == *:sparewalld_issue_t:* ]] || screen_fail "the file is labelled $label"
+# The machine's own screen: kmscon runs agetty, and both stay up. Its pixels
+# aren't checked.
+[ "$(vm 'systemctl is-active kmsconvt@tty1' || true)" = active ] \
+    || screen_fail "kmsconvt@tty1 is not active"
+pid=$(vm 'systemctl show -P MainPID kmsconvt@tty1' || true)
+[[ $pid =~ ^[1-9][0-9]*$ ]] || screen_fail "kmsconvt@tty1 has MainPID '$pid'"
+child=$(vm "ps -o args= --ppid $pid" || true)
+[[ $child == *agetty* ]] || screen_fail "kmsconvt@tty1 (MainPID $pid) does not run agetty: '$child'"
+restarts=$(vm 'systemctl show kmsconvt@tty1 -p NRestarts --value' || true)
+[ "$restarts" = 0 ] || screen_fail "kmsconvt@tty1 restarted: NRestarts='$restarts'"
+
 log "an unconfirmed change reverts"
 vm 'sudo sparewall set "policy.mgmt->self.action=reject" --confirm 15 --no-prompt'
 vm 'sudo sparewall get "policy.mgmt->self.action"' | grep -q reject || fail "change not applied"
@@ -222,6 +258,56 @@ sleep 25
 vm 'sudo sparewall get "policy.mgmt->self.action"' | grep -q drop || fail "change not reverted"
 wait_banner "pending confirmation" not
 vm 'sudo sparewall history'
+
+log "the console login screen while the coordinator is down"
+DOWN='Sparewall is not running on this node.'
+downs() { screen | grep -acF "$DOWN" || true; }
+wait_down() { # how many times it was shown before
+    local deadline=$((SECONDS + 30))
+    until [ "$(downs)" -gt "$1" ]; do
+        [ $SECONDS -lt $deadline ] || screen_fail "'$DOWN' expected"
+        sleep 2
+    done
+}
+# A healthy screen printed after the last not-running one.
+wait_back() {
+    local deadline=$((SECONDS + 60))
+    until screen | awk -v down="$DOWN" '
+        index($0, down) { d = NR }
+        index($0, "Health   ok") { ok = NR }
+        END { exit !(ok > d) }'; do
+        [ $SECONDS -lt $deadline ] || screen_fail "'Health   ok' expected after '$DOWN'"
+        sleep 2
+    done
+}
+# Killed: nothing of the coordinator's removes the file, systemd does.
+n=$(downs)
+vm 'sudo systemctl kill -s KILL sparewalld.service'
+wait_down "$n"
+wait_back
+n=$(downs)
+vm 'sudo systemctl stop sparewalld.socket sparewalld.service'
+wait_down "$n"
+vm 'test ! -e /run/sparewall-console' || screen_fail "the stopped coordinator left its directory"
+# As a coordinator restarting in a loop changes the file. The changes are
+# 0.3 s apart so that each starts the service of its own (without the sleep
+# systemd folds them into a few starts, within its defaults). More than five
+# starts in this time is past a service's default limit, which would have
+# failed the service and the path unit with it.
+since=$(vm 'date +%s.%6N')
+vm "sudo sh -ec 'mkdir /run/sparewall-console
+    for i in \$(seq 12); do
+        : >/run/sparewall-console/issue; sleep 0.3
+        rm /run/sparewall-console/issue; sleep 0.3
+    done'"
+sleep 3
+path=$(vm 'systemctl is-active sparewall-issue.path' || true)
+starts=$(vm "sudo journalctl -u sparewall-issue.service --since @$since -o cat --no-pager | grep -c '^Finished'" || true)
+[ "$path" = active ] && [ "${starts:-0}" -gt 5 ] \
+    || screen_fail "twelve changes: $starts starts of sparewall-issue.service, path unit $path, service $(vm 'systemctl is-active sparewall-issue.service' || true)"
+vm 'sudo rmdir /run/sparewall-console'
+vm 'sudo systemctl start sparewalld.socket sparewalld.service'
+wait_back
 
 log "a secret sealed to the TPM"
 vm 'sudo systemd-analyze has-tpm2' || fail "the node cannot seal to its TPM"

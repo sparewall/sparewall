@@ -1379,6 +1379,38 @@ The coordinator rewrites the banner (`/run/motd.d/50-sparewall`) within
 seconds of a change and removes it when it stops; each version shows
 when it was written.
 
+**Before login**, both consoles, the machine's own screen and the serial
+console, show the Sparewall logo with the node's facts beside it: the
+Sparewall version, the node's name, its role (in a pair, with the other
+node's name, as "in sync with" or "paired with" it), its health level,
+and `admin@ADDRESS` for SSH, with the web UI's address too when
+`management.web` is on. The address is the node's own on the management
+network, never the shared one; where the document gives it no static
+IPv4 address there, as for a DHCP client or an IPv6-only network, no
+address is shown. A node with no configuration yet says how to apply one
+instead. Anyone at the console can read the screen without logging in,
+so it leaves out check names, messages and update notices. It shows
+whether a pair is in sync, but not why it is not: no reason, and nothing
+about whether the other node can be reached. A level other than ok says
+to log in for details.
+
+The screen follows a change within seconds. While the coordinator isn't
+running (not yet started, stopped or crashed), it says "Sparewall is not
+running on this node." and shows no facts. A pair's node that has just
+started shows `starting` for its role and its health until keepalived has
+given it a role and it has made its first pass with the other node, and
+for a minute at most: after that it shows what it knows. A single node
+has neither to wait for and shows its role and health at once. If the
+coordinator is running but cannot read its own status three times in a
+row, the health level reads `unknown` until it can. The machine's own
+screen goes
+dark after ten minutes idle (kmscon's default), and any key wakes it.
+Both consoles read `/run/issue`, a link to the file the coordinator
+writes, `/run/sparewall-console/issue`. An `/etc/issue` of your own
+would replace the screen on both. If the screen stops following changes,
+`systemctl status sparewall-issue.path` shows whether the watcher that
+redraws the prompt is running.
+
 **In the web UI**, the status page and the node's dot in the toolbar
 are read again on each of the node's events, and every 30 seconds while
 the page is visible. If the node stops answering, the page says "Health

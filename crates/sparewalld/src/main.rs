@@ -23,6 +23,7 @@ mod hits;
 mod http;
 #[cfg(test)]
 mod isolation_tests;
+mod issue;
 mod journal;
 mod kept;
 mod lease;
@@ -112,6 +113,10 @@ struct Args {
     /// none with a fake system.
     #[arg(long)]
     motd: Option<PathBuf>,
+    /// The console login screen; default /run/sparewall-console/issue, none
+    /// with a fake system.
+    #[arg(long)]
+    issue: Option<PathBuf>,
     /// Use an in-memory fake system instead of the real one (testing only).
     #[arg(long, hide = true, env = "SPAREWALL_FAKE_SYSTEM")]
     fake_system: bool,
@@ -430,6 +435,10 @@ fn run(args: Args) -> Result<(), String> {
         .motd
         .clone()
         .or_else(|| (!args.fake_system).then(|| PathBuf::from(motd::PATH)));
+    let issue = args
+        .issue
+        .clone()
+        .or_else(|| (!args.fake_system).then(|| PathBuf::from(issue::PATH)));
     rt.block_on(async move {
         // Publish anything boot did (a revert of an unconfirmed change).
         let _ = with_core(&core, &tx, |_| Ok(())).await;
@@ -696,16 +705,16 @@ fn run(args: Args) -> Result<(), String> {
                 selinux::watch(core.clone(), tx.clone()).await
             } => Ok(()),
             () = async {
-                match &motd {
-                    Some(path) => motd::motd_loop(core.clone(), tx.clone(), pair.clone(), path.clone()).await,
-                    None => std::future::pending::<()>().await,
+                if motd.is_none() && issue.is_none() {
+                    std::future::pending::<()>().await
                 }
+                motd::motd_loop(core.clone(), tx.clone(), pair.clone(), motd.clone(), issue.clone()).await
             } => Ok(()),
             () = vrrp::fifo_reader(pair.clone(), tx.clone(), fifo.clone(), vrrp::host_conntrackd()) => Ok(()),
             () = rules::listener(rules.flatten()) => Ok(()),
             _ = term.recv() => {
                 tracing::info!("terminating");
-                if let Some(path) = &motd {
+                for path in [&motd, &issue].into_iter().flatten() {
                     motd::remove(path);
                 }
                 Ok(())

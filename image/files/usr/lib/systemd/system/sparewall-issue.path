@@ -1,0 +1,15 @@
+[Unit]
+Description=Sparewall console login screen watch
+Documentation=https://github.com/sparewall/sparewall
+
+# A waiting login prompt doesn't read the screen again by itself (#590):
+# when the coordinator writes it, or systemd removes it with the
+# coordinator, sparewall-issue.service has agetty draw it again.
+[Path]
+PathChanged=/run/sparewall-console/issue
+# No trigger limit: a coordinator that restarts in a loop changes the file
+# faster than the default allows, and this unit would fail and stay failed.
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target

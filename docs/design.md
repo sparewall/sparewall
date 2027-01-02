@@ -909,6 +909,18 @@ One health model lives in the coordinator as `Health()`; HTTP endpoints, `sparew
 
 Results have three levels: **ok** (HTTP 200), **degraded** (HTTP 200 with the reason: sync tunnel down, pair diverged, backup stale), and **failed** (HTTP 503). A check that records an event rather than a state, such as an SELinux denial for the coordinator, stays degraded, across restarts and reboots, until an admin acknowledges it (`AckHealth`); its `/metrics` counter only ever rises, for alerting. Only *failed* lowers VRRP priority; *degraded* never triggers failover, because a sync fault affects both nodes equally. The node's VRRP role appears only in the response body, never as a status code. Endpoints share the `/metrics` listener on the management network; unauthenticated requests get only the level, and verbose detail requires authentication.
 
+### Console login screen
+
+Before login, the machine's own screen and the serial console show the Sparewall logo with the node's version, name, role, health level and own management address (#590). Anyone at the console can read it, so, like an unauthenticated health request, it gets the level and no reasons, and no update notice. It shows whether a pair is in sync, but not why it is not: no reason, and nothing about whether the other node can be reached. It is another view of the same status as the after-login banner (`/run/motd.d/50-sparewall`).
+
+The coordinator writes one file, `/run/sparewall-console/issue`, from the loop that writes the banner, only when a fact changes (the text has no timestamp), and runs no command to refresh the consoles. If it cannot read its own status three times in a row (about 15 seconds), it writes the health level as `unknown`; the other facts stay as last read. A write that fails is made again at the next read, whatever the text: it can leave the file blank. For at most a minute after the coordinator starts, a pair's node shows `starting` in place of its role and its level until keepalived has reported a role and the first pass with the peer is done, since before that pass health has no pair check and would read `ok` unchecked; a single node has neither to wait for. `agetty` expands backslash escapes, so no value keeps a backslash or a control character. The image does the rest:
+
+- **The link:** `/run/issue` points to the file (`tmpfiles.d`). An `/etc/issue` would mask it, so the image removes Fedora's. It also removes the `C! /etc/issue` line from systemd's `tmpfiles.d/etc.conf`, which would otherwise copy a factory `/etc/issue` into place at boot.
+- **Not running:** the directory is a `RuntimeDirectory=` of `sparewalld.service`, so systemd removes it however the service stops, a crash included. The link then leads nowhere and `agetty` shows the image's `/usr/lib/issue`, which says that Sparewall is not running.
+- **The machine's own screen:** `kmscon` reads the issue files only when it starts a login and cannot reload them, so `/etc/kmscon/kmscon.conf` has it print none and run `agetty`, as the serial console does.
+- **Redraw:** `sparewall-issue.path` watches the file and starts `sparewall-issue.service`, which runs `agetty --reload`. The path unit's trigger limit and the service's start limit are off, so a coordinator restarting in a loop doesn't leave them failed.
+- **SELinux:** the file has its own type, `sparewalld_issue_t`, which `getty_t` may read.
+
 ## Security
 
 The coordinator is the single authority: it holds users and tokens, checks every call against a role, stores secrets, and manages certificates. The firewall controls access to management services, the document can also restrict their listening addresses, and SELinux stays enforcing.

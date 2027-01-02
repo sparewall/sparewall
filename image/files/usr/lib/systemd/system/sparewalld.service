@@ -18,8 +18,11 @@ RestartSec=2s
 WatchdogSec=60s
 StateDirectory=sparewall
 StateDirectoryMode=0711
-# The restricted socket (API tokens), which every local user may reach.
-RuntimeDirectory=sparewall-api
+# sparewall-api: the restricted socket (API tokens), which every local
+# user may reach. sparewall-console: the console login screen (#590),
+# which systemd removes however the service stops, so that /run/issue
+# then leads nowhere and agetty shows /usr/lib/issue.
+RuntimeDirectory=sparewall-api sparewall-console
 RuntimeDirectoryMode=0755
 Environment=SPAREWALL_LOG=info
 # A fixed mmap threshold (#298). Each backup seals its secrets with
