@@ -118,9 +118,9 @@ still found none, run the job again by hand later.
 ## The signing key
 
 One cosign key, ECDSA P-256, signs the OS and provider images and each
-release's `SHA256SUMS`. Its private half is only in CI's secrets
-(`COSIGN_PRIVATE_KEY`, `COSIGN_PASSWORD`). Its public half is in two
-places:
+release's `SHA256SUMS`. CI signs with the private half, which it has as
+the `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets. The public half
+is in two places:
 
 - `cosign.pub` at the top of the repository, which people verify
   downloads with;
