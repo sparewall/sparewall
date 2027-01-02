@@ -18,6 +18,9 @@ pub struct Facts {
     pub peer: Option<String>,
     pub in_sync: bool,
     pub level: String,
+    /// A pair that has yet to say its role or to make its first pass with
+    /// the peer: neither the role nor the level is shown as if it were read.
+    pub starting: bool,
     /// This node's own management address, never the shared one.
     pub address: Option<IpAddr>,
     /// Whether `management.web` is on.
@@ -63,15 +66,21 @@ pub fn render(f: &Facts) -> String {
     rows[0] = format!("{} {}", title(), cut(clean(&f.version), VALUE - 1));
     rows[1] = rule();
     rows[2] = labelled("Node", &cut(clean(&f.node), VALUE));
-    let role = match &f.peer {
-        Some(peer) => {
-            let how = if f.in_sync { "in sync" } else { "paired" };
-            format!("{role}, {how} with {}", clean(peer))
-        }
-        None => role,
-    };
-    rows[3] = labelled("Role", &cut(role, VALUE));
-    rows[4] = labelled("Health", &health(level));
+    if f.starting {
+        // Nothing has been checked yet, so no level and no colour of one.
+        rows[3] = labelled("Role", "starting");
+        rows[4] = labelled("Health", "starting");
+    } else {
+        let role = match &f.peer {
+            Some(peer) => {
+                let how = if f.in_sync { "in sync" } else { "paired" };
+                format!("{role}, {how} with {}", clean(peer))
+            }
+            None => role,
+        };
+        rows[3] = labelled("Role", &cut(role, VALUE));
+        rows[4] = labelled("Health", &health(level));
+    }
     if bootstrap {
         rows[6] = "Not configured yet. Log in as admin, then run:".into();
         rows[7] = "  sudo sparewall apply -f FILE".into();
@@ -184,6 +193,7 @@ mod tests {
             peer: Some("fw2".into()),
             in_sync: true,
             level: "ok".into(),
+            starting: false,
             address: Some("172.31.250.11".parse().unwrap()),
             web: true,
         }
@@ -218,7 +228,11 @@ mod tests {
 
     #[test]
     fn it_clears_the_screen_first_and_fits_80_by_24() {
-        for text in [render(&facts()), not_running()] {
+        let starting = Facts {
+            starting: true,
+            ..facts()
+        };
+        for text in [render(&facts()), render(&starting), not_running()] {
             assert!(text.starts_with("\x1b[H\x1b[2J\n"));
             assert!(plain(&text).lines().all(|l| l.chars().count() <= 80));
             assert!(text.lines().count() <= 22); // leaves the prompt two rows
@@ -233,6 +247,24 @@ mod tests {
         let p = plain(&render(&f));
         assert!(p.contains("Health   degraded  (log in for details)"));
         assert!(p.contains("Role     MASTER, paired with fw2"));
+    }
+
+    #[test]
+    fn a_starting_pair_shows_neither_a_role_nor_a_level() {
+        let f = Facts {
+            starting: true,
+            role: "unknown".into(),
+            peer: None,
+            ..facts()
+        };
+        let p = plain(&render(&f));
+        assert!(p.contains("Node     fw1"));
+        assert!(p.contains("Role     starting\n"), "{p}");
+        assert!(p.contains("Health   starting\n"), "{p}");
+        assert!(!p.contains("unknown") && !p.contains("ok"), "{p}");
+        assert!(!p.contains("log in for details"));
+        // Where to reach it does not wait for the pair.
+        assert!(p.contains("SSH      admin@172.31.250.11"));
     }
 
     #[test]

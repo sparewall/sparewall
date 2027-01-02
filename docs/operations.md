@@ -1396,9 +1396,14 @@ to log in for details.
 
 The screen follows a change within seconds. While the coordinator isn't
 running (not yet started, stopped or crashed), it says "Sparewall is not
-running on this node." and shows no facts. If it is running but cannot
-read its own status three times in a row, the health level reads
-`unknown` until it can. The machine's own screen goes
+running on this node." and shows no facts. A pair's node that has just
+started shows `starting` for its role and its health until keepalived has
+given it a role and it has made its first pass with the other node, and
+for a minute at most: after that it shows what it knows. A single node
+has neither to wait for and shows its role and health at once. If the
+coordinator is running but cannot read its own status three times in a
+row, the health level reads `unknown` until it can. The machine's own
+screen goes
 dark after ten minutes idle (kmscon's default), and any key wakes it.
 Both consoles read `/run/issue`, a link to the file the coordinator
 writes, `/run/sparewall-console/issue`. An `/etc/issue` of your own

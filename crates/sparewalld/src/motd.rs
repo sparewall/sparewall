@@ -6,7 +6,7 @@
 //! (#590, [`crate::issue`]), which carries no time.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use sparewall_api::StatusReply;
@@ -66,6 +66,7 @@ pub fn facts(s: &StatusReply, doc: Option<&Document>) -> issue::Facts {
         peer: s.sync["peer"].as_str().map(Into::into),
         in_sync: s.sync["state"] == "in-sync",
         level: s.health["level"].as_str().unwrap_or("unknown").into(),
+        starting: false,
         address: doc.and_then(|d| {
             d.management_addresses(&s.node, std::slice::from_ref(&d.management.network))
                 .first()
@@ -79,33 +80,91 @@ pub fn facts(s: &StatusReply, doc: Option<&Document>) -> issue::Facts {
 /// the last level as if it were current.
 const STALE_AFTER: u32 = 3;
 
-/// A running coordinator that cannot read its status: how often in a row,
-/// and what the console screen last said.
-#[derive(Default)]
-struct ReadFailures {
-    count: u32,
-    /// The facts of the screen on disk.
-    shown: Option<issue::Facts>,
+/// How long after the loop starts a pair may still be "starting". One that
+/// has not said its role by then is not starting: the screen says what is
+/// known.
+const STARTING_FOR: Duration = Duration::from_secs(60);
+
+/// Whether a pair has yet to say what the screen shows: its role, which
+/// keepalived reports, and the first pass with the peer, before which
+/// health has no pair check and would read `ok` unchecked. Every pass
+/// names the peer, whatever came of it; not every one leaves a sync state
+/// (a pair without sync keys has none), so that is not asked for. A single
+/// node has neither to wait for.
+pub fn starting(s: &StatusReply, doc: Option<&Document>) -> bool {
+    if !doc.is_some_and(|d| d.is_pair()) {
+        return false;
+    }
+    s.role == "unknown" || s.sync["peer"].is_null()
 }
 
-impl ReadFailures {
-    /// Count a failed read. True at the third in a row, once, with the
-    /// screen to write then: the last one with its level unknown, if there
-    /// was one.
-    fn failed(&mut self) -> (bool, Option<String>) {
-        self.count = self.count.saturating_add(1);
-        if self.count != STALE_AFTER {
-            return (false, None);
+/// The console login screen's file, if one is kept, and what is known to
+/// be in it.
+struct Screen {
+    path: Option<PathBuf>,
+    /// Failed status reads in a row.
+    failures: u32,
+    /// The file's text, or empty when that is not known: nothing written
+    /// yet, or a write failed, which can leave the file blank.
+    on_disk: String,
+    /// The facts last read.
+    facts: Option<issue::Facts>,
+}
+
+impl Screen {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            failures: 0,
+            on_disk: String::new(),
+            facts: None,
         }
-        let screen = self.shown.as_mut().map(|f| {
-            f.level = "unknown".into();
-            issue::render(f)
-        });
-        (true, screen)
     }
 
-    fn succeeded(&mut self) {
-        self.count = 0;
+    /// The facts of a good read.
+    fn show(&mut self, facts: issue::Facts) {
+        self.failures = 0;
+        let text = issue::render(&facts);
+        self.facts = Some(facts);
+        self.put(text);
+    }
+
+    /// The status could not be read. From the third time in a row the
+    /// screen is the last facts with their level unknown, if there were
+    /// any, and on each read after it too, so a write that failed is tried
+    /// again. True at the third, once: the time to say so in the log.
+    fn failed_read(&mut self) -> bool {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= STALE_AFTER
+            && let Some(facts) = &mut self.facts
+        {
+            facts.level = "unknown".into();
+            facts.starting = false;
+            let text = issue::render(facts);
+            self.put(text);
+        }
+        self.failures == STALE_AFTER
+    }
+
+    /// Write the text unless the file is known to hold it. In place, not
+    /// renamed into place: a file made elsewhere would keep a label the
+    /// consoles cannot read. It is a single small write.
+    fn put(&mut self, text: String) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if text == self.on_disk {
+            return;
+        }
+        match std::fs::write(path, &text) {
+            Ok(()) => self.on_disk = text,
+            Err(e) => {
+                // The write empties the file first, so it may be blank now:
+                // the next text is written whatever it is.
+                self.on_disk.clear();
+                tracing::warn!(path = %path.display(), error = %e, "cannot write the console login screen")
+            }
+        }
     }
 }
 
@@ -118,8 +177,8 @@ pub async fn motd_loop(
     issue: Option<PathBuf>,
 ) {
     let mut last = String::new();
-    let mut last_screen = String::new();
-    let mut failures = ReadFailures::default();
+    let mut screen = Screen::new(issue);
+    let started = Instant::now();
     loop {
         let p = pair.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let read = with_core(&core, &events, move |c| {
@@ -127,7 +186,6 @@ pub async fn motd_loop(
         });
         match read.await {
             Ok((s, doc)) => {
-                failures.succeeded();
                 if let Some(path) = &path {
                     let text = render(&s);
                     if text != last {
@@ -147,38 +205,14 @@ pub async fn motd_loop(
                         }
                     }
                 }
-                if let Some(path) = &issue {
-                    let facts = facts(&s, doc.as_ref());
-                    let screen = issue::render(&facts);
-                    if screen != last_screen {
-                        // In place, for the same reason as the banner.
-                        match std::fs::write(path, &screen) {
-                            Ok(()) => {
-                                last_screen = screen;
-                                failures.shown = Some(facts);
-                            }
-                            Err(e) => {
-                                tracing::warn!(path = %path.display(), error = %e, "cannot write the console login screen")
-                            }
-                        }
-                    }
-                }
+                let mut facts = facts(&s, doc.as_ref());
+                facts.starting = started.elapsed() < STARTING_FOR && starting(&s, doc.as_ref());
+                screen.show(facts);
             }
             Err(e) => {
                 tracing::debug!(error = %e, "cannot read status for the login banner and screen");
-                let (third, screen) = failures.failed();
-                if third {
+                if screen.failed_read() {
                     tracing::warn!(error = %e, "cannot read status for the login banner and screen, three times in a row");
-                }
-                if let (Some(path), Some(screen)) = (&issue, screen) {
-                    // `last_screen` is what is on disk, so the next good
-                    // read writes the real facts again.
-                    match std::fs::write(path, &screen) {
-                        Ok(()) => last_screen = screen,
-                        Err(e) => {
-                            tracing::warn!(path = %path.display(), error = %e, "cannot write the console login screen")
-                        }
-                    }
                 }
             }
         }
@@ -289,33 +323,162 @@ mod tests {
     }
 
     #[test]
-    fn the_third_failed_read_in_a_row_makes_the_screen_unknown_once() {
-        let ok = status(json!({"level": "ok", "checks": []}), Value::Null);
-        let mut f = ReadFailures {
-            shown: Some(facts(&ok, None)),
-            ..Default::default()
+    fn a_pair_is_starting_until_it_has_a_role_and_has_made_a_pass_with_its_peer() {
+        let parse = |t| sparewall_config::parse(t, sparewall_config::Format::Yaml).unwrap();
+        let pair = parse(include_str!("../../../examples/two-nic-pair.yaml"));
+        let single = parse(include_str!("../../../examples/standalone.yaml"));
+        let reply = |role: &str, sync: Value| {
+            let mut s = status(json!({"level": "ok", "checks": []}), Value::Null);
+            s.role = role.into();
+            s.sync = sync;
+            s
         };
-        assert_eq!(f.failed(), (false, None));
-        assert_eq!(f.failed(), (false, None));
-        let mut unknown = facts(&ok, None);
-        unknown.level = "unknown".into();
-        let want = (true, Some(issue::render(&unknown)));
-        assert_eq!(f.failed(), want);
-        assert_eq!(f.failed(), (false, None));
+        let passed = json!({"peer": "fw2", "state": "in-sync"});
 
-        // A good read starts the count again.
-        f.succeeded();
-        assert_eq!(f.failed(), (false, None));
-        assert_eq!(f.failed(), (false, None));
-        assert_eq!(f.failed(), want);
+        // Just started: no role from keepalived, no pass with the peer.
+        let first = json!({"peer": null, "state": "standalone"});
+        assert!(starting(&reply("unknown", first.clone()), Some(&pair)));
+        // Either one missing is still starting.
+        assert!(starting(&reply("BACKUP", first), Some(&pair)));
+        assert!(starting(&reply("unknown", passed.clone()), Some(&pair)));
+        // A pass that left no sync state, as without sync keys, is a pass.
+        let stateless = json!({"peer": "fw2", "state": "unknown"});
+        assert!(!starting(&reply("MASTER", stateless), Some(&pair)));
+        // Both there, whatever they say.
+        assert!(!starting(&reply("MASTER", passed), Some(&pair)));
+        let apart = json!({"peer": "fw2", "state": "peer-unreachable"});
+        assert!(!starting(&reply("FAULT", apart), Some(&pair)));
+
+        // A single node and one with no configuration wait for nothing.
+        let alone = json!({"peer": null, "state": "standalone"});
+        assert!(!starting(
+            &reply("standalone", alone.clone()),
+            Some(&single)
+        ));
+        assert!(!starting(&reply("bootstrap", alone), None));
+    }
+
+    fn text(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    fn unknown(s: &StatusReply) -> String {
+        let mut f = facts(s, None);
+        f.level = "unknown".into();
+        issue::render(&f)
     }
 
     #[test]
-    fn with_no_screen_written_there_is_none_to_make_unknown() {
-        let mut f = ReadFailures::default();
-        assert_eq!(f.failed(), (false, None));
-        assert_eq!(f.failed(), (false, None));
-        assert_eq!(f.failed(), (true, None));
+    fn the_third_failed_read_in_a_row_makes_the_level_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issue");
+        let ok = status(json!({"level": "ok", "checks": []}), Value::Null);
+        let healthy = issue::render(&facts(&ok, None));
+        let mut screen = Screen::new(Some(path.clone()));
+        screen.show(facts(&ok, None));
+        assert_eq!(text(&path), healthy);
+        // Not before the third, which is the one to log, once.
+        assert!(!screen.failed_read());
+        assert!(!screen.failed_read());
+        assert_eq!(text(&path), healthy);
+        assert!(screen.failed_read());
+        assert_eq!(text(&path), unknown(&ok));
+        assert!(!screen.failed_read());
+        assert_eq!(text(&path), unknown(&ok));
+
+        // A good read writes the real facts and starts the count again.
+        screen.show(facts(&ok, None));
+        assert_eq!(text(&path), healthy);
+        assert!(!screen.failed_read());
+        assert!(!screen.failed_read());
+        assert_eq!(text(&path), healthy);
+        assert!(screen.failed_read());
+        assert_eq!(text(&path), unknown(&ok));
+    }
+
+    #[test]
+    fn with_nothing_read_or_no_file_kept_there_is_none_to_make_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issue");
+        let mut screen = Screen::new(Some(path.clone()));
+        assert!(!screen.failed_read());
+        assert!(!screen.failed_read());
+        assert!(screen.failed_read());
+        assert!(!path.exists());
+
+        // The banner alone: the reads are still counted for the log.
+        let ok = status(json!({"level": "ok", "checks": []}), Value::Null);
+        let mut screen = Screen::new(None);
+        screen.show(facts(&ok, None));
+        assert!(!screen.failed_read());
+        assert!(!screen.failed_read());
+        assert!(screen.failed_read());
+    }
+
+    #[test]
+    fn a_stale_screen_that_was_starting_no_longer_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issue");
+        let ok = status(json!({"level": "ok", "checks": []}), Value::Null);
+        let mut screen = Screen::new(Some(path.clone()));
+        let mut f = facts(&ok, None);
+        f.starting = true;
+        screen.show(f);
+        for _ in 0..STALE_AFTER {
+            screen.failed_read();
+        }
+        assert_eq!(text(&path), unknown(&ok));
+    }
+
+    #[test]
+    fn the_fourth_failed_read_writes_the_screen_when_the_thirds_write_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("console");
+        std::fs::create_dir(&sub).unwrap();
+        let path = sub.join("issue");
+        let ok = status(json!({"level": "ok", "checks": []}), Value::Null);
+        let mut screen = Screen::new(Some(path.clone()));
+        screen.show(facts(&ok, None));
+        assert!(!screen.failed_read());
+        assert!(!screen.failed_read());
+        // The third's write fails.
+        std::fs::remove_dir_all(&sub).unwrap();
+        assert!(screen.failed_read());
+        assert!(!path.exists());
+        // The fourth's is made, and lands; the log is not told again.
+        std::fs::create_dir(&sub).unwrap();
+        assert!(!screen.failed_read());
+        assert_eq!(text(&path), unknown(&ok));
+    }
+
+    #[test]
+    fn after_a_failed_write_the_same_facts_are_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("console");
+        std::fs::create_dir(&sub).unwrap();
+        let path = sub.join("issue");
+        let ok = status(json!({"level": "ok", "checks": []}), Value::Null);
+        let bad = status(json!({"level": "degraded", "checks": []}), Value::Null);
+        let healthy = issue::render(&facts(&ok, None));
+        let mut screen = Screen::new(Some(path.clone()));
+        screen.show(facts(&ok, None));
+        assert_eq!(text(&path), healthy);
+        // A write fails, which can leave the file blank or, here, gone.
+        std::fs::remove_dir_all(&sub).unwrap();
+        screen.show(facts(&bad, None));
+        std::fs::create_dir(&sub).unwrap();
+        // The facts are the ones last written successfully, and are
+        // written all the same.
+        screen.show(facts(&ok, None));
+        assert_eq!(text(&path), healthy);
+
+        // And a first write that fails is made up for too.
+        let path = dir.path().join("absent").join("issue");
+        let mut screen = Screen::new(Some(path.clone()));
+        screen.show(facts(&ok, None));
+        std::fs::create_dir(dir.path().join("absent")).unwrap();
+        screen.show(facts(&ok, None));
+        assert_eq!(text(&path), healthy);
     }
 
     #[test]
